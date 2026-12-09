@@ -122,6 +122,17 @@ public static class FragmentPainter
         var effectOpen = new List<CssVisualEffects.EffectOp>();
         var maskPlanes = new Dictionary<CssVisualEffects.EffectOp, SKImage?>();
 
+        // Paint-stage overflow clipping (section 274): the
+        // per-fragment clip paths of the fragment's clip-container
+        // ancestors (OverflowClip). Built only when some style in
+        // the document clips at all; the paths are layout
+        // coordinates and apply inside the fragment's own
+        // transform save below, like its geometry.
+        OverflowClip.Plan? overflow = null;
+        if (document is not null && OverflowClip.UsesOverflow(styles))
+            overflow = OverflowClip.BuildPlan(document, styles, layout, transforms);
+
+
         // Band-index pre-filter (Report 5, WS2): when the caller
         // supplies the committed generation's index and a cull rect,
         // iterate only its candidate indices (in paint order) instead
@@ -216,30 +227,52 @@ public static class FragmentPainter
             // Group effects span fragments, so they sync outside the
             // per-fragment transform save (which stays innermost).
             if (effects is not null) CssVisualEffects.SyncPaint(canvas, effectOpen, effects.Chains[fi], maskPlanes, backgroundImages);
+            // The overflow clips of the fragment's ancestors sit
+            // inside both the transform save and the effect sync:
+            // the clip paths are layout coordinates, and the
+            // fragment's whole paint (box or text) is what clips.
+            bool overflowClipped = false;
+            if (overflow is not null && overflow.Clips[fi] is { } fragmentClips)
+            {
+                canvas.Save();
+                foreach (var clipPath in fragmentClips) canvas.ClipPath(clipPath);
+                overflowClipped = true;
+            }
             if (fragment.Text is null)
             {
+                // The box's used border radii (section 274),
+                // resolved once and shared by the shadow, the
+                // background, the replaced content and the border.
+                var corners = BorderRadius.Resolve(style, skRect, FontSizeOf(style));
                 // Outer shadows paint below the element's own
                 // background; inset shadows above it (both below the
                 // border and content).
-                BoxShadow.PaintOuter(canvas, skRect, style);
+                BoxShadow.PaintOuter(canvas, skRect, style, corners);
                 if (ParseColor(style?.Get("background-color")) is { } bg && bg.Alpha > 0)
                 {
                     fill.Color = bg;
-                    canvas.DrawRect(BackgroundPaint.ColorClipRect(fragment, skRect, style), fill);
+                    var colorClip = BackgroundPaint.ColorClipRect(fragment, skRect, style);
+                    if (BackgroundPaint.RoundedClipPath(colorClip, skRect, corners) is { } colorPath)
+                    {
+                        canvas.DrawPath(colorPath, fill);
+                        colorPath.Dispose();
+                    }
+                    else canvas.DrawRect(colorClip, fill);
                 }
                 // The background layers paint above the color,
                 // below the border and content (CSS 2.1 painting
                 // order): url() images from the collected resources
                 // and linear gradients, each layer with its own
                 // size, position, repeat, origin and clip.
-                BackgroundPaint.Paint(canvas, fragment, skRect, style, backgroundImages);
-                BoxShadow.PaintInset(canvas, skRect, style);
+                BackgroundPaint.Paint(canvas, fragment, skRect, style, backgroundImages, corners);
+                BoxShadow.PaintInset(canvas, skRect, style, corners);
                 if (fragment.SourceNodeId is { } imageNodeId && images?.Invoke(imageNodeId) is { } image)
                 {
                     var content = fragment.ContentBox;
                     if (PaintTrace.Enabled) PaintTrace.Images++;
-                    PaintReplacedImage(canvas, image, content, style);
+                    PaintReplacedImage(canvas, image, content, style, skRect, corners);
                 }
+
                 if (fragment.SourceNodeId is { } svgNodeId && document is not null
                     && svgRoots is not null && svgRoots.TryGetValue(svgNodeId, out var svgNode))
                 {
@@ -259,8 +292,9 @@ public static class FragmentPainter
                     var legendGap = legendGaps is not null
                         ? (fragment.SourceNodeId is { } legendId && legendGaps.TryGetValue(legendId, out var committedGap) ? committedGap : (Rect?)null)
                         : FieldsetLegendGap(layout, document, fragment);
-                    BorderPaint.Paint(canvas, skRect, style, legendGap);
+                    BorderPaint.Paint(canvas, skRect, style, legendGap, corners);
                 }
+
                 BorderPaint.PaintOutline(canvas, skRect, style);
                 // A list marker glyph (leads backlog block B item
                 // 2): the fragment's rect IS the measured ink
@@ -348,8 +382,10 @@ public static class FragmentPainter
                 PaintTextDecorations(canvas, document, styles, fragment, rect.X + fragment.GlyphOffsetX, rect.X + advance, baselineY, font, fontSize, textPaint.Color);
                 if (textWatch is not null) PaintTrace.TextMs += textWatch.ElapsedMilliseconds;
             }
+            if (overflowClipped) canvas.Restore();
             if (transformed) canvas.Restore();
             if (PaintTrace.Enabled) PaintTrace.Drawn++;
+
         }
         // Effect layers close before the popup: popups are page UI and
         // never inherit element effects.
@@ -676,8 +712,9 @@ public static class FragmentPainter
     /// Before section 220 the paint always stretched (fill),
     /// whatever the style said: the box was exact and the picture
     /// inside it was not (the DebConf banner, leads item 5b).</summary>
-    private static void PaintReplacedImage(SKCanvas canvas, SKImage image, Rect content, ComputedStyle? style)
+    private static void PaintReplacedImage(SKCanvas canvas, SKImage image, Rect content, ComputedStyle? style, SKRect? borderBox = null, BorderRadius? corners = null)
     {
+
         var box = new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height));
         double bw = content.Width, bh = content.Height, iw = image.Width, ih = image.Height;
         if (iw <= 0 || ih <= 0 || bw <= 0 || bh <= 0) { canvas.DrawImage(image, box); return; }
@@ -696,10 +733,26 @@ public static class FragmentPainter
         var (offX, offY) = ObjectPositionOffset(style?.Get("object-position"), bw - ow, bh - oh, bw, bh);
         double dx = content.X + offX, dy = content.Y + offY;
         canvas.Save();
-        canvas.ClipRect(box);
+        // Section 274: replaced content clips to the content
+        // box's radius curve (the border box's radii inset to the
+        // content edge), not the square content box -- an img with
+        // border-radius and object-fit: cover crops along the
+        // curve in Chrome.
+        if (borderBox is { } bb && corners is { } boxCorners && !boxCorners.IsZero)
+        {
+            var contentCorners = boxCorners.Inset(box.Left - bb.Left, box.Top - bb.Top, bb.Right - box.Right, bb.Bottom - box.Bottom);
+            if (!contentCorners.IsZero)
+            {
+                using var path = contentCorners.Path(box);
+                canvas.ClipPath(path);
+            }
+            else canvas.ClipRect(box);
+        }
+        else canvas.ClipRect(box);
         canvas.DrawImage(image, new SKRect((float)dx, (float)dy, (float)(dx + ow), (float)(dy + oh)));
         canvas.Restore();
     }
+
 
     /// <summary>Resolves object-position to the concrete object's
     /// offset from the content box's top-left. freeX/freeY are the
@@ -1006,9 +1059,14 @@ public static class FragmentPainter
         else if (info.Kind == ControlKind.ImageButton)
         {
             if (image is not null)
-                PaintReplacedImage(canvas, image, content, style);
+            {
+                var bb = fragment.BorderBox;
+                var bbRect = new SKRect((float)bb.X, (float)bb.Y, (float)(bb.X + bb.Width), (float)(bb.Y + bb.Height));
+                PaintReplacedImage(canvas, image, content, style, bbRect, BorderRadius.Resolve(style, bbRect, FontSizeOf(style)));
+            }
         }
         else if (info.Kind == ControlKind.Select)
+
         {
             if (info.Label.Length > 0)
             {

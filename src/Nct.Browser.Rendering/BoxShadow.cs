@@ -13,16 +13,23 @@ namespace Nct.Browser.Rendering;
 /// the blurred difference between the box and the spread-contracted,
 /// offset inner rect. The blur radius maps to a Gaussian with
 /// sigma = radius / 2, as in Chrome. Shadows paint in reverse list
-/// order (the first-listed shadow ends up on top). Border radius is
-/// not painted anywhere in this browser yet, so shadows follow the
-/// rectangular border box like the borders do. A shadow whose color
+/// order (the first-listed shadow ends up on top). Since section
+/// 274 the shadows follow the box's border radius: the outer
+/// shadow's shape is the spread-outset border box with
+/// outset-adjusted radii, masked out of the rounded border box;
+/// the inset shadow clips to the rounded border box and its inner
+/// shape's radii shrink by the spread. A shadow whose color
 /// is omitted takes the element's computed color (currentcolor).
 /// </summary>
+
 internal static class BoxShadow
 {
     private readonly record struct Shadow(bool Inset, double X, double Y, double Blur, double Spread, SKColor Color);
 
     public static void PaintOuter(SKCanvas canvas, SKRect rect, ComputedStyle? style)
+        => PaintOuter(canvas, rect, style, BorderRadius.Zero);
+
+    public static void PaintOuter(SKCanvas canvas, SKRect rect, ComputedStyle? style, BorderRadius corners)
     {
         foreach (var shadow in Parse(style).AsEnumerable().Reverse())
         {
@@ -30,31 +37,73 @@ internal static class BoxShadow
             var shape = Offset(Inflate(rect, (float)shadow.Spread), shadow);
             if (shape.Width <= 0 || shape.Height <= 0) continue;
             canvas.Save();
-            canvas.ClipRect(rect, SKClipOperation.Difference);
             using var paint = ShadowPaint(shadow);
-            canvas.DrawRect(shape, paint);
+            if (corners.IsZero)
+            {
+                canvas.ClipRect(rect, SKClipOperation.Difference);
+                canvas.DrawRect(shape, paint);
+            }
+            else
+            {
+                using var mask = corners.Path(rect);
+                canvas.ClipPath(mask, SKClipOperation.Difference);
+                // A growing spread takes the outset-adjusted
+                // radii; a negative spread contracts the shape and
+                // its radii shrink with it.
+                var shapeRadii = shadow.Spread >= 0
+                    ? corners.OutsetAdjusted(rect.Width, rect.Height, shadow.Spread)
+                    : corners.Inset(-shadow.Spread, -shadow.Spread, -shadow.Spread, -shadow.Spread);
+                using var shapePath = shapeRadii.Path(shape);
+                canvas.DrawPath(shapePath, paint);
+            }
             canvas.Restore();
         }
     }
 
     public static void PaintInset(SKCanvas canvas, SKRect rect, ComputedStyle? style)
+        => PaintInset(canvas, rect, style, BorderRadius.Zero);
+
+    public static void PaintInset(SKCanvas canvas, SKRect rect, ComputedStyle? style, BorderRadius corners)
     {
         foreach (var shadow in Parse(style).AsEnumerable().Reverse())
         {
             if (!shadow.Inset) continue;
             var inner = Offset(Inflate(rect, -(float)shadow.Spread), shadow);
             canvas.Save();
-            canvas.ClipRect(rect);
             using var path = new SKPath { FillType = SKPathFillType.EvenOdd };
             // The outer edge is inflated past the clip so the blur
             // does not fade the shadow right at the box's edge.
-            path.AddRect(Inflate(rect, (float)Math.Max(shadow.Blur, 0)));
-            if (inner.Width > 0 && inner.Height > 0) path.AddRect(inner);
+            double blur = Math.Max(shadow.Blur, 0);
+            if (corners.IsZero)
+            {
+                canvas.ClipRect(rect);
+                path.AddRect(Inflate(rect, (float)blur));
+                if (inner.Width > 0 && inner.Height > 0) path.AddRect(inner);
+            }
+            else
+            {
+                using var clip = corners.Path(rect);
+                canvas.ClipPath(clip);
+                using var outerPath = corners.OutsetAdjusted(rect.Width, rect.Height, blur).Path(Inflate(rect, (float)blur));
+                path.AddPath(outerPath);
+                if (inner.Width > 0 && inner.Height > 0)
+                {
+                    // The inner shape contracts by the spread (its
+                    // radii shrink with it); a negative spread
+                    // expands it, with outset-adjusted radii.
+                    var innerRadii = shadow.Spread >= 0
+                        ? corners.Inset(shadow.Spread, shadow.Spread, shadow.Spread, shadow.Spread)
+                        : corners.OutsetAdjusted(rect.Width, rect.Height, -shadow.Spread);
+                    using var innerPath = innerRadii.Path(inner);
+                    path.AddPath(innerPath);
+                }
+            }
             using var paint = ShadowPaint(shadow);
             canvas.DrawPath(path, paint);
             canvas.Restore();
         }
     }
+
 
     private static SKPaint ShadowPaint(Shadow shadow)
     {

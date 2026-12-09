@@ -97,12 +97,32 @@ internal static class BackgroundPaint
         return BoxFor(clips[^1], fragment, borderBox);
     }
 
+    /// <summary>The rounded path of a background clip rect: the
+    /// border box's radii inset to the clip rect's own edges (a
+    /// padding-box clip takes the padding-edge radii, a
+    /// content-box clip the content-edge ones). Null when the box
+    /// is square or the clip rect's corners come out square, in
+    /// which case the caller clips with the rect itself. The
+    /// caller owns the path. (Section 274.)</summary>
+    public static SKPath? RoundedClipPath(SKRect clip, SKRect borderBox, BorderRadius radii)
+    {
+        if (radii.IsZero) return null;
+        var inset = radii.Inset(
+            clip.Left - borderBox.Left, clip.Top - borderBox.Top,
+            borderBox.Right - clip.Right, borderBox.Bottom - clip.Bottom);
+        return inset.IsZero ? null : inset.Path(clip);
+    }
+
     /// <summary>Paints the fragment's background layers. The
     /// backgroundImages lookup is keyed by BackgroundKey; a null
     /// lookup (or a missing image) skips url() layers only --
     /// gradient layers always paint.</summary>
     public static void Paint(SKCanvas canvas, Fragment fragment, SKRect borderBox, ComputedStyle? style, Func<string, SKImage?>? backgroundImages)
+        => Paint(canvas, fragment, borderBox, style, backgroundImages, null);
+
+    public static void Paint(SKCanvas canvas, Fragment fragment, SKRect borderBox, ComputedStyle? style, Func<string, SKImage?>? backgroundImages, BorderRadius? corners)
     {
+
         var imageValue = style?.Get("background-image");
         if (imageValue is null) return;
         var layers = SplitLayers(imageValue);
@@ -114,6 +134,7 @@ internal static class BackgroundPaint
         var origins = LayerList(style?.Get("background-origin"), count);
         var clips = LayerList(style?.Get("background-clip"), count);
         double fontSize = FontSizeOf(style);
+        var radii = corners ?? BorderRadius.Resolve(style, borderBox, fontSize);
         for (int i = count - 1; i >= 0; i--)
         {
             var layer = layers[i];
@@ -129,17 +150,21 @@ internal static class BackgroundPaint
                 var (tileW, tileH) = ConcreteSize(sizes[i], image, origin, fontSize);
                 if (tileW <= 0 || tileH <= 0) continue;
                 var (offX, offY) = PositionOffset(positions[i], origin, tileW, tileH, fontSize);
-                PaintTiled(canvas, image, origin, tileW, tileH, offX, offY, repeats[i], clip);
+                using var clipPath = RoundedClipPath(clip, borderBox, radii);
+                PaintTiled(canvas, image, origin, tileW, tileH, offX, offY, repeats[i], clip, clipPath);
             }
             else
             {
                 canvas.Save();
-                canvas.ClipRect(clip);
+                using var clipPath = RoundedClipPath(clip, borderBox, radii);
+                if (clipPath is not null) canvas.ClipPath(clipPath);
+                else canvas.ClipRect(clip);
                 GradientBackground.TryPaintLayer(canvas, origin, layer);
                 canvas.Restore();
             }
         }
     }
+
 
     /// <summary>A per-layer comma list cycled to the layer count;
     /// a missing property yields the initial value per layer
@@ -255,14 +280,16 @@ internal static class BackgroundPaint
 
     /// <summary>Tiles the image over the clip box from the
     /// positioned first tile, per the layer's repeat value.</summary>
-    internal static void PaintTiled(SKCanvas canvas, SKImage image, SKRect origin, double tileW, double tileH, double offX, double offY, string? repeatRaw, SKRect clip)
+    internal static void PaintTiled(SKCanvas canvas, SKImage image, SKRect origin, double tileW, double tileH, double offX, double offY, string? repeatRaw, SKRect clip, SKPath? clipPath = null)
     {
         var (rx, ry) = RepeatModes(repeatRaw);
         var xs = AxisTiles(origin.Left, origin.Width, tileW, offX, rx, clip.Left, clip.Right);
         var ys = AxisTiles(origin.Top, origin.Height, tileH, offY, ry, clip.Top, clip.Bottom);
         if (xs.Count == 0 || ys.Count == 0) return;
         canvas.Save();
-        canvas.ClipRect(clip);
+        if (clipPath is not null) canvas.ClipPath(clipPath);
+        else canvas.ClipRect(clip);
+
         foreach (var (x, w) in xs)
             foreach (var (y, h) in ys)
                 canvas.DrawImage(image, new SKRect((float)x, (float)y, (float)(x + w), (float)(y + h)));

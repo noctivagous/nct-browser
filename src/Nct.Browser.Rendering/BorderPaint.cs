@@ -23,9 +23,14 @@ namespace Nct.Browser.Rendering;
 /// border box grown by outline-offset (solid as an even-odd fill,
 /// double as two rings, dashed/dotted as a stroked rect, the
 /// two-tone styles as trapezoids on the outer ring rect).
-/// Border radius is not applied to per-side borders in this
-/// slice (the uniform stroke ignored it too).
+/// Since section 274 a box with a nonzero border radius paints
+/// through PaintRounded instead: each side's band is the ring
+/// between two rounded rects (the border box inset by a fraction
+/// of every side's width, radii reduced per corner per axis) cut
+/// by the side's wedge -- the two corner split lines, each through
+/// the corner's outer arc center and its padding-edge arc center.
 /// </summary>
+
 internal static class BorderPaint
 {
     private static readonly string[] SideNames = ["top", "right", "bottom", "left"];
@@ -71,11 +76,24 @@ internal static class BorderPaint
     public static bool HasOutline(ComputedStyle? style) => ResolveOutline(style).Paints;
 
     public static void Paint(SKCanvas canvas, SKRect box, ComputedStyle? style, Rect? legendGap)
+        => Paint(canvas, box, style, legendGap, null);
+
+    public static void Paint(SKCanvas canvas, SKRect box, ComputedStyle? style, Rect? legendGap, BorderRadius? corners)
     {
         var sides = Resolve(style);
         var widths = new double[4];
         for (int i = 0; i < 4; i++) widths[i] = sides[i].Width;
+        // Section 274: a box with any nonzero radius paints its
+        // borders as rounded rings (PaintRounded); the square path
+        // below is untouched for square boxes.
+        var radii = corners ?? BorderRadius.Resolve(style, box, FontSizeOf(style));
+        if (!radii.IsZero)
+        {
+            PaintRounded(canvas, box, sides, widths, radii, legendGap);
+            return;
+        }
         using var paint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
+
         for (int i = 0; i < 4; i++)
         {
             var side = sides[i];
@@ -122,11 +140,217 @@ internal static class BorderPaint
         }
     }
 
+    /// <summary>The rounded counterpart of Paint's switch, for a
+    /// box with any nonzero radius (section 274). The band
+    /// fractions and tone rules are the square path's own, read
+    /// through FillBandRounded; dashed and dotted stroke the
+    /// rounded centerline ring instead of the straight centerline.
+    /// Dash phase runs continuously around the ring in this path
+    /// rather than restarting per side -- the corner joins are
+    /// where the two readings can differ from Chrome's.</summary>
+    private static void PaintRounded(SKCanvas canvas, SKRect box, Side[] sides, double[] widths, BorderRadius radii, Rect? legendGap)
+    {
+        using var paint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
+        for (int i = 0; i < 4; i++)
+        {
+            var side = sides[i];
+            if (!side.Paints) continue;
+            switch (side.Style)
+            {
+                case "dashed":
+                    StrokeDashedRounded(canvas, box, widths, radii, i, side, dotted: false);
+                    break;
+                case "dotted":
+                    StrokeDashedRounded(canvas, box, widths, radii, i, side, dotted: true);
+                    break;
+                case "double":
+                    paint.Color = side.Color;
+                    FillBandRounded(canvas, box, widths, radii, i, 0, side.Width / 3, paint, i == 0 ? legendGap : null);
+                    FillBandRounded(canvas, box, widths, radii, i, 2 * side.Width / 3, side.Width, paint, i == 0 ? legendGap : null);
+                    break;
+                case "groove" or "ridge":
+                {
+                    bool groove = side.Style == "groove";
+                    bool darkOuter = (i is 0 or 3) == groove;
+                    paint.Color = darkOuter ? Darken(side.Color) : Lighten(side.Color);
+                    FillBandRounded(canvas, box, widths, radii, i, 0, side.Width / 2, paint, i == 0 ? legendGap : null);
+                    paint.Color = darkOuter ? Lighten(side.Color) : Darken(side.Color);
+                    FillBandRounded(canvas, box, widths, radii, i, side.Width / 2, side.Width, paint, i == 0 ? legendGap : null);
+                    break;
+                }
+                case "inset" or "outset":
+                {
+                    bool inset = side.Style == "inset";
+                    bool dark = (i is 0 or 3) == inset;
+                    paint.Color = dark ? Darken(side.Color) : Lighten(side.Color);
+                    FillBandRounded(canvas, box, widths, radii, i, 0, side.Width, paint, i == 0 ? legendGap : null);
+                    break;
+                }
+                default: // solid and any unrecognized style
+                    paint.Color = side.Color;
+                    FillBandRounded(canvas, box, widths, radii, i, 0, side.Width, paint, i == 0 ? legendGap : null);
+                    break;
+            }
+        }
+    }
+
+    /// <summary>The rounded rect at inset fraction f: the border
+    /// box inset by f of every side's width, with each corner's
+    /// radii reduced by f of the adjacent widths (f = 1 is the
+    /// padding edge). An empty path when the insets consume the
+    /// box.</summary>
+    private static SKPath RingRectPath(SKRect box, double[] widths, BorderRadius radii, double f)
+    {
+        var rect = new SKRect(
+            box.Left + (float)(f * widths[3]), box.Top + (float)(f * widths[0]),
+            box.Right - (float)(f * widths[1]), box.Bottom - (float)(f * widths[2]));
+        if (rect.Width <= 0 || rect.Height <= 0) return new SKPath();
+        return radii.Inset(f * widths[3], f * widths[0], f * widths[1], f * widths[2]).Path(rect);
+    }
+
+    /// <summary>Fills one rounded band of one side: the ring
+    /// between the rounded rects at the fractions t0/width and
+    /// t1/width (the same depth reading FillBand uses), clipped to
+    /// the side's wedge so adjacent sides meet on the corner split
+    /// lines. A legend gap on the top side is cut out of the fill,
+    /// as in the square path.</summary>
+    private static void FillBandRounded(SKCanvas canvas, SKRect box, double[] widths, BorderRadius radii, int side, double t0, double t1, SKPaint paint, Rect? legendGap)
+    {
+        double w = widths[side];
+        if (w <= 0) return;
+        using var band = new SKPath { FillType = SKPathFillType.EvenOdd };
+        using (var outer = RingRectPath(box, widths, radii, t0 / w)) band.AddPath(outer);
+        using (var inner = RingRectPath(box, widths, radii, t1 / w)) band.AddPath(inner);
+        if (legendGap is { } gap && side == 0)
+            band.AddRect(new SKRect((float)gap.X, box.Top, (float)(gap.X + gap.Width), box.Top + (float)widths[0]));
+        canvas.Save();
+        using var wedge = SideWedge(box, widths, radii, side);
+        canvas.ClipPath(wedge);
+        canvas.DrawPath(band, paint);
+        canvas.Restore();
+    }
+
+    /// <summary>Dashed and dotted sides on a rounded box: the
+    /// side's share of the centerline ring (the rounded rect at
+    /// f = 1/2), clipped to the side's wedge, stroked with the
+    /// square path's dash pattern.</summary>
+    private static void StrokeDashedRounded(SKCanvas canvas, SKRect box, double[] widths, BorderRadius radii, int side, Side s, bool dotted)
+    {
+        double w = s.Width;
+        using var effect = dotted
+            ? SKPathEffect.CreateDash([0f, (float)(2 * w)], 0)
+            : SKPathEffect.CreateDash([(float)(3 * w), (float)(2 * w)], 0);
+        using var paint = new SKPaint
+        {
+            IsAntialias = true,
+            Style = SKPaintStyle.Stroke,
+            StrokeWidth = (float)w,
+            Color = s.Color,
+            PathEffect = effect,
+            StrokeCap = dotted ? SKStrokeCap.Round : SKStrokeCap.Butt,
+        };
+        canvas.Save();
+        using var wedge = SideWedge(box, widths, radii, side);
+        canvas.ClipPath(wedge);
+        using var centerline = RingRectPath(box, widths, radii, 0.5);
+        canvas.DrawPath(centerline, paint);
+        canvas.Restore();
+    }
+
+    /// <summary>A side's wedge: the half-planes of its two corner
+    /// split lines. A corner's split line runs through the
+    /// corner's outer arc center and its padding-edge arc center
+    /// (the inner center of the f = 1 ring); the wedge keeps the
+    /// side of each line that contains the side's outer-edge
+    /// midpoint. A corner whose two centers coincide (no radius,
+    /// or no adjacent border) imposes no constraint. The wedge is
+    /// a polygon grown well past the box, clipped line by line
+    /// (Sutherland-Hodgman).</summary>
+    private static SKPath SideWedge(SKRect box, double[] widths, BorderRadius radii, int side)
+    {
+        var inner = radii.Inset(widths[3], widths[0], widths[1], widths[2]);
+        double L = box.Left, T = box.Top, R = box.Right, B = box.Bottom;
+        var corners = side switch
+        {
+            0 => new[]
+            {
+                (OX: L + radii.TopLeftH, OY: T + radii.TopLeftV, IX: L + widths[3] + inner.TopLeftH, IY: T + widths[0] + inner.TopLeftV),
+                (OX: R - radii.TopRightH, OY: T + radii.TopRightV, IX: R - widths[1] - inner.TopRightH, IY: T + widths[0] + inner.TopRightV),
+            },
+            1 => new[]
+            {
+                (OX: R - radii.TopRightH, OY: T + radii.TopRightV, IX: R - widths[1] - inner.TopRightH, IY: T + widths[0] + inner.TopRightV),
+                (OX: R - radii.BottomRightH, OY: B - radii.BottomRightV, IX: R - widths[1] - inner.BottomRightH, IY: B - widths[2] - inner.BottomRightV),
+            },
+            2 => new[]
+            {
+                (OX: R - radii.BottomRightH, OY: B - radii.BottomRightV, IX: R - widths[1] - inner.BottomRightH, IY: B - widths[2] - inner.BottomRightV),
+                (OX: L + radii.BottomLeftH, OY: B - radii.BottomLeftV, IX: L + widths[3] + inner.BottomLeftH, IY: B - widths[2] - inner.BottomLeftV),
+            },
+            _ => new[]
+            {
+                (OX: L + radii.BottomLeftH, OY: B - radii.BottomLeftV, IX: L + widths[3] + inner.BottomLeftH, IY: B - widths[2] - inner.BottomLeftV),
+                (OX: L + radii.TopLeftH, OY: T + radii.TopLeftV, IX: L + widths[3] + inner.TopLeftH, IY: T + widths[0] + inner.TopLeftV),
+            },
+        };
+        var keep = side switch
+        {
+            0 => (X: (L + R) / 2, Y: T),
+            1 => (X: R, Y: (T + B) / 2),
+            2 => (X: (L + R) / 2, Y: B),
+            _ => (X: L, Y: (T + B) / 2),
+        };
+        double grow = box.Width + box.Height + 64;
+        var poly = new List<(double X, double Y)>
+        {
+            (L - grow, T - grow), (R + grow, T - grow), (R + grow, B + grow), (L - grow, B + grow),
+        };
+        foreach (var (ox, oy, ix, iy) in corners)
+        {
+            if (Math.Abs(ox - ix) < 1e-9 && Math.Abs(oy - iy) < 1e-9) continue;
+            poly = ClipHalfPlane(poly, ox, oy, ix, iy, keep.X, keep.Y);
+            if (poly.Count == 0) break;
+        }
+        var path = new SKPath();
+        if (poly.Count > 0)
+        {
+            path.MoveTo((float)poly[0].X, (float)poly[0].Y);
+            for (int k = 1; k < poly.Count; k++) path.LineTo((float)poly[k].X, (float)poly[k].Y);
+            path.Close();
+        }
+        return path;
+    }
+
+    /// <summary>Clips a polygon to the half-plane of the line
+    /// through (ax, ay) and (bx, by) that contains (keepX, keepY).</summary>
+    private static List<(double X, double Y)> ClipHalfPlane(List<(double X, double Y)> poly, double ax, double ay, double bx, double by, double keepX, double keepY)
+    {
+        double Cross(double px, double py) => (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+        double keepSign = Cross(keepX, keepY) >= 0 ? 1 : -1;
+        var result = new List<(double X, double Y)>();
+        for (int i = 0; i < poly.Count; i++)
+        {
+            var cur = poly[i];
+            var prev = poly[(i + poly.Count - 1) % poly.Count];
+            double curCross = Cross(cur.X, cur.Y) * keepSign;
+            double prevCross = Cross(prev.X, prev.Y) * keepSign;
+            bool curIn = curCross >= 0, prevIn = prevCross >= 0;
+            if (curIn != prevIn)
+            {
+                double t = prevCross / (prevCross - curCross);
+                result.Add((prev.X + (cur.X - prev.X) * t, prev.Y + (cur.Y - prev.Y) * t));
+            }
+            if (curIn) result.Add(cur);
+        }
+        return result;
+    }
+
     /// <summary>Fills one band of one side: the trapezoid between
     /// inward depths t0 and t1, its corner cuts scaled by the same
     /// fraction of the adjacent sides' widths (so bands of
     /// adjacent sides meet cleanly). A legend gap on the top side
     /// is cut out of the fill.</summary>
+
     private static void FillBand(SKCanvas canvas, SKRect box, double[] widths, int side, double t0, double t1, SKPaint paint, Rect? legendGap)
     {
         var points = SideBand(box, widths, side, t0, t1);

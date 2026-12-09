@@ -19550,6 +19550,148 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - storage-interface checks not run");
 
+// ---- 274. border-radius resolution and paint, overflow paint
+// clipping (LED-72), and the th UA weight (investigation (l)
+// arms K3 and G2). Before this section the cascade carried only
+// the four logical-to-physical radius NAME mappings and nothing
+// read a radius value, so paint drew square corners everywhere:
+// the fx-radius fixture measured NCT corner fill 0.00 against
+// Chrome's design values on all seven arms, with identical
+// boxes. The cascade now expands border-radius (CssShorthand.
+// ExpandBorderRadius, wired into the offer pass, the pending
+// var() pass and the wide-keyword pass), BorderRadius resolves
+// the used radii (percentages per axis, the corner-overlap
+// scaling), and the paint consumers draw the curve: BorderPaint
+// as per-side rounded rings, the background color and layers
+// clipped to their boxes' curves, box-shadows following the
+// rounded shape, replaced content clipped to the content-edge
+// curve. Overflow clipping -- layout knew the scrollable
+// overflow but the painter never enforced a clip (arm G2's rail
+// painting past its card) -- is OverflowClip: per-fragment clip
+// paths from clip-container ancestors, to the padding box with
+// its radius curve, with the containing-block escape for
+// positioned descendants. The screenshot proof (fx-radius and
+// fx-overflow against Chrome 158, corner fractions and extents
+// equal) is in the ledger entry; these pins hold the geometry
+// in the gate. The th pin is arm K3: Chrome's UA sheet bolds
+// header cells and NCT's had no such rule (fx-bold2: the th
+// text measured at exactly its td width).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var radiusPage = """
+        <html><head><style>
+        body { margin: 0; }
+        div { width: 120px; height: 56px; }
+        #r1 { border-radius: 12px; background-color: rgb(241,196,15); }
+        #r2 { border-radius: 12px; border: 3px solid rgb(51,51,51); background-color: rgb(241,196,15); }
+        #r3 { border-bottom-left-radius: 12px; border-bottom-right-radius: 12px; border: 3px solid rgb(51,51,51); background-color: rgb(241,196,15); }
+        #r4 { border-radius: 50%; background-color: rgb(241,196,15); }
+        #r5 { border-radius: 12px; box-shadow: inset -2px -6px 10px rgba(0,0,0,0.45); background-color: rgb(241,196,15); }
+        #r6 { border-radius: 24px / 8px; background-color: rgb(241,196,15); }
+        #r7 { border-radius: 40px; background-color: rgb(241,196,15); }
+        #r8 { border-radius: 10px; background-image: linear-gradient(to bottom, rgb(255,0,0), rgb(0,0,255)); }
+        #r9 { --r: 14px; border-radius: var(--r); background-color: rgb(241,196,15); }
+        </style></head><body>
+        <div id="r1"></div><div id="r2"></div><div id="r3"></div><div id="r4"></div><div id="r5"></div>
+        <div id="r6"></div><div id="r7"></div><div id="r8"></div><div id="r9"></div>
+        </body></html>
+        """;
+    var radiusFetch = new StorageFetcher();
+    using var rView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), radiusFetch), radiusFetch, networkGrant);
+    await rView.LoadBytesAsync(Encoding.UTF8.GetBytes(radiusPage));
+    rView.Relayout(800, 600);
+    using var rSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 560));
+    rView.Paint(rSurface.Canvas, 800);
+    rSurface.Canvas.Flush();
+    using var rSnapshot = rSurface.Snapshot();
+    using var rBitmap = SkiaSharp.SKBitmap.FromImage(rSnapshot);
+    SkiaSharp.SKColor RPx(string id, double dx, double dy)
+    {
+        var node = rView.Document!.Descendants(rView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = rView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return rBitmap.GetPixel((int)(box.X + dx), (int)(box.Y + dy));
+    }
+    bool RNear(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 10 && Math.Abs(px.Green - g) <= 10 && Math.Abs(px.Blue - b) <= 10;
+    bool RDark(SkiaSharp.SKColor px) => px.Red < 110 && px.Green < 110 && px.Blue < 110;
+    Check(RNear(RPx("r1", 2, 2), 255, 255, 255) && RNear(RPx("r1", 60, 28), 241, 196, 15) && RNear(RPx("r1", 1, 28), 241, 196, 15),
+        "274: a 12px radius vacates the corner and keeps the edge midpoint and center (fx-radius arm a)");
+    Check(RNear(RPx("r2", 2, 2), 255, 255, 255) && RDark(RPx("r2", 5, 5)) && RNear(RPx("r2", 20, 20), 241, 196, 15),
+        "274: a border follows the radius curve -- white outside it, border tone on the diagonal band, background inside the padding edge (arm b)");
+    Check(RDark(RPx("r3", 1, 1)) && RNear(RPx("r3", 2, 59), 255, 255, 255),
+        "274: per-corner longhands round only their own corners -- the top-left stays square under its border, the bottom-left vacates (arm c)");
+    Check(RNear(RPx("r4", 2, 2), 255, 255, 255) && RNear(RPx("r4", 60, 2), 241, 196, 15) && RNear(RPx("r4", 2, 28), 241, 196, 15),
+        "274: 50% resolves per axis against the box (half the width horizontally, half the height vertically) (arm f)");
+    Check(RNear(RPx("r5", 2, 2), 255, 255, 255) && RNear(RPx("r5", 60, 28), 241, 196, 15) && RPx("r5", 60, 50).Green < 185,
+        "274: an inset box-shadow follows the rounded box -- the corner stays vacated and the shadow shades the bottom inside (arm e)");
+    Check(RNear(RPx("r6", 1, 1), 255, 255, 255) && RNear(RPx("r6", 12, 2), 241, 196, 15),
+        "274: slash radii are elliptical (24px / 8px): a point a circular 24px corner would vacate stays filled");
+    Check(RNear(RPx("r7", 2, 2), 255, 255, 255) && RNear(RPx("r7", 28, 1), 241, 196, 15),
+        "274: corner-overlap scaling shrinks 40px radii on a 56px-tall box by f = 56/80 (the top curve's apex sits at x=28, not x=40)");
+    Check(RNear(RPx("r8", 2, 2), 255, 255, 255) && RNear(RPx("r8", 60, 1), 255, 0, 0) && RNear(RPx("r8", 60, 55), 0, 0, 255),
+        "274: a gradient layer clips to the radius curve, not the square clip rect");
+    Check(RNear(RPx("r9", 2, 2), 255, 255, 255) && RNear(RPx("r9", 60, 28), 241, 196, 15),
+        "274: border-radius through var() expands in the pending pass and paints rounded");
+
+    var overflowPage = """
+        <html><head><style>
+        body { margin: 0; }
+        </style></head><body>
+        <div id="ov1" style="width:300px;height:60px;overflow-x:auto"><div style="width:640px;height:60px;background-color:rgb(192,57,43)"></div></div>
+        <div id="ov2" style="width:300px;height:60px;overflow:hidden"><div style="width:100px;height:200px;background-color:rgb(40,116,166)"></div></div>
+        <div id="ov4" style="width:200px;height:60px;overflow:hidden;border-radius:20px"><div style="width:200px;height:60px;background-color:rgb(30,132,73)"></div></div>
+        <div id="ov5" style="width:300px;height:60px;overflow:hidden;position:relative"><div style="position:absolute;left:340px;top:0;width:60px;height:40px;background-color:rgb(125,60,152)"></div></div>
+        <div id="ov6" style="width:300px;height:60px;overflow:hidden"><div style="position:absolute;left:340px;top:0;width:60px;height:40px;background-color:rgb(125,60,152)"></div></div>
+        <div id="ov3" style="width:300px;height:60px;overflow:visible"><div style="width:100px;height:200px;background-color:rgb(40,116,166)"></div></div>
+        </body></html>
+        """;
+    var overflowFetch = new StorageFetcher();
+    using var oView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), overflowFetch), overflowFetch, networkGrant);
+    await oView.LoadBytesAsync(Encoding.UTF8.GetBytes(overflowPage));
+    oView.Relayout(800, 600);
+    using var oSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    oView.Paint(oSurface.Canvas, 800);
+    oSurface.Canvas.Flush();
+    using var oSnapshot = oSurface.Snapshot();
+    using var oBitmap = SkiaSharp.SKBitmap.FromImage(oSnapshot);
+    SkiaSharp.SKColor OPx(string id, double dx, double dy)
+    {
+        var node = oView.Document!.Descendants(oView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = oView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return oBitmap.GetPixel((int)(box.X + dx), (int)(box.Y + dy));
+    }
+    bool ONear(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 10 && Math.Abs(px.Green - g) <= 10 && Math.Abs(px.Blue - b) <= 10;
+    Check(ONear(OPx("ov1", 150, 30), 192, 57, 43) && ONear(OPx("ov1", 350, 50), 255, 255, 255),
+        "274: an overflow-x:auto rail paints inside its card and clips at the right padding edge (investigation (l) arm G2)");
+    Check(ONear(OPx("ov2", 50, 30), 40, 116, 166) && ONear(OPx("ov2", 250, 100), 255, 255, 255),
+        "274: overflow:hidden clips a tall child at the padding box's bottom edge");
+    Check(ONear(OPx("ov4", 2, 2), 255, 255, 255) && ONear(OPx("ov4", 30, 30), 30, 132, 73),
+        "274: the overflow clip follows the padding box's radius curve -- the child fill vacates the rounded corner");
+    Check(ONear(OPx("ov5", 350, 20), 255, 255, 255),
+        "274: an absolutely positioned child of a positioned overflow container is clipped by it (its containing block is the container)");
+    Check(ONear(OPx("ov6", 350, -220), 125, 60, 152),
+        "274: an absolutely positioned child escapes a static overflow ancestor's clip (its containing block is above it)");
+    Check(ONear(OPx("ov3", 50, 150), 40, 116, 166),
+        "274: overflow:visible content still paints past its box (the control arm)");
+
+    var thPage = """
+        <html><head></head><body>
+        <table><tr><th>Protocol</th><td>Protocol</td></tr></table>
+        <div id="cs1" style="border-radius: 12px 24px"></div>
+        </body></html>
+        """;
+    var thFetch = new StorageFetcher();
+    using var tView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), thFetch), thFetch, networkGrant);
+    await tView.LoadBytesAsync(Encoding.UTF8.GetBytes(thPage));
+    tView.Relayout(800, 600);
+    Check((bool?)tView.Evaluate("(function(){ var th = getComputedStyle(document.querySelector('th')).fontWeight; var td = getComputedStyle(document.querySelector('td')).fontWeight; return th !== td && (th === 'bold' || th === '700'); })()") == true,
+        "274: the UA sheet bolds th (investigation (l) arm K3: the th text measured at exactly its td width before the rule)");
+    Check((bool?)tView.Evaluate("(function(){ var s = getComputedStyle(document.getElementById('cs1')); return s.getPropertyValue('border-top-left-radius').indexOf('12px') >= 0 && s.getPropertyValue('border-top-right-radius').indexOf('24px') >= 0; })()") == true,
+        "274: the two-value shorthand reaches the corner longhands in corner order (TL 12px, TR 24px)");
+    Console.WriteLine("Browser radius/overflow checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - radius/overflow checks not run");
+
+
 
 
 
