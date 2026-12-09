@@ -338,6 +338,7 @@ internal sealed class DomBindings : IDisposable
     private IntPtr swWorkerClass;
     private readonly List<IntPtr> swRegistrationWrappers = [];
     private string? lastControllerScope;
+    private SwPromiseCalls? swReadyCalls;
 
     // Native microtask support (Workstream A): the custom JSC build
     // exports NCTJSCEnqueueMicrotask, and callbacks ride the VM's own
@@ -22496,6 +22497,7 @@ internal sealed class DomBindings : IDisposable
         string? scope;
         try { scope = CurrentControllerScope(); }
         catch { return; }
+        CheckSwReady();
         if (string.Equals(scope, lastControllerScope, StringComparison.Ordinal)) return;
         lastControllerScope = scope;
         scheduler.Post(() =>
@@ -22659,28 +22661,28 @@ internal sealed class DomBindings : IDisposable
     {
         exception = IntPtr.Zero;
         if (SwContainerOf(obj) is not { } state || state.Bindings.disposed) return JSValueMakeUndefined(ctx);
-        // Ready resolves with the registration controlling the page when it
-        // settles; without a controller it rejects. No host round trip is
-        // needed (the bridge answers synchronously), but the task keeps the
-        // spec's async ordering.
         var bindings = state.Bindings;
+        if (bindings.swReadyCalls is { } existing) return existing.Promise;
         var promise = bindings.NewPromise(out var calls);
         if (promise == IntPtr.Zero || calls is null) { exception = bindings.MakeNamedError("TypeError", "The ready promise could not be created."); return JSValueMakeUndefined(ctx); }
-        bindings.scheduler.Post(() =>
-        {
-            try
-            {
-                if (bindings.disposed) { bindings.RejectPromise(calls, "AbortError", "The page is gone."); return; }
-                var pageUrl = bindings.navigation?.CurrentUrl;
-                WorkerRegistrationInfo? controller = null;
-                try { controller = pageUrl is not null ? bindings.serviceWorkerBridge?.ControllerFor(pageUrl) : null; }
-                catch { /* a host reporting failure rejects below */ }
-                if (controller is not null) bindings.ResolvePromise(calls, bindings.NewRegistrationWrapper(controller));
-                else bindings.RejectPromise(calls, "InvalidStateError", "No service worker controls the page.");
-            }
-            catch (Exception ex) { bindings.RejectPromise(calls, "TypeError", ex.Message); }
-        });
+        bindings.swReadyCalls = calls;
+        JSValueProtect(ctx, promise);
+        JSValueProtect(ctx, calls.Resolve);
+        bindings.CheckSwReady();
         return promise;
+    }
+
+    private void CheckSwReady()
+    {
+        if (disposed || swReadyCalls is not { Settled: false } calls) return;
+        var pageUrl = navigation?.CurrentUrl;
+        if (pageUrl is null || serviceWorkerBridge is null) return;
+        WorkerRegistrationInfo? registration;
+        try { registration = serviceWorkerBridge.ControllerFor(pageUrl); }
+        catch { return; }
+        if (registration is null) return;
+        ResolvePromise(calls, NewRegistrationWrapper(registration));
+        JSValueUnprotect(context, calls.Resolve);
     }
 
     private static IntPtr CallSwRegister(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -24004,6 +24006,12 @@ internal sealed class DomBindings : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        if (swReadyCalls is { } ready)
+        {
+            if (!ready.Settled) JSValueUnprotect(context, ready.Resolve);
+            JSValueUnprotect(context, ready.Promise);
+            swReadyCalls = null;
+        }
         foreach (var function in rafCallbacks.Values) JSValueUnprotect(context, function);
         rafCallbacks.Clear();
         if (timingObject != IntPtr.Zero) JSValueUnprotect(context, timingObject);

@@ -20927,7 +20927,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     });
     var swFetcher = new PageFetcher();
     using var swView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), swFetcher), swFetcher, networkGrant);
-    await swView.NavigateAsync(new Uri($"http://127.0.0.1:{sw.Port}/"));
+    await swView.NavigateAsync(new Uri($"http://127.0.0.1:{sw.Port}/a/page"));
     string Base() => $"http://127.0.0.1:{sw.Port}";
     async Task<string?> SW286(string script, int budgetMs = 12000)
     {
@@ -20943,9 +20943,15 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 
     Check(await SW286("var c = navigator.serviceWorker ? 'ns-ok' : 'ns-missing'; window.__sw286 = (typeof navigator.serviceWorker.register === 'function' && typeof navigator.serviceWorker.getRegistration === 'function' && typeof navigator.serviceWorker.getRegistrations === 'function') ? c : 'shape-bad';") == "ns-ok",
         "286: navigator.serviceWorker exposes register/getRegistration(s) (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
+    Check(await SW286("window.__ready286 = navigator.serviceWorker.ready; window.__readyState286 = 'pending'; window.__ready286.then(function (r) { window.__readyState286 = 'resolved:' + (r ? r.scope : String(r)); }, function (e) { window.__readyState286 = 'rejected:' + e.name; }); window.__sw286 = (window.__ready286 === navigator.serviceWorker.ready) ? 'same' : 'different';") == "same",
+        "286: ready returns the same promise before registration");
+    Check((swView.Evaluate("window.__readyState286") as string) == "pending",
+        "286: ready remains pending without a matching active registration");
     var swReg = await SW286("window.__cc = 'none'; navigator.serviceWorker.oncontrollerchange = function () { window.__cc = 'fired'; }; navigator.serviceWorker.register('/a-sw.js', { scope: '/a/' }).then(function (r) { window.__sw286 = r.scope + '|' + r.active.state + '|' + window.__cc; });");
     Check(swReg is not null && swReg.StartsWith(Base() + "/a/|activated|", StringComparison.Ordinal),
         "286: register resolves scope + active state and fires controllerchange (saw: " + (swReg ?? "none") + ")");
+    Check(await SW286("window.__ready286.then(function (r) { window.__sw286 = 'resolved:' + (r ? r.scope : String(r)); }, function (e) { window.__sw286 = 'rejected:' + e.name; });") == "resolved:" + Base() + "/a/",
+        "286: pending ready resolves after registration activates (saw: " + (swView.Evaluate("window.__sw286") as string ?? "pending") + ")");
     Check(swView.ActiveServiceWorkerCount == 1, "286: one service realm is tracked after registration");
     Check(await SW286("navigator.serviceWorker.getRegistration('/a/page').then(function (r) { window.__sw286 = r ? r.scope : 'none'; });") == Base() + "/a/",
         "286: getRegistration resolves the client URL to its registration");
@@ -20953,8 +20959,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "286: getRegistration resolves unknown scopes to undefined");
     Check(await SW286("navigator.serviceWorker.getRegistrations().then(function (rs) { window.__sw286 = rs.length + ':' + rs[0].scope; });") == "1:" + Base() + "/a/",
         "286: getRegistrations lists every registration");
-    Check(await SW286("navigator.serviceWorker.ready.then(function (r) { window.__sw286 = r.scope; }, function () { window.__sw286 = 'rejected'; });") == Base() + "/a/",
-        "286: ready resolves the controlling registration");
+    var swReady = await SW286("navigator.serviceWorker.ready.then(function (r) { window.__sw286 = 'resolved:' + (r ? r.scope : String(r)); }, function (e) { window.__sw286 = 'rejected:' + (e && e.name) + ':' + (e && e.message); });");
+    Check(swReady == "resolved:" + Base() + "/a/",
+        "286: ready resolves the controlling registration (saw: " + (swReady ?? "pending") + ")");
     Check(await SW286("var c = navigator.serviceWorker.controller; window.__sw286 = c ? c.scriptURL + '|' + c.state : 'none';") == Base() + "/a-sw.js|activated",
         "286: controller exposes the active handle with script URL and state");
     Check(await SW286("navigator.serviceWorker.register('/a-sw.js').then(function (r) { window.__sw286 = (r.installing === undefined ? 'inst-none' : 'inst-some') + '|' + (r.waiting === null ? 'wait-null' : 'wait-some') + '|' + (r.active ? r.active.state : 'no-active'); });") == "inst-none|wait-null|activated",
