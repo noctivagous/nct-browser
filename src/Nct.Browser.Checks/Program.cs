@@ -20206,6 +20206,125 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(Near277(Box277(collapse6View, "s3").W, 170) && Near277(Box277(collapse6View, "s3").H, 50) && Near277(Box277(collapse6View, "s3a").X - Box277(collapse6View, "s3").X, 5) && Near277(Box277(collapse6View, "s3a").W, 80) && Near277(Box277(collapse6View, "s3a").H, 40) && Near277(Box277(collapse6View, "s3b").X - Box277(collapse6View, "s3").X, 85), "277: a cell border beats the table's smaller border at the outer line (10 over 2: cells at +5, 80 wide)");
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - box-generation checks not run");
+// Section 278: the font-family decision block's three rulings
+// (user, 2026-12-09). (1a) LED-123: PageFetcher sends a constant
+// Accept-Language: en-US,en;q=0.9 on every client it composes --
+// before, it composed User-Agent/Cookie/Origin but never
+// Accept-Language, so bedrock (mozilla.org) answered the root URL
+// with its 48,529-byte language-selection document instead of
+// the 302 to the 113,342-byte /en-US/ homepage (section 270's
+// evidence; the live re-verification is in this section's ledger
+// entry). Pinned at the wire seam: MiniHttpServer records the
+// headers of the requests each of the fetcher's three client
+// instances makes. (3a) LED-54: the UA-monospace convention,
+// measured on Chrome 158 (headless probes on this rig) before
+// building -- the page below is the probe page: a bare <pre>
+// computes monospace at 13px and stands 45 tall for three lines
+// (section 205's control read: NCT 57, at the inherited 16px);
+// code/kbd/samp/tt, xmp and listing compute the same 13px; an
+// author monospace div computes 13px too -- the fixed default
+// follows the generic family, not the element; a named first
+// family ('Courier New', monospace) computes 16px, and so does
+// ui-monospace; monospace inside a font-size:32px container
+// computes 32px (an absolute supply anchors the size), inside a
+// font-size:1em container 13px (a relative supply does not break
+// the default chain), inside a 16px-length container 16px; an
+// explicit font-size:medium monospace div computes 13px; a serif
+// child of a default-chain monospace parent re-derives to 16px;
+// ten 'm' glyphs in the generic family measure 71.484375 wide
+// (a 0.5498em advance -- Consolas, the face the generic maps to;
+// 'Courier New' measures 96.015625, 0.6em at 16px). NCT's side
+// had two gaps: the generic already resolved to Consolas in the
+// renderer, but no size rule existed (the cascade now re-derives
+// a default-anchored size across the standard/fixed family
+// boundary -- engine, this section), and the UA sheet carried no
+// font-family rule for code/kbd/samp/tt at all (added, engine).
+// One boundary recorded, not fixed: Chrome's absolute-keyword
+// table reads small as 12px where NCT's CssFontSize table reads
+// 13px -- a pre-existing table delta, untouched here. (2c)
+// LED-135 is disposition-only and carries no code: the user
+// accepts the bounded ink-weight delta for now (ink -6..-8%
+// Arial-class, ~-16% Times, at identical geometry); its register
+// row stays OPEN with section 276's assessment standing.
+{
+    using var server278 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok278"));
+    var fetcher278 = new PageFetcher();
+    var uri278 = new Uri($"http://127.0.0.1:{server278.Port}/");
+    await fetcher278.FetchAsync(uri278);
+    Check(server278.Requests.Count >= 1 && server278.Requests[^1].Headers.TryGetValue("Accept-Language", out var alMain278) && alMain278 == "en-US,en;q=0.9",
+        "278: the document client sends the constant Accept-Language: en-US,en;q=0.9 (LED-123)");
+    await fetcher278.FetchCheckedAsync(uri278, _ => { });
+    Check(server278.Requests.Count >= 2 && server278.Requests[^1].Headers.TryGetValue("Accept-Language", out var alChecked278) && alChecked278 == "en-US,en;q=0.9",
+        "278: the checked subresource client sends the constant Accept-Language (LED-123)");
+    await fetcher278.FetchPreflightAsync(uri278, "GET", Array.Empty<string>(), null, _ => { });
+    Check(server278.Requests.Count >= 3 && server278.Requests[^1].Headers.TryGetValue("Accept-Language", out var alPreflight278) && alPreflight278 == "en-US,en;q=0.9",
+        "278: the preflight client sends the constant Accept-Language (LED-123)");
+}
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    bool Near278(double actual, double expected) => Math.Abs(actual - expected) <= 0.75;
+    async Task<BrowserPageView> Load278(string page)
+    {
+        var fetch = new StorageFetcher();
+        var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch), fetch, networkGrant);
+        await view.LoadBytesAsync(Encoding.UTF8.GetBytes(page));
+        view.Relayout(1280, 800);
+        return view;
+    }
+    var mono278Page = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
+        <pre id="pa">alpha beta
+        gamma delta
+        epsilon zeta</pre>
+        <div id="pe" style="white-space:pre;font-family:monospace">alpha beta
+        gamma delta
+        epsilon zeta</div>
+        <p><code id="cd">code</code> <kbd id="kb">kbd</kbd> <samp id="sm2">samp</samp> <tt id="tt">tt</tt></p>
+        <xmp id="xm">x</xmp>
+        <listing id="li">l</listing>
+        <div style="font-size:32px"><pre id="pb">x</pre><code id="cb">c</code></div>
+        <pre id="pc" style="font-size:20px">x</pre>
+        <div id="pd" style="font-family:monospace">plain</div>
+        <div id="monowrap" style="font-family:monospace">wrap <span id="serifchild" style="font-family:serif">serif</span></div>
+        <div style="font-size:1em"><pre id="emp">x</pre></div>
+        <div id="med" style="font-size:medium;font-family:monospace">med</div>
+        <div style="font-size:16px"><pre id="a1p">x</pre></div>
+        <pre id="a3" style="font-size:16px">x</pre>
+        <p><span id="mw" style="font-family:monospace">mmmmmmmmmm</span> <span id="pfm" style="font-family:'Courier New', monospace">mmmmmmmmmm</span></p>
+        </body></html>
+        """;
+    using var mono278View = await Load278(mono278Page);
+    string Fs278(string id) => (string)mono278View.Evaluate($"getComputedStyle(document.getElementById('{id}')).fontSize");
+    double H278(string id) => double.Parse((string)mono278View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    double W278(string id) => double.Parse((string)mono278View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Fs278("pa") == "13px" && Fs278("pe") == "13px",
+        $"278: a bare <pre> and an author monospace div compute the fixed 13px (Chrome 13px; got pre {Fs278("pa")}, div {Fs278("pe")})");
+    Check(Near278(H278("pa"), 45) && Near278(H278("pe"), 45),
+        $"278: the three-line pre stands at Chrome's 45 (NCT read 57 before; got pre {H278("pa")}, div {H278("pe")})");
+    Check(Fs278("cd") == "13px" && Fs278("kb") == "13px" && Fs278("sm2") == "13px" && Fs278("tt") == "13px",
+        $"278: code/kbd/samp/tt compute the fixed 13px (Chrome 13px; got {Fs278("cd")}/{Fs278("kb")}/{Fs278("sm2")}/{Fs278("tt")})");
+    Check(Fs278("xm") == "13px" && Fs278("li") == "13px",
+        $"278: xmp and listing compute the fixed 13px (Chrome 13px; got {Fs278("xm")}/{Fs278("li")})");
+    Check(Fs278("pb") == "32px" && Fs278("cb") == "32px",
+        $"278: monospace inside a 32px container inherits the anchored 32px (Chrome 32px; got {Fs278("pb")}/{Fs278("cb")})");
+    Check(Fs278("pc") == "20px",
+        $"278: a pre with its own font-size:20px computes 20px (Chrome 20px; got {Fs278("pc")})");
+    Check(Fs278("pd") == "13px",
+        $"278: a plain monospace div computes the fixed 13px -- the rule follows the family, not the element (Chrome 13px; got {Fs278("pd")})");
+    Check(Near278(W278("pfm"), 96.015625),
+        $"278: a named first family ('Courier New', monospace) stays at the standard size -- ten m glyphs measure 96.02 (0.6em at 16px; got {W278("pfm")})");
+    Check(Fs278("monowrap") == "13px" && Fs278("serifchild") == "16px",
+        $"278: a serif child of a default-chain monospace parent re-derives to 16px (Chrome 16px; got parent {Fs278("monowrap")}, child {Fs278("serifchild")})");
+    Check(Fs278("emp") == "13px",
+        $"278: a relative (1em) ancestor does not break the default chain -- the pre computes 13px (Chrome 13px; got {Fs278("emp")})");
+    Check(Fs278("med") == "13px",
+        $"278: an explicit font-size:medium monospace div takes the fixed default 13px (Chrome 13px; got {Fs278("med")})");
+    Check(Fs278("a1p") == "16px" && Fs278("a3") == "16px",
+        $"278: an absolute 16px supply anchors the size -- the pre below it and a pre sized 16px compute 16px (Chrome 16px; got {Fs278("a1p")}/{Fs278("a3")})");
+    Check(Near278(W278("mw"), 71.484375),
+        $"278: ten m glyphs in the generic family measure Consolas' 0.5498em advance at 13px (71.48; got {W278("mw")})");
+}
+else Console.WriteLine("278: skipped (native engines unavailable)");
 
 
 

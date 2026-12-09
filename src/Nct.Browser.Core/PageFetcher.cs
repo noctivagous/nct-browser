@@ -64,6 +64,18 @@ public class PageFetcher : IResourceFetcher
     /// already presents.</summary>
     public const string UserAgentString = "NctBrowser/0.1";
 
+    /// <summary>The Accept-Language every client of this fetcher
+    /// sends (user ruling 2026-12-09, register LED-123): a constant
+    /// en-US value matching the browser's build and test posture.
+    /// Before this the fetcher composed User-Agent, Cookie and
+    /// Origin but never Accept-Language, so language-negotiating
+    /// servers (mozilla.org's bedrock) served their 48,529-byte
+    /// language-selection document at the root URL instead of the
+    /// 302 to the 113,342-byte /en-US/ homepage. A locale-derived
+    /// value is a product feature for later (no locale-setting
+    /// infrastructure exists); the constant is the ruled shape.</summary>
+    public const string AcceptLanguageString = "en-US,en;q=0.9";
+
     /// <summary>Host-set override for the presented identity, or
     /// null (the default) to present UserAgentString. Headless
     /// tooling pins both engines to one user agent so a comparison
@@ -85,6 +97,7 @@ public class PageFetcher : IResourceFetcher
     {
         var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, AllowAutoRedirect = allowRedirect, CookieContainer = cookies.Container, UseCookies = true });
         client.DefaultRequestHeaders.UserAgent.ParseAdd(EffectiveUserAgent);
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", AcceptLanguageString);
         return client;
     }
 
@@ -143,6 +156,7 @@ public class PageFetcher : IResourceFetcher
         };
         var client = new HttpClient(handler);
         client.DefaultRequestHeaders.UserAgent.ParseAdd(EffectiveUserAgent);
+        client.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", AcceptLanguageString);
         return client;
     }
 
