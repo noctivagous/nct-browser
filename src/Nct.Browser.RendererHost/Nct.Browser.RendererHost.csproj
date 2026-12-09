@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>Nct.Browser.RendererHost</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Nct.Browser.Core\Nct.Browser.Core.csproj" />
+    <ProjectReference Include="..\Nct.Browser.Rendering\Nct.Browser.Rendering.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- Same ignored native provisioning as Core: the renderer is the
+         process that executes page scripts and parses page bytes. -->
+    <None Include="..\Nct.Browser.Core\Lexbor\native\win-x64\nctlexbor.dll" Link="nctlexbor.dll"
+      CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\Nct.Browser.Core\Lexbor\native\win-x64\nctlexbor.dll')" />
+    <None Include="..\Nct.Browser.Core\JavaScript\native\win-x64\*.dll" TargetPath="%(Filename)%(Extension)"
+      CopyToOutputDirectory="PreserveNewest" Condition="Exists('..\Nct.Browser.Core\JavaScript\native\win-x64')" />
+  </ItemGroup>
+</Project>
