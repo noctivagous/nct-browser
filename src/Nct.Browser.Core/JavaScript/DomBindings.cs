@@ -17414,13 +17414,8 @@ internal sealed class DomBindings : IDisposable
     /// (the ordinary checked fetch); "use-credentials" (any
     /// case) is the credentialed CORS mode; anything else
     /// present is the anonymous CORS mode.</summary>
-    private static PageScriptCorsMode CrossOriginModeOf(BrowserDocument.Node node)
-    {
-        var attribute = node.GetAttribute("crossorigin");
-        if (attribute is null) return PageScriptCorsMode.None;
-        return string.Equals(attribute, "use-credentials", StringComparison.OrdinalIgnoreCase)
-            ? PageScriptCorsMode.UseCredentials : PageScriptCorsMode.Anonymous;
-    }
+    private static PageScriptCorsMode CrossOriginModeOf(BrowserDocument.Node node) =>
+        SubresourceCorsMode.FromCrossoriginAttribute(node.GetAttribute("crossorigin"));
 
     /// <summary>Subresource Integrity for a fetched dynamic
     /// classic script (DS4; the eligibility rule and the
