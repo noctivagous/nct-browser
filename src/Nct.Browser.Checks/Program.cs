@@ -19059,6 +19059,54 @@ if (JavaScriptCoreEngine.IsAvailable)
 else Console.WriteLine("266: skipped (no JSC)");
 
 
+// ---------------------------------------------------------------------
+// 268: a zero-height atomic inline with vertical-align: middle no
+// longer aborts layout (layout-compare exception item, signature
+// 3; source: the exception investigation, which reproduced the
+// throw deterministically). Collect's middle branch substitutes a
+// synthetic baseline of half the margin-box height plus half the
+// x-height, but did not re-grow the item's height to contain it:
+// an atomic shorter than the x-height -- an empty inline-block, a
+// replaced element at height 0 before its load, a 6px box under a
+// 7.156px x-height -- became (width, height, baseline above
+// height), and the line builder's entry validation threw
+// "Invalid or duplicate line item", aborting the whole run
+// (fx-slashdot box203 at baseline 3.111, the live rust-lang box8
+// at 6.551). The atomic construction now re-applies the plain
+// path's containment after the middle substitution; the element's
+// own fragment keeps its border box -- only the line item grows.
+// The replaced member of the family is not pinned here: in this
+// harness a failed or src-less img takes NCT's default replaced
+// sizing (~150 tall) rather than height 0 -- a separate,
+// pre-existing divergence; the pending-load height-0 state that
+// fired live is the same construction and branch these pins
+// exercise. Chrome 158 measures for the fixture page (16px
+// default font, x-height 7.156): every line is the 18px strut
+// height; the empty middle span's top sits 10.422 below its
+// paragraph's top (the 14px baseline minus half the x-height),
+// the baseline-aligned control's at 14 (its bottom margin edge on
+// the baseline), the 6px middle span's at 7.422 (its midpoint on
+// baseline minus half x-height, less its half height).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var va268Fetcher = new Va268Fetcher();
+    using var va268View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), va268Fetcher), va268Fetcher, networkGrant);
+    await va268View.NavigateAsync(new Uri("http://vam268.test/"));
+    double Y268(string id) => double.Parse((string)va268View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double H268(string id) => double.Parse((string)va268View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    double W268(string id) => double.Parse((string)va268View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(H268("p1") - 18) < 0.6 && Math.Abs(H268("s1")) < 0.01 && Math.Abs(W268("s1") - 80) < 0.01,
+        $"268: an empty middle-aligned inline-block lays out instead of throwing (line {H268("p1")}, span {W268("s1")}x{H268("s1")})");
+    Check(Math.Abs(Y268("s1") - Y268("p1") - 10.422) < 0.6,
+        $"268: the empty middle span's top sits at baseline minus half x-height (offset {Y268("s1") - Y268("p1")})");
+    Check(Math.Abs(H268("p2") - 18) < 0.6 && Math.Abs(Y268("s2") - Y268("p2") - 14) < 0.6,
+        $"268: the baseline-aligned empty control is unchanged (offset {Y268("s2") - Y268("p2")})");
+    Check(Math.Abs(H268("p3") - 18) < 0.6 && Math.Abs(H268("s3") - 6) < 0.01 && Math.Abs(Y268("s3") - Y268("p3") - 7.422) < 0.6,
+        $"268: a middle atomic shorter than the x-height keeps its border box and centres (offset {Y268("s3") - Y268("p3")}, span height {H268("s3")})");
+}
+else Console.WriteLine("268: skipped (native engines unavailable)");
+
+
 
 
 
@@ -21379,6 +21427,35 @@ sealed class Flex209Fetcher : PageFetcher
         "<div id=\"d\"><span id=\"g1\">First</span> <span id=\"g2\">Second</span></div>" +
         "<div id=\"e\"><span id=\"p1\">A</span> <span id=\"p2\">B</span></div>" +
         "<div id=\"f\"><span id=\"q1\">A</span> <span id=\"q2\">B</span></div>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+/// <summary>Serves the section 268 page: an empty inline-block
+/// under vertical-align: middle (the throwing shape), a
+/// baseline-aligned empty control, and a 6px middle-aligned
+/// inline-block shorter than the x-height, each on its own text
+/// line.</summary>
+sealed class Va268Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head></head><body>" +
+        "<p id=\"p1\">before <span id=\"s1\" style=\"display:inline-block;width:80px;vertical-align:middle\"></span> after</p>" +
+        "<p id=\"p2\">before <span id=\"s2\" style=\"display:inline-block;width:80px\"></span> after</p>" +
+        "<p id=\"p3\">before <span id=\"s3\" style=\"display:inline-block;width:80px;height:6px;vertical-align:middle\"></span> after</p>" +
         "</body></html>";
 
     public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
