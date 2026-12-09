@@ -1960,8 +1960,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Check(Near(taw, 168) && Near(tah, 36), $"metrics: a 20x2 textarea is 168x36 (got {taw}x{tah})");
     var mLayout = mView.Relayout(800, 600)!;
     double FragY(string id) => mLayout.Fragments.First(f => f.SourceNodeId == MById(id).Id).BorderBox.Y;
-    Check(Near(FragY("after") - FragY("ta"), 40),
-        "metrics: a textarea's line grows by the strut descent below its bottom edge (bottom-edge baseline)");
+    Check(Near(FragY("after") - FragY("ta"), 36),
+        "metrics: a textarea's line takes the textarea's own height in this quirks-mode document (corrected at section 270: Chrome 158 measures 36 for this exact construction in quirks mode; the strut-descent growth to 40 the pin previously expected is Chrome's standards-mode value for it)");
     var (dw, dh) = MBox("dt");
     Check(Math.Abs(dw - 116.3) <= 1.5 && Near(dh, 21), $"metrics: a date input takes Chrome's field width (got {dw}x{dh})");
     var (rw, rh) = MBox("rg");
@@ -12576,8 +12576,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "161: the fixed element itself still sits at its top offset");
     Check(B161("document.getElementById('ctl161').getBoundingClientRect().y === 212 ? 'yes' : 'no'"),
         "161: the plain control chain (no wrapper in the way) collapses as before");
-    Check(B161("(function(){ var pm = document.getElementById('pm161c'); var c = document.getElementById('content161c'); return (pm.getBoundingClientRect().y - c.getBoundingClientRect().y === 100) ? 'yes' : 'no'; })()"),
-        "161: in-flow inline content still ends the chain (the margin applies inside the parent, below the 44px line box: 44 + 56 = 100 below the parent's top)");
+    Check(B161("(function(){ var pm = document.getElementById('pm161c'); var c = document.getElementById('content161c'); return (pm.getBoundingClientRect().y - c.getBoundingClientRect().y === 96) ? 'yes' : 'no'; })()"),
+        "161: in-flow inline content still ends the chain (the margin applies inside the parent, below the 40px line box: 40 + 56 = 96 below the parent's top; corrected at section 270 -- this document is quirks-mode and Chrome 158 sizes the line by its content alone, the inline-block's own 40; the 44 the pin previously expected was the strut-included value)");
 
     Console.WriteLine("margin-chain anonymous wrapper checks passed");
 }
@@ -16253,10 +16253,13 @@ else Console.WriteLine("215: skipped (native engines unavailable)");
 // this tree. This section pins the closure on the arXiv shape
 // itself (a flex link whose only child is a viewBox-only SVG img
 // at a CSS height), a raster control, a grid child, and the
-// block-container contrast, where the strut DOES apply and the
-// container stands taller: the line-box behaviour both engines
-// agree on, and the proof the flex shapes are not merely taking
-// the block path.
+// block-container contrast. NOTE (section 270): this fixture's
+// document is quirks-mode, where Chrome sizes a line by its
+// content alone, so the block container stands at the img's
+// height exactly like the flex shapes; the taller-by-the-strut-
+// descent contrast originally pinned here is the standards-mode
+// value for the construction, corrected at section 270 on Chrome
+// 158's measure of it in both modes.
 if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
     var flex216Fetcher = new Flex216Fetcher();
@@ -16272,8 +16275,8 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         $"216: page: a flex container whose only child is a height-set raster img stands at 39 (container {H216("fb")})");
     Check(Math.Abs(H216("fc") - 35) < 0.6,
         $"216: page: a grid container's replaced child stands at its own height (container {H216("fc")})");
-    Check(H216("fd") - H216("fa") > 3 && H216("fd") - H216("fa") < 5.5,
-        $"216: page: the same img in a block container keeps the line box's strut descent (block {H216("fd")} against flex {H216("fa")})");
+    Check(Math.Abs(H216("fd") - H216("fa")) < 0.6,
+        $"216: page: the same img in a block container stands at the img's height too in this quirks-mode document (block {H216("fd")} against flex {H216("fa")}; corrected at section 270 -- the pin previously expected the line box's strut descent, which is the standards-mode value for this construction; Chrome 158 in quirks mode sizes the line by its content alone)");
 }
 else Console.WriteLine("216: skipped (native engines unavailable)");
 
@@ -19250,6 +19253,86 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("269: skipped (native engines unavailable)");
 
+// ---------------------------------------------------------------------
+// 270: the Group 3 mechanisms (register LED-94's tranche). Four
+// engine mechanisms, each isolated fixture-first against Chrome 158
+// and verified live before landing:
+// (a) SD3 -- the intrinsic (min/max-content) walks took a border-box
+// specified width at face value; used layout floors it at the
+// padding+border sum, so a shrink-to-fit container measured up to
+// the padding short and wrapped its own contents (Slashdot's
+// UL.nav-site and its .sd-mini icon: width 12, padding 0 8px). The
+// min/max-width clamps in the intrinsic walks take the same floor.
+// (b) #bottomadtable -- auto side margins on a shrink-to-fit table
+// were resolved before the table knew its width and stayed zero;
+// the table branch now resolves them after the shrink-wrap
+// assignment and translates the laid-out children with the box
+// (live: the table moved from x=33 to Chrome's x=475, dx -442 -> 0).
+// (c) the quirks-mode line height calculation quirk: a line with
+// content of its own is sized by that content alone -- the block
+// strut does not participate, and the line's extent is taken from
+// its non-break fragments (the break items carry the strut's size
+// into the breaker's bounds union); a contentless line (a forced
+// break's empty line, a clearing break's line) keeps the strut.
+// (d) the quirks-mode UA form margin: form { margin-bottom: 1em },
+// the em on the form's own font-size, suppressed by any author
+// supply of margin-bottom (HN's footer cell was short exactly the
+// missing 1em once (c) had closed the line side).
+// Chrome 158 measures for the two fixture pages (Arial): standards
+// -- a1 66 wide with the icon used at 16, a2 78, a3 70, a4 66;
+// b1 x 195, b2 x 390, b3 x 145; the standards form control shows
+// no gap. Quirks -- r1 11 tall, r5 10, r2 36, r7 22; the form
+// gaps are 16 (1em at the form's 16px), 0 (author margin:0) and
+// 20 (1em at the form's own 20px inside a 10px wrapper).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var s270Fetcher = new G270Fetcher();
+    using var s270View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s270Fetcher), s270Fetcher, networkGrant);
+    await s270View.NavigateAsync(new Uri("http://g270s.test/"));
+    double X270(string id) => double.Parse((string)s270View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().left)"), CultureInfo.InvariantCulture);
+    double Y270(string id) => double.Parse((string)s270View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double W270(string id) => double.Parse((string)s270View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    double H270(string id) => double.Parse((string)s270View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    bool Near270(double v, double want) => Math.Abs(v - want) < 0.6;
+    Check(Near270(W270("a1"), 66) && Near270(W270("a1i"), 16),
+        $"270: a border-box box whose specified width (12) sits under its padding floor (16) contributes the floored 16 to a shrink-to-fit parent's intrinsic width (container {W270("a1")} want 66, icon {W270("a1i")} want 16; before the fix the container measured 62 and wrapped)");
+    Check(Near270(W270("a2"), 78),
+        $"270: the content-box control is untouched (container {W270("a2")} want 78 = 12 + 16 of padding + 50)");
+    Check(Near270(W270("a3"), 70),
+        $"270: a border-box width above the floor is untouched (container {W270("a3")} want 70 = 20 + 50)");
+    Check(Near270(W270("a4"), 66) && Near270(W270("a4i"), 16),
+        $"270: a border-box max-width clamp (10) under the padding floor floors the same way in the intrinsic walks (container {W270("a4")} want 66, icon {W270("a4i")} want 16)");
+    Check(Near270(X270("b1"), 195),
+        $"270: auto side margins centre a shrink-to-fit table once its width is known (b1 x {X270("b1")} want 195 = (400 - 10) / 2; before the fix the margins stayed zero and the table sat at the container's left edge)");
+    Check(Near270(X270("b2"), 390),
+        $"270: a lone margin-left:auto on a shrink-to-fit table takes the whole leftover (b2 x {X270("b2")} want 390)");
+    Check(Near270(X270("b3"), 145),
+        $"270: the specified-width table control centres as before (b3 x {X270("b3")} want 145)");
+    Check(Near270(Y270("f1s") - Y270("f1"), 10),
+        $"270: standards mode has no UA form margin -- the sibling follows the form directly (gap {Y270("f1s") - Y270("f1") - H270("f1")} want 0)");
+    using var q270View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), s270Fetcher), s270Fetcher, networkGrant);
+    await q270View.NavigateAsync(new Uri("http://g270q.test/"));
+    double Y270q(string id) => double.Parse((string)q270View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().top)"), CultureInfo.InvariantCulture);
+    double H270q(string id) => double.Parse((string)q270View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().height)"), CultureInfo.InvariantCulture);
+    Check(Near270(H270q("r1"), 11),
+        $"270: in quirks mode a line with small text of its own is sized by that content alone, without the block strut (r1 h {H270q("r1")} want 11; the strut would give 18)");
+    Check(Near270(H270q("r5"), 10),
+        $"270: in quirks mode a replaced-only line takes the replaced height (r5 h {H270q("r5")} want 10)");
+    Check(Near270(H270q("r2"), 36),
+        $"270: a contentless line in quirks mode keeps the strut (r2 h {H270q("r2")} want 36 = two strut lines)");
+    Check(Near270(H270q("r7"), 22),
+        $"270: two small-text lines in quirks mode size by their content throughout (r7 h {H270q("r7")} want 22 = 2 x 11)");
+    Check(Near270(Y270q("e1s") - Y270q("e1") - H270q("e1"), 16),
+        $"270: in quirks mode a form carries a 1em UA margin-bottom (gap {Y270q("e1s") - Y270q("e1") - H270q("e1")} want 16 at the form's 16px)");
+    Check(Near270(Y270q("e3s") - Y270q("e3") - H270q("e3"), 0),
+        $"270: an author margin on the form suppresses the quirks UA margin (gap {Y270q("e3s") - Y270q("e3") - H270q("e3")} want 0)");
+    Check(Near270(Y270q("e5s") - Y270q("e5") - H270q("e5"), 20),
+        $"270: the quirks form margin's em resolves on the form's own font-size, not its parent's (gap {Y270q("e5s") - Y270q("e5") - H270q("e5")} want 20 at 20px inside a 10px wrapper)");
+}
+else Console.WriteLine("270: skipped (native engines unavailable)");
+
+
+
 
 
 
@@ -21593,6 +21676,39 @@ sealed class Flex209Fetcher : PageFetcher
 /// with an inline script, so the loaded page has an engine and
 /// the gate path (not the engineless passthrough) is what the
 /// section's WithEngineGate pin runs.</summary>
+sealed class G270Fetcher : PageFetcher
+{
+    private const string StandardsHtml = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; font-size: 16px; }
+.row { clear: both; }
+</style></head><body>
+<div class="row"><div id="a1" style="float:left"><span id="a1i" style="display:inline-block;box-sizing:border-box;width:12px;padding:0 8px;height:10px"></span><span style="display:inline-block;width:50px;height:10px"></span></div></div>
+<div class="row"><div id="a2" style="float:left"><span style="display:inline-block;box-sizing:content-box;width:12px;padding:0 8px;height:10px"></span><span style="display:inline-block;width:50px;height:10px"></span></div></div>
+<div class="row"><div id="a3" style="float:left"><span style="display:inline-block;box-sizing:border-box;width:20px;padding:0 8px;height:10px"></span><span style="display:inline-block;width:50px;height:10px"></span></div></div>
+<div class="row"><div id="a4" style="float:left"><span id="a4i" style="display:inline-block;box-sizing:border-box;width:30px;max-width:10px;padding:0 8px;height:10px"></span><span style="display:inline-block;width:50px;height:10px"></span></div></div>
+<div class="row" style="width:400px"><table id="b1" style="margin-left:auto;margin-right:auto;border-collapse:collapse"><tbody><tr><td style="padding:0"><div style="width:10px;height:10px"></div></td></tr></tbody></table></div>
+<div class="row" style="width:400px"><table id="b2" style="margin-left:auto;border-collapse:collapse"><tbody><tr><td style="padding:0"><div style="width:10px;height:10px"></div></td></tr></tbody></table></div>
+<div class="row" style="width:400px"><table id="b3" style="width:110px;margin-left:auto;margin-right:auto;border-collapse:collapse"><tbody><tr><td style="padding:0"><div style="width:10px;height:10px"></div></td></tr></tbody></table></div>
+<div class="row" id="f1w"><form id="f1" style="font-size:16px"><div style="height:10px"></div></form><div id="f1s" style="height:5px"></div></div>
+</body></html>
+""";
+    private const string QuirksHtml = """
+<html><head><meta charset="utf-8"><style>
+body { margin: 0; font-family: Arial; font-size: 16px; }
+</style></head><body>
+<div id="r1" style="font-size:10px">small text</div>
+<div id="r5"><img width="20" height="10" alt=""></div>
+<div id="r2">line<br><br></div>
+<div id="r7" style="font-size:10px">one<br>two</div>
+<div id="e1w"><form id="e1" style="font-size:16px"><div style="height:10px"></div></form><div id="e1s" style="height:5px"></div></div>
+<div id="e3w"><form id="e3" style="font-size:16px;margin:0"><div style="height:10px"></div></form><div id="e3s" style="height:5px"></div></div>
+<div id="e5w" style="font-size:10px"><form id="e5" style="font-size:20px"><div style="height:10px"></div></form><div id="e5s" style="height:5px"></div></div>
+</body></html>
+""";
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(uri.Host.StartsWith("g270q", StringComparison.Ordinal) ? QuirksHtml : StandardsHtml)));
+}
 sealed class Gate269Fetcher : PageFetcher
 {
     private const string Html = "<!DOCTYPE html><html><head><script>window.__gate269 = 1;</script></head><body><p id=\"g269\">gate</p></body></html>";
