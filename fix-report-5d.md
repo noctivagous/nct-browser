@@ -8,7 +8,7 @@ Worktree: `C:\dev\nct-fix-wa`, detached.
 - HEAD at dispatch (verified `git rev-parse HEAD` at session start):
   `8e719b22a78683e8e67035fb4d448b1bf398dac6`
 - This session's commit (Program.cs relayout-split re-staging + this report):
-  recorded below.
+  `d696acc17e9cdccb115fc3626a7bb0c3cdbedacd`
 - Tracked tree at dispatch was clean (only pre-existing untracked raw gate
   files from earlier batches; staging directories untracked, never committed).
 
@@ -191,6 +191,7 @@ pin 20687.
   fix-report-5d.md (named files only; raw gate files untracked, never
   staged).
 - `git push agent HEAD:candidate/web-animations` -- pushed
-  `8e719b2..<new>`; verified with
-  `git ls-remote agent candidate/web-animations` = `<value>`.
+  `8e719b2..d696acc`; verified with
+  `git ls-remote agent candidate/web-animations` =
+  `d696acc17e9cdccb115fc3626a7bb0c3cdbedacd`.
 - Record commit (this file only): verified with the same ls-remote value.
