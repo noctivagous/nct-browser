@@ -24,6 +24,13 @@ internal sealed class TabManager
     public static readonly IReadOnlyList<string> GroupColors =
         ["#E57373", "#F06292", "#BA68C8", "#7986CB", "#64B5F6", "#4DB6AC", "#81C784", "#FFD54F", "#FF8A65", "#A1887F"];
 
+    public static string NextGroupColor(string current)
+    {
+        var index = 0;
+        while (index < GroupColors.Count && !GroupColors[index].Equals(current, StringComparison.Ordinal)) index++;
+        return GroupColors[(index + 1) % GroupColors.Count];
+    }
+
     public TabGroup CreateGroup(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Group name must not be empty.", nameof(name));

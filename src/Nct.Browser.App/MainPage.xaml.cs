@@ -170,8 +170,7 @@ public partial class MainPage : ContentPage
         commands.Register<Guid>("Group.NextColor", id =>
         {
             var current = tabs.Groups.First(group => group.Id == id).Color;
-            var next = TabManager.GroupColors[(TabManager.GroupColors.IndexOf(current) + 1) % TabManager.GroupColors.Count];
-            tabs.UpdateGroup(id, color: next);
+            tabs.UpdateGroup(id, color: TabManager.NextGroupColor(current));
             sessionDirty = true;
             RenderTabs();
             return Task.CompletedTask;
@@ -194,6 +193,10 @@ public partial class MainPage : ContentPage
         commands.Register<Uri>("Reading.Open", uri => NavigateToAsync(uri));
         commands.Register("Tab.Search", OpenTabSwitcherAsync, "Search and switch tabs");
         commands.Register("Palette.Open", OpenPaletteAsync, "Show the command palette");
+        commands.Register("Find.Open", () => { OpenFind(); return Task.CompletedTask; }, "Find in page");
+        commands.Register("Find.Next", () => { StepFind(1); return Task.CompletedTask; });
+        commands.Register("Find.Prev", () => { StepFind(-1); return Task.CompletedTask; });
+        commands.Register("Find.Close", () => { CloseFind(); return Task.CompletedTask; });
         commands.Register("Settings.Open", OpenSettingsAsync);
         commands.Register("Site.Info", () => { ShowSiteInfo(); return Task.CompletedTask; });
         commands.Register<Uri>("Site.ClearData", uri => { ClearSiteData(uri); return Task.CompletedTask; });
@@ -356,6 +359,94 @@ public partial class MainPage : ContentPage
     {
         try { await Navigation.PushModalAsync(new CommandPalettePage(commands)); }
         catch (Exception ex) { SetStatus($"Command palette unavailable: {ex.Message}"); BrowserDebugLog.LogException("palette", ex); }
+    }
+
+    private IReadOnlyList<FindMatch> findMatches = [];
+    private int findIndex = -1;
+
+    private void OpenFind()
+    {
+        if (view.CurrentUri is null && view.Layout is null) { SetStatus("Nothing to search yet."); return; }
+        FindBar.IsVisible = true;
+        FindEntry.Focus();
+        RefreshFindMatches();
+    }
+
+    private void CloseFind()
+    {
+        FindBar.IsVisible = false;
+        findMatches = [];
+        findIndex = -1;
+        FindCount.Text = "";
+        FocusCanvasForKeys();
+    }
+
+    private void OnFindTextChanged(object? sender, TextChangedEventArgs e) => RefreshFindMatches();
+
+    private void OnFindNext(object? sender, EventArgs e) => StepFind(1);
+
+    private void OnFindPrev(object? sender, EventArgs e) => StepFind(-1);
+
+    private void OnFindClose(object? sender, EventArgs e) => CloseFind();
+
+    private void RefreshFindMatches()
+    {
+        if (!FindBar.IsVisible) return;
+        var query = FindEntry.Text ?? "";
+        findMatches = CollectFindMatches(query);
+        findIndex = findMatches.Count == 0 ? -1 : 0;
+        UpdateFindCount();
+        if (findIndex >= 0) ScrollToFindMatch();
+    }
+
+    private void StepFind(int delta)
+    {
+        if (!FindBar.IsVisible) { OpenFind(); return; }
+        RefreshFindMatchesQuiet();
+        if (findMatches.Count == 0) return;
+        findIndex = (findIndex + delta + findMatches.Count) % findMatches.Count;
+        UpdateFindCount();
+        ScrollToFindMatch();
+    }
+
+    private void RefreshFindMatchesQuiet()
+    {
+        var query = FindEntry.Text ?? "";
+        var fresh = CollectFindMatches(query);
+        if (!fresh.SequenceEqual(findMatches))
+        {
+            findMatches = fresh;
+            findIndex = findMatches.Count == 0 ? -1 : 0;
+            UpdateFindCount();
+        }
+    }
+
+    private IReadOnlyList<FindMatch> CollectFindMatches(string query)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(query) || view.Document is not { } document || view.Layout is not { } layout) return [];
+            var nodes = document.Descendants(document.DocumentNode)
+                .Where(node => node.Kind == Nct.Layout.Browser.BrowserNodeKind.Text && node.Id is not null && !string.IsNullOrEmpty(node.Text))
+                .Select(node => (node.Id!, node.Text!)).ToArray();
+            var units = Nct.Browser.Rendering.SelectionGeometry.Units(layout)
+                .Select(unit => new FindUnit(unit.NodeId, unit.Text, unit.Start, unit.Rect.X, unit.Rect.Y, unit.Rect.Width, unit.Rect.Height)).ToArray();
+            return FindInPage.Search(nodes, units, query);
+        }
+        catch (Exception ex) { BrowserDebugLog.LogException("find", ex); return []; }
+    }
+
+    private void UpdateFindCount() => FindCount.Text = findMatches.Count == 0
+        ? ((FindEntry.Text ?? "").Length == 0 ? "" : "No matches")
+        : $"{findIndex + 1} of {findMatches.Count}";
+
+    private void ScrollToFindMatch()
+    {
+        if (findIndex < 0 || findIndex >= findMatches.Count) return;
+        var match = findMatches[findIndex];
+        var zoom = tabs.ActiveTab.Zoom;
+        var targetY = Math.Max(0, ZoomGeometry.ToDips(match.Y + match.Height / 2, Density, zoom) - Scroller.Height / 2);
+        _ = Scroller.ScrollToAsync(Scroller.ScrollX, targetY, false);
     }
 
     private void OnSettings(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Settings.Open");
@@ -1142,6 +1233,7 @@ public partial class MainPage : ContentPage
             Bind(Windows.System.VirtualKey.M, Windows.System.VirtualKeyModifiers.Control, "Tab.ToggleMuteActive");
             Bind(Windows.System.VirtualKey.A, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.Search");
             Bind(Windows.System.VirtualKey.P, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Palette.Open");
+            Bind(Windows.System.VirtualKey.F, Windows.System.VirtualKeyModifiers.Control, "Find.Open");
             Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.ReopenClosed");
             Bind(Windows.System.VirtualKey.L, Windows.System.VirtualKeyModifiers.Control, "Nav.FocusAddress");
             Bind(Windows.System.VirtualKey.D, Windows.System.VirtualKeyModifiers.Control, "Bookmark.Add");

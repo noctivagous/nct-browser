@@ -112,6 +112,10 @@ Check(shellTabs.Groups.Count == 0 && thirdShellTab.GroupId is null, "removing a 
 try { shellTabs.SetTabGroup(thirdShellTab, Guid.NewGuid()); throw new Exception("unknown group accepted"); }
 catch (ArgumentException) { }
 Check(thirdShellTab.GroupId is null, "assigning an unknown group leaves the tab unchanged");
+Check(TabManager.NextGroupColor(TabManager.GroupColors[0]) == TabManager.GroupColors[1] &&
+    TabManager.NextGroupColor("unknown") == TabManager.GroupColors[0] &&
+    TabManager.NextGroupColor(TabManager.GroupColors[^1]) == TabManager.GroupColors[0],
+    "group colors cycle through the palette and restart on unknown colors");
 firstShellTab.View.Dispose();
 secondShellTab.View.Dispose();
 thirdShellTab.View.Dispose();
@@ -289,6 +293,19 @@ try
     try { reading.Add("not a url", "Bad"); throw new Exception("invalid reading URL accepted"); }
     catch (ArgumentException) { }
     Check(reading.Read().Count == 0, "invalid reading list URLs leave stored data unchanged");
+    var findNodes = new List<(string NodeId, string Text)> { ("a", "Hello brave new world"), ("b", "Nothing here") };
+    var findUnits = new List<FindUnit>
+    {
+        new("a", "Hello", 0, 0, 0, 40, 16), new("a", "brave", 6, 44, 0, 40, 16),
+        new("a", "new", 12, 88, 0, 30, 16), new("a", "world", 16, 122, 0, 40, 16),
+    };
+    var findMatches = FindInPage.Search(findNodes, findUnits, "new world");
+    Check(findMatches.Count == 1 && findMatches[0].NodeId == "a" && findMatches[0].Start == 12 && findMatches[0].End == 21,
+        "find in page matches phrases spanning fragments of one text node");
+    Check(FindInPage.Search(findNodes, findUnits, "HELLO").Count == 1, "find in page matches case-insensitively");
+    Check(FindInPage.Search(findNodes, findUnits, "missing").Count == 0, "find in page reports no matches for absent text");
+    Check(FindInPage.Search(findNodes, findUnits, "").Count == 0, "find in page needs a query");
+    Check(FindInPage.Search([("unlaid", "hello there")], findUnits, "hello").Count == 0, "find in page skips text without layout geometry");
     var damagedProfile = new ProfileStore(Path.Combine(shellTestDirectory, "damaged"));
     Directory.CreateDirectory(damagedProfile.Root);
     await File.WriteAllTextAsync(damagedProfile.BookmarksPath, "{invalid");

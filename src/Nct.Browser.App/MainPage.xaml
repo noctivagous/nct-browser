@@ -39,11 +39,18 @@
              elapsed time, and a stalled marker when no report has
              arrived for a while. Driven by the view's measured
              lifecycle reports, never by guessed percentages. -->
-        <Grid Grid.Row="3" RowDefinitions="Auto,Auto">
+        <Grid Grid.Row="3" RowDefinitions="Auto,Auto,Auto">
           <Grid x:Name="InfoBar" Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Padding="8,2" ColumnSpacing="8" IsVisible="False" BackgroundColor="#DFEAFE">
             <Label x:Name="InfoBarText" TextColor="#152A46" VerticalOptions="Center" />
             <Button Grid.Column="1" Text="Downloads" Clicked="OnDownloads" />
             <Button Grid.Column="2" Text="×" Clicked="OnDismissInfo" SemanticProperties.Description="Dismiss notice" />
+          </Grid>
+          <Grid x:Name="FindBar" Grid.Row="2" ColumnDefinitions="*,Auto,Auto,Auto,Auto" Padding="8,2" ColumnSpacing="8" IsVisible="False" BackgroundColor="#EDE7F6">
+            <Entry x:Name="FindEntry" Placeholder="Find in page" TextChanged="OnFindTextChanged" Completed="OnFindNext" />
+            <Label x:Name="FindCount" Grid.Column="1" VerticalOptions="Center" FontSize="12" />
+            <Button Grid.Column="2" Text="↑" Clicked="OnFindPrev" SemanticProperties.Description="Previous match" />
+            <Button Grid.Column="3" Text="↓" Clicked="OnFindNext" SemanticProperties.Description="Next match" />
+            <Button Grid.Column="4" Text="×" Clicked="OnFindClose" SemanticProperties.Description="Close find" />
           </Grid>
           <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" Padding="8,2" ColumnSpacing="8" IsVisible="False" x:Name="ProgressRow">
             <ActivityIndicator x:Name="ProgressSpinner" Grid.Column="0" IsRunning="False" HeightRequest="16" WidthRequest="16" VerticalOptions="Center" />
