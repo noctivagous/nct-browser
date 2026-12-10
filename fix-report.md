@@ -200,4 +200,12 @@ done. No existing pin's expectation was changed.)
 
 ## Push verification
 
-(To be filled after push.)
+HEAD after: e2a6ec539ae8097d8c71e75505ff8cb7b007db0e ("Batch 5
+web-animations fixes: real WAAPI constructors, linear stops,
+group/sequence instanceof, steps jump-none"; 4 files, named only).
+Push: `git push agent HEAD:candidate/web-animations` fast-forward
+aca2edd..e2a6ec5; `git ls-remote agent candidate/web-animations`
+reads e2a6ec539ae8097d8c71e75505ff8cb7b007db0e. The post-push
+values in this section were recorded in a second commit touching
+only this file, pushed the same way and verified again by
+ls-remote (final message carries both hashes).
