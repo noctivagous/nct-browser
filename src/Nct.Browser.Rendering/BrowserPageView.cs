@@ -4346,7 +4346,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), serviceWorkers: serviceWorkerBridge);
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, new CanvasBridge(context), context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context));
         return context.JsEngine;
     }
 

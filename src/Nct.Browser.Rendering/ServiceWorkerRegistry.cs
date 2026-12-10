@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Nct.Browser.Core;
 using Nct.Browser.Core.JavaScript;
 
 namespace Nct.Browser.Rendering;
@@ -41,6 +42,14 @@ internal sealed class ServiceWorkerRegistry : IDisposable
     private readonly Dictionary<string, Registration> registrations = new(StringComparer.Ordinal);
     private long versionSeq;
     private bool disposed;
+
+    /// <summary>The view's Cache Storage map (Workers Remainder surface
+    /// 1): origin-scoped, in-memory, view-lifetime — the same posture as
+    /// the registration set above. Both the service-worker realms created
+    /// here and the window bindings (threaded through the view) share it;
+    /// it dies with the registry, reclaimed by the GC (no persistence,
+    /// no quota, no explicit zeroing).</summary>
+    internal CacheStore CacheStore { get; } = new();
 
     private static readonly TimeSpan LifecycleBudget = TimeSpan.FromSeconds(10);
 
@@ -308,7 +317,8 @@ internal sealed class ServiceWorkerRegistry : IDisposable
             scope = WorkerScope.CreateServiceWorker(
                 scriptUri.AbsoluteUri,
                 PageOrigin.Serialize(scriptUri) ?? "null",
-                view.WorkerNetworkBridge(context));
+                view.WorkerNetworkBridge(context),
+                CacheStore);
         }
         catch (Exception ex)
         {

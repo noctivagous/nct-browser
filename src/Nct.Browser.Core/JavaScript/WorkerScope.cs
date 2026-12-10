@@ -83,28 +83,32 @@ public sealed class WorkerScope : IDisposable
     private bool teardownDone;
 
     public WorkerScope(string scriptUrl, string pageOrigin)
-        : this(scriptUrl, pageOrigin, serviceWorker: false, network: null)
+        : this(scriptUrl, pageOrigin, serviceWorker: false, network: null, cacheStore: null)
     {
     }
 
     /// <summary>Creates a service-worker realm: same own-thread machinery,
     /// but the service-worker global (install/activate/fetch lifecycle,
-    /// Request/Response/Headers, unintercepted fetch) instead of the
-    /// dedicated surface. The network bridge must bypass service-worker
-    /// interception (a worker's own fetch reaches the checked transport
-    /// directly, never re-entering the registration it belongs to).</summary>
-    public static WorkerScope CreateServiceWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network)
+    /// Request/Response/Headers, unintercepted fetch, Cache Storage)
+    /// instead of the dedicated surface. The network bridge must bypass
+    /// service-worker interception (a worker's own fetch reaches the
+    /// checked transport directly, never re-entering the registration it
+    /// belongs to). The cache store is the registry-owned origin map the
+    /// realm's caches global binds against.</summary>
+    public static WorkerScope CreateServiceWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network, CacheStore cacheStore)
     {
         ArgumentNullException.ThrowIfNull(network);
-        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: true, network: network);
+        ArgumentNullException.ThrowIfNull(cacheStore);
+        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: true, network: network, cacheStore: cacheStore);
     }
 
-    private WorkerScope(string scriptUrl, string pageOrigin, bool serviceWorker, IPageNetworkBridge? network)
+    private WorkerScope(string scriptUrl, string pageOrigin, bool serviceWorker, IPageNetworkBridge? network, CacheStore? cacheStore)
     {
         this.scriptUrl = scriptUrl;
         this.pageOrigin = pageOrigin;
         this.serviceWorker = serviceWorker;
         this.network = network;
+        this.cacheStore = cacheStore;
         workerThread = new Thread(ThreadProc) { IsBackground = true, Name = (serviceWorker ? "NctServiceWorker:" : "NctWorker:") + scriptUrl };
         workerThread.Start();
         // Engine creation happens on the worker thread; surface a broken
@@ -456,6 +460,7 @@ public sealed class WorkerScope : IDisposable
         TrackConstructor(headersCtor);
         SetGlobal("Headers", headersCtor);
         SetGlobal("fetch", MakeHostFunction("fetch"));
+        if (cacheStore is not null) InstallCaches();
 
         void TrackConstructor(IntPtr ctor)
         {
@@ -467,6 +472,11 @@ public sealed class WorkerScope : IDisposable
     private IntPtr responseClass;
     private IntPtr requestClass;
     private IntPtr headersClass;
+    private IntPtr cacheClass;
+    private IntPtr cacheStorageClass;
+    private IntPtr cachesObject = IntPtr.Zero;
+    private readonly CacheStore? cacheStore;
+    private readonly List<ScopeCacheAdd> cacheAdds = [];
 
     private static readonly Dictionary<IntPtr, WorkerScope> constructorScopes = new();
     private static readonly object constructorGate = new();
@@ -949,8 +959,21 @@ public sealed class WorkerScope : IDisposable
             if (responseClass != IntPtr.Zero) JSClassRelease(responseClass);
             if (requestClass != IntPtr.Zero) JSClassRelease(requestClass);
             if (headersClass != IntPtr.Zero) JSClassRelease(headersClass);
+            if (cacheClass != IntPtr.Zero) JSClassRelease(cacheClass);
+            if (cacheStorageClass != IntPtr.Zero) JSClassRelease(cacheStorageClass);
             responseClass = requestClass = headersClass = IntPtr.Zero;
+            cacheClass = cacheStorageClass = IntPtr.Zero;
+            cachesObject = IntPtr.Zero;
         }
+        foreach (var add in cacheAdds)
+        {
+            if (add.Call is { } call)
+            {
+                if (call.Resolve != IntPtr.Zero) JSValueUnprotect(ctx, call.Resolve);
+                if (call.Reject != IntPtr.Zero) JSValueUnprotect(ctx, call.Reject);
+            }
+        }
+        cacheAdds.Clear();
         _ = created;
     }
 
@@ -1440,6 +1463,601 @@ public sealed class WorkerScope : IDisposable
         scheduler.Post(() => CompleteFetch(call, null, new PageFetchFailure(message)));
         Signal();
         return promise;
+    }
+
+    // ---- Cache Storage (Workers Remainder surface 1) ---------------------------
+    //
+    // Realm bindings over the registry-owned CacheStore: a caches
+    // CacheStorage instance on the service-worker global plus Cache /
+    // CacheStorage classes (direct construction throws TypeError). Pure
+    // store ops settle synchronously on the worker thread via the same
+    // executor-capture machinery as the fetch path; add/addAll fetch
+    // through the realm's SkipServiceWorkers bridge and commit gated.
+
+    private sealed class ScopeCacheStorageState(WorkerScope scope)
+    {
+        public WorkerScope Scope = scope;
+        public CacheStore Store = null!;
+        public string Origin = "";
+    }
+
+    private sealed class ScopeCacheState(WorkerScope scope)
+    {
+        public WorkerScope Scope = scope;
+        public CacheStore Store = null!;
+        public CacheStore.CacheHandle Handle = null!;
+    }
+
+    private sealed class ScopeCacheAdd(ScopeCacheState cache)
+    {
+        public ScopeCacheState Cache = cache;
+        public ScopeFetchCall? Call;
+        public int Remaining;
+        public bool Failed;
+        public readonly List<(CacheStore.RequestSnapshot Request, CacheStore.ResponseSnapshot Response)> Pairs = [];
+    }
+
+    private void InstallCaches()
+    {
+        cacheClass = CreateClass("NctWorkerCache",
+            [],
+            [("match", CallCacheMatch, 0), ("matchAll", CallCacheMatchAll, 0),
+             ("add", CallCacheAdd, 0), ("addAll", CallCacheAddAll, 0),
+             ("put", CallCachePut, 0), ("delete", CallCacheDelete, 0),
+             ("keys", CallCacheKeys, 0)]);
+        cacheStorageClass = CreateClass("NctWorkerCacheStorage",
+            [],
+            [("open", CallCacheStorageOpen, 0), ("has", CallCacheStorageHas, 0),
+             ("delete", CallCacheStorageDelete, 0), ("keys", CallCacheStorageKeys, 0),
+             ("match", CallCacheStorageMatch, 0)]);
+        var cacheCtor = JSObjectMakeConstructor(ctx, cacheClass, ConstructCache);
+        constructorObjects.Add(cacheCtor);
+        lock (constructorGate) constructorScopes[cacheCtor] = this;
+        SetGlobal("Cache", cacheCtor);
+        var storageCtor = JSObjectMakeConstructor(ctx, cacheStorageClass, ConstructCacheStorage);
+        constructorObjects.Add(storageCtor);
+        lock (constructorGate) constructorScopes[storageCtor] = this;
+        SetGlobal("CacheStorage", storageCtor);
+        var state = new ScopeCacheStorageState(this) { Store = cacheStore!, Origin = pageOrigin };
+        cachesObject = JSObjectMake(ctx, cacheStorageClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, cachesObject);
+        hostObjects.Add(cachesObject);
+        SetGlobal("caches", cachesObject);
+    }
+
+    private static IntPtr ConstructCache(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ScopeOfConstructor(constructor) is not { } scope || scope.disposed || scope.closed) return JSValueMakeUndefined(ctx);
+        exception = scope.MakeNamedError("TypeError", "Illegal constructor.");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr ConstructCacheStorage(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ScopeOfConstructor(constructor) is not { } scope || scope.disposed || scope.closed) return JSValueMakeUndefined(ctx);
+        exception = scope.MakeNamedError("TypeError", "Illegal constructor.");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static ScopeCacheState? ScopeCacheOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as ScopeCacheState;
+    }
+
+    private static ScopeCacheStorageState? ScopeCacheStorageOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as ScopeCacheStorageState;
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheStorageOpen = CallCacheStorageOpenImpl;
+    private static IntPtr CallCacheStorageOpenImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheStorageOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The cache storage is unavailable."), resolve: false);
+        if (count < 1)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "CacheStorage.open requires a cache name."), resolve: false);
+        var name = scope.ToManagedString(ReadArg(arguments, 0));
+        return scope.SettledPromise(scope.WrapCache(state.Store.OpenCache(state.Origin, name)), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheStorageHas = CallCacheStorageHasImpl;
+    private static IntPtr CallCacheStorageHasImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheStorageOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The cache storage is unavailable."), resolve: false);
+        if (count < 1)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "CacheStorage.has requires a cache name."), resolve: false);
+        return scope.SettledPromise(JSValueMakeBoolean(ctx, state.Store.HasCache(state.Origin, scope.ToManagedString(ReadArg(arguments, 0)))), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheStorageDelete = CallCacheStorageDeleteImpl;
+    private static IntPtr CallCacheStorageDeleteImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheStorageOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The cache storage is unavailable."), resolve: false);
+        if (count < 1)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "CacheStorage.delete requires a cache name."), resolve: false);
+        return scope.SettledPromise(JSValueMakeBoolean(ctx, state.Store.DeleteCache(state.Origin, scope.ToManagedString(ReadArg(arguments, 0)))), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheStorageKeys = CallCacheStorageKeysImpl;
+    private static IntPtr CallCacheStorageKeysImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheStorageOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The cache storage is unavailable."), resolve: false);
+        return scope.SettledPromise(scope.MakeStringArray(state.Store.CacheKeys(state.Origin)), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheStorageMatch = CallCacheStorageMatchImpl;
+    private static IntPtr CallCacheStorageMatchImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheStorageOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The cache storage is unavailable."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        if (args.Length < 1)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "CacheStorage.match requires a request."), resolve: false);
+        if (!scope.TryCacheRequest(args[0], out var query, out var requestError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", requestError), resolve: false);
+        if (!scope.TryReadCacheOptions(args, 1, allowCacheName: true, out var options, out var optionsError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", optionsError), resolve: false);
+        var hit = state.Store.MatchAcrossCaches(state.Origin, query, options);
+        return scope.SettledPromise(hit is null ? JSValueMakeUndefined(ctx) : scope.NewCacheResponse(hit), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheMatch = CallCacheMatchImpl;
+    private static IntPtr CallCacheMatchImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Cache."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        if (args.Length < 1)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "Cache.match requires a request."), resolve: false);
+        if (!scope.TryCacheRequest(args[0], out var query, out var requestError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", requestError), resolve: false);
+        if (!scope.TryReadCacheOptions(args, 1, allowCacheName: false, out var options, out var optionsError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", optionsError), resolve: false);
+        var hit = state.Store.MatchFirst(state.Handle, query, options);
+        return scope.SettledPromise(hit is null ? JSValueMakeUndefined(ctx) : scope.NewCacheResponse(hit), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheMatchAll = CallCacheMatchAllImpl;
+    private static IntPtr CallCacheMatchAllImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Cache."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        CacheStore.RequestSnapshot? query = null;
+        if (args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) && !JSValueIsNull(ctx, args[0]))
+        {
+            if (!scope.TryCacheRequest(args[0], out var parsed, out var requestError))
+                return scope.SettledPromise(scope.MakeNamedError("TypeError", requestError), resolve: false);
+            query = parsed;
+        }
+        if (!scope.TryReadCacheOptions(args, query is null ? 0 : 1, allowCacheName: false, out var options, out var optionsError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", optionsError), resolve: false);
+        var hits = state.Store.MatchResponses(state.Handle, query, options);
+        var values = new IntPtr[hits.Count];
+        for (var i = 0; i < hits.Count; i++) values[i] = scope.NewCacheResponse(hits[i]);
+        return scope.SettledPromise(scope.MakeValueArray(values), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheKeys = CallCacheKeysImpl;
+    private static IntPtr CallCacheKeysImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Cache."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        CacheStore.RequestSnapshot? query = null;
+        if (args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) && !JSValueIsNull(ctx, args[0]))
+        {
+            if (!scope.TryCacheRequest(args[0], out var parsed, out var requestError))
+                return scope.SettledPromise(scope.MakeNamedError("TypeError", requestError), resolve: false);
+            query = parsed;
+        }
+        if (!scope.TryReadCacheOptions(args, query is null ? 0 : 1, allowCacheName: false, out var options, out var optionsError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", optionsError), resolve: false);
+        var hits = state.Store.MatchRequests(state.Handle, query, options);
+        var values = new IntPtr[hits.Count];
+        for (var i = 0; i < hits.Count; i++) values[i] = scope.NewCacheRequest(hits[i]);
+        return scope.SettledPromise(scope.MakeValueArray(values), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheDelete = CallCacheDeleteImpl;
+    private static IntPtr CallCacheDeleteImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Cache."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        if (args.Length < 1)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "Cache.delete requires a request."), resolve: false);
+        if (!scope.TryCacheRequest(args[0], out var query, out var requestError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", requestError), resolve: false);
+        if (!scope.TryReadCacheOptions(args, 1, allowCacheName: false, out var options, out var optionsError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", optionsError), resolve: false);
+        return scope.SettledPromise(JSValueMakeBoolean(ctx, state.Store.DeleteEntries(state.Handle, query, options)), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCachePut = CallCachePutImpl;
+    private static IntPtr CallCachePutImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Cache."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        if (args.Length < 2)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "Cache.put requires a request and a response."), resolve: false);
+        if (!scope.TryCacheRequest(args[0], out var query, out var requestError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", requestError), resolve: false);
+        if (!scope.TryCacheResponse(args[1], out var response, out var responseError))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", responseError), resolve: false);
+        try
+        {
+            state.Store.Put(state.Handle, query, response);
+        }
+        catch (CacheStore.CacheStoreException ex)
+        {
+            return scope.SettledPromise(scope.MakeNamedError(ex.ErrorName, ex.Message), resolve: false);
+        }
+        return scope.SettledPromise(JSValueMakeUndefined(ctx), resolve: true);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheAdd = CallCacheAddImpl;
+    private static IntPtr CallCacheAddImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Cache."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        if (args.Length < 1)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "Cache.add requires a request."), resolve: false);
+        return scope.StartCacheAdd(state, [args[0]]);
+    }
+
+    private static readonly CallAsFunctionCallback CallCacheAddAll = CallCacheAddAllImpl;
+    private static IntPtr CallCacheAddAllImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var scope = WorkerScopeFor(ctx);
+        if (ScopeCacheOf(thisObject) is not { } state || scope.disposed || scope.closed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Cache."), resolve: false);
+        var args = ReadArgs(arguments, (int)count);
+        if (args.Length < 1 || JSValueIsUndefined(ctx, args[0]) || JSValueIsNull(ctx, args[0]))
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "Cache.addAll requires a request list."), resolve: false);
+        return scope.StartCacheAdd(state, scope.ReadCacheSequence(args[0]));
+    }
+
+    // Validates every input before any fetch runs: one bad URL rejects the
+    // whole add with nothing stored (atomicity starts here; the gated
+    // commit finishes it). Each leg rides the realm's SkipServiceWorkers
+    // bridge exactly like the worker fetch, and the gated commit lands on
+    // the worker thread via inbox + Signal, in worker-then-page order.
+    private IntPtr StartCacheAdd(ScopeCacheState cache, List<IntPtr> inputs)
+    {
+        if (network is null)
+            return SettledPromise(MakeNamedError("TypeError", "Cache fetch is unavailable: the realm has no network bridge."), resolve: false);
+        if (inputs.Count == 0)
+            return SettledPromise(JSValueMakeUndefined(ctx), resolve: true);
+        var requests = new List<CacheStore.RequestSnapshot>(inputs.Count);
+        foreach (var input in inputs)
+        {
+            if (!TryCacheRequest(input, out var snapshot, out var error))
+                return SettledPromise(MakeNamedError("TypeError", error), resolve: false);
+            if (snapshot.Method != "GET")
+                return SettledPromise(MakeNamedError("TypeError", "Cache requests must use GET."), resolve: false);
+            if (!Uri.TryCreate(snapshot.Url, UriKind.Absolute, out var uri)
+                || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                return SettledPromise(MakeNamedError("TypeError", "Cache request URL must be an http(s) URL."), resolve: false);
+            requests.Add(snapshot);
+        }
+        var add = new ScopeCacheAdd(cache) { Remaining = requests.Count };
+        for (var i = 0; i < requests.Count; i++) add.Pairs.Add((requests[i], null!));
+        var call = new ScopeFetchCall(this);
+        cacheAdds.Add(add);
+        add.Call = call;
+        var promise = NewPromise(MakeHostFunction("fetchExecutor", call));
+        if (promise == IntPtr.Zero)
+        {
+            cacheAdds.Remove(add);
+            return SettledPromise(MakeNamedError("TypeError", "Cache.add could not start."), resolve: false);
+        }
+        for (var i = 0; i < requests.Count; i++)
+        {
+            var index = i;
+            var url = requests[i].Url;
+            network.Fetch(new PageFetchRequest(url, "GET", [], null, null, "same-origin", "cors"),
+                (result, failure) =>
+                {
+                    // Same lock-free handoff as the fetch path: the bridge
+                    // invokes this on the page engine's queue; the worker
+                    // thread moves it onto its task queue (worker-then-page).
+                    if (closed || disposed) return;
+                    inbox.Enqueue(() => CompleteCacheAddFetch(add, index, result, failure));
+                    Signal();
+                });
+        }
+        return promise;
+    }
+
+    private void CompleteCacheAddFetch(ScopeCacheAdd add, int index, PageFetchResult? result, PageFetchFailure? failure)
+    {
+        if (add.Failed || closed || disposed || add.Call is not { } call || call.Settled) return;
+        if (result is null)
+        {
+            FailCacheAdd(add, "Cache fetch failed: " + (failure?.Message ?? "network error"));
+            return;
+        }
+        // Transport supremacy: only ok-status, non-206, Vary:-free
+        // responses enter the commit. (206 is non-ok, so the ok-status
+        // gate covers it; the explicit read keeps the intent visible.)
+        if (result.Status is < 200 or > 299 || result.Status == 206)
+        {
+            FailCacheAdd(add, "Cache add refused an uncacheable response (status " + result.Status + ").");
+            return;
+        }
+        if (HasVaryStar(result.Headers))
+        {
+            FailCacheAdd(add, "Cache add refused a response varying on all headers ('Vary: *').");
+            return;
+        }
+        var headers = new List<KeyValuePair<string, string>>();
+        if (result.Headers is { } resultHeaders)
+            foreach (var header in resultHeaders)
+                headers.Add(new KeyValuePair<string, string>(header.Key.ToLowerInvariant(), header.Value));
+        add.Pairs[index] = (add.Pairs[index].Request, new CacheStore.ResponseSnapshot(
+            result.Status, result.StatusText, headers, result.Bytes, result.FinalUrl));
+        if (--add.Remaining > 0) return;
+        try
+        {
+            add.Cache.Store.CommitAdd(add.Cache.Handle, add.Pairs);
+        }
+        catch (CacheStore.CacheStoreException ex)
+        {
+            FailCacheAdd(add, ex.ErrorName, ex.Message);
+            return;
+        }
+        cacheAdds.Remove(add);
+        if (call.Settled || closed || disposed) return;
+        call.Settled = true;
+        CallWithOneArg(call.Resolve, JSValueMakeUndefined(ctx));
+        if (call.Resolve != IntPtr.Zero) JSValueUnprotect(ctx, call.Resolve);
+        if (call.Reject != IntPtr.Zero) JSValueUnprotect(ctx, call.Reject);
+    }
+
+    private void FailCacheAdd(ScopeCacheAdd add, string message) =>
+        FailCacheAdd(add, "TypeError", message);
+
+    private void FailCacheAdd(ScopeCacheAdd add, string errorName, string message)
+    {
+        // First failure settles immediately; sibling one-shot bridge
+        // completions arrive later and are ignored by the Failed guard.
+        if (add.Failed) return;
+        add.Failed = true;
+        cacheAdds.Remove(add);
+        if (add.Call is not { } call || call.Settled || closed || disposed) return;
+        call.Settled = true;
+        CallWithOneArg(call.Reject, MakeNamedError(errorName, message));
+        if (call.Resolve != IntPtr.Zero) JSValueUnprotect(ctx, call.Resolve);
+        if (call.Reject != IntPtr.Zero) JSValueUnprotect(ctx, call.Reject);
+    }
+
+    private static bool HasVaryStar(IReadOnlyList<KeyValuePair<string, string>>? headers)
+    {
+        if (headers is null) return false;
+        foreach (var header in headers)
+        {
+            if (header.Key != "vary" && !string.Equals(header.Key, "vary", StringComparison.OrdinalIgnoreCase)) continue;
+            foreach (var field in header.Value.Split(','))
+                if (field.Trim().ToLowerInvariant() == "*") return true;
+        }
+        return false;
+    }
+
+    // Reads a cache addAll sequence: a bare string, realm Request, or
+    // fetch-event plain object is one item; anything array-like expands by
+    // length; anything else is a single item that normalization rejects.
+    private List<IntPtr> ReadCacheSequence(IntPtr value)
+    {
+        if (JSValueIsString(ctx, value) || RequestOf(value) is not null) return [value];
+        if (!JSValueIsObject(ctx, value)) return [value];
+        if (JSValueIsUndefined(ctx, GetProp(value, "length"))) return [value];
+        var length = JSValueToNumber(ctx, GetProp(value, "length"), out _);
+        if (double.IsNaN(length) || length <= 0) return [];
+        var items = new List<IntPtr>((int)length);
+        for (uint i = 0; i < (uint)length; i++)
+            items.Add(JSObjectGetPropertyAtIndex(ctx, value, i, out _));
+        return items;
+    }
+
+    // RequestInfo normalization: realm Request instance, URL string, or the
+    // fetch-event plain-object shape ({url, method, headers-as-record} —
+    // the interception request shape, a recorded base-stack property).
+    // Snapshots carry absolute URLs (relative inputs resolve against the
+    // realm's script URL) so the store always compares absolutes.
+    private bool TryCacheRequest(IntPtr value, out CacheStore.RequestSnapshot snapshot, out string error)
+    {
+        snapshot = null!;
+        error = "";
+        if (RequestOf(value) is { } source)
+        {
+            if (!TryResolveCacheUrl(source.Url, out var absolute, out error)) return false;
+            snapshot = new CacheStore.RequestSnapshot(absolute, source.Method,
+                new List<KeyValuePair<string, string>>(source.Headers.Entries));
+            return true;
+        }
+        if (JSValueIsString(ctx, value))
+        {
+            if (!TryResolveCacheUrl(ToManagedString(value), out var absolute, out error)) return false;
+            snapshot = new CacheStore.RequestSnapshot(absolute, "GET", []);
+            return true;
+        }
+        if (JSValueIsObject(ctx, value))
+        {
+            var urlProp = GetProp(value, "url");
+            var raw = urlProp == IntPtr.Zero || JSValueIsUndefined(ctx, urlProp) || JSValueIsNull(ctx, urlProp)
+                ? "" : ToManagedString(urlProp);
+            if (!TryResolveCacheUrl(raw, out var absolute, out error)) return false;
+            var methodProp = GetProp(value, "method");
+            var method = methodProp == IntPtr.Zero || JSValueIsUndefined(ctx, methodProp) || JSValueIsNull(ctx, methodProp)
+                ? "GET" : ToManagedString(methodProp).ToUpperInvariant();
+            if (method.Length == 0) method = "GET";
+            var headers = new List<KeyValuePair<string, string>>();
+            var headersProp = GetProp(value, "headers");
+            if (headersProp != IntPtr.Zero && !JSValueIsUndefined(ctx, headersProp) && !JSValueIsNull(ctx, headersProp))
+            {
+                if (HeadersOf(headersProp) is { } hs)
+                    headers.AddRange(hs.Entries);
+                else if (JSValueIsObject(ctx, headersProp) && ObjectKeys(headersProp) is { } keys)
+                    foreach (var key in keys)
+                        headers.Add(new KeyValuePair<string, string>(key.ToLowerInvariant(), ToManagedString(GetProp(headersProp, key))));
+            }
+            snapshot = new CacheStore.RequestSnapshot(absolute, method, headers);
+            return true;
+        }
+        error = "The request is not a Request, URL string, or fetch-event request.";
+        return false;
+    }
+
+    private bool TryResolveCacheUrl(string input, out string absolute, out string error)
+    {
+        absolute = "";
+        error = "";
+        if (Uri.TryCreate(scriptUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(baseUri, input, out var resolved)
+            && resolved.IsAbsoluteUri)
+        {
+            absolute = resolved.AbsoluteUri;
+            return true;
+        }
+        error = "Request URL does not resolve.";
+        return false;
+    }
+
+    // Snapshots the realm Response state directly — never through the
+    // Response-from-Response constructor path, which shares Body and drops
+    // headers (recorded base-stack property). The store clones on the way
+    // in, so the live array is safe to hand over.
+    private bool TryCacheResponse(IntPtr value, out CacheStore.ResponseSnapshot snapshot, out string error)
+    {
+        snapshot = null!;
+        error = "";
+        if (ResponseOf(value) is not { } source)
+        {
+            error = "The response is not a Response.";
+            return false;
+        }
+        snapshot = new CacheStore.ResponseSnapshot(source.Status, source.StatusText,
+            new List<KeyValuePair<string, string>>(source.Headers.Entries), source.Body, source.Url);
+        return true;
+    }
+
+    private bool TryReadCacheOptions(IntPtr[] args, int index, bool allowCacheName, out CacheStore.CacheMatchOptions options, out string error)
+    {
+        options = CacheStore.CacheMatchOptions.None;
+        error = "";
+        if (args.Length <= index) return true;
+        var value = args[index];
+        if (JSValueIsUndefined(ctx, value) || JSValueIsNull(ctx, value)) return true;
+        if (!JSValueIsObject(ctx, value))
+        {
+            error = "Cache options must be an object.";
+            return false;
+        }
+        string? cacheName = null;
+        if (allowCacheName)
+        {
+            var nameProp = GetProp(value, "cacheName");
+            if (nameProp != IntPtr.Zero && !JSValueIsUndefined(ctx, nameProp) && !JSValueIsNull(ctx, nameProp))
+                cacheName = ToManagedString(nameProp);
+        }
+        options = new CacheStore.CacheMatchOptions(
+            JSValueToBoolean(ctx, GetProp(value, "ignoreSearch")),
+            JSValueToBoolean(ctx, GetProp(value, "ignoreMethod")),
+            JSValueToBoolean(ctx, GetProp(value, "ignoreVary")),
+            cacheName);
+        return true;
+    }
+
+    private IntPtr WrapCache(CacheStore.CacheHandle handle)
+    {
+        var state = new ScopeCacheState(this) { Store = cacheStore!, Handle = handle };
+        var obj = JSObjectMake(ctx, cacheClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        hostObjects.Add(obj);
+        return obj;
+    }
+
+    // Mints a fresh Response (+ fresh Headers) from a store snapshot:
+    // every match returns copies, never a shared reference. State is
+    // built directly — never via the Response-from-Response constructor.
+    private IntPtr NewCacheResponse(CacheStore.ResponseSnapshot snap)
+    {
+        var state = new ScopeResponseState(this)
+        {
+            Status = snap.Status,
+            StatusText = snap.StatusText,
+            Body = (byte[])snap.Body.Clone(),
+            Url = snap.ResponseUrl,
+        };
+        state.Headers.Entries.AddRange(snap.Headers);
+        state.HeadersWrapper = WrapHeaders(state.Headers);
+        var obj = JSObjectMake(ctx, responseClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        hostObjects.Add(obj);
+        return obj;
+    }
+
+    private IntPtr NewCacheRequest(CacheStore.RequestSnapshot snap)
+    {
+        var state = new ScopeRequestState(this) { Url = snap.Url, Method = snap.Method };
+        state.Headers.Entries.AddRange(snap.Headers);
+        state.HeadersWrapper = WrapHeaders(state.Headers);
+        var obj = JSObjectMake(ctx, requestClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        hostObjects.Add(obj);
+        return obj;
+    }
+
+    private IntPtr MakeStringArray(IReadOnlyList<string> items)
+    {
+        var values = new IntPtr[items.Count];
+        for (var i = 0; i < items.Count; i++) values[i] = MakeString(items[i]);
+        return MakeValueArray(values);
+    }
+
+    private IntPtr MakeValueArray(IntPtr[] values)
+    {
+        if (values.Length == 0) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * values.Length);
+        try
+        {
+            Marshal.Copy(values, 0, buffer, values.Length);
+            return JSObjectMakeArray(ctx, (nuint)values.Length, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
 
     // Builds an already-settled promise with the same NewPromise plus
