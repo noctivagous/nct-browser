@@ -3,9 +3,10 @@ namespace Nct.Browser.Core.JavaScript;
 // ---- Media pipeline bridge (media-surface slice) ----------------------
 //
 // Renderer-neutral codec-pipeline bridge. The DOM/media-element surface
-// talks only to these types; no GStreamer (or any native pipeline) type
-// appears at or above this interface. A future GStreamer adapter plugs
-// in as a second IMediaPipelineBackend implementation. The only
+// talks only to these types; no native pipeline type appears at or
+// above this interface. A future host adapter plugs in as a second
+// IMediaPipelineBackend implementation (which adapter is an open
+// decision, recorded in the media-surface checklist). The only
 // implementation shipped in this slice is the null backend: zero
 // capabilities, no tracks, a clock pinned at zero.
 //
