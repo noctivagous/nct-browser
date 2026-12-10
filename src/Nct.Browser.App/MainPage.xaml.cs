@@ -1358,6 +1358,7 @@ public partial class MainPage : ContentPage
             Bind(Windows.System.VirtualKey.W, Windows.System.VirtualKeyModifiers.Control, "Tab.Close");
             Bind(Windows.System.VirtualKey.M, Windows.System.VirtualKeyModifiers.Control, "Tab.ToggleMuteActive");
             Bind(Windows.System.VirtualKey.A, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.Search");
+            Bind(Windows.System.VirtualKey.Tab, Windows.System.VirtualKeyModifiers.Control, "Tab.Search");
             Bind(Windows.System.VirtualKey.P, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Palette.Open");
             Bind(Windows.System.VirtualKey.F, Windows.System.VirtualKeyModifiers.Control, "Find.Open");
             Bind(Windows.System.VirtualKey.S, Windows.System.VirtualKeyModifiers.Control, "Page.Save");
