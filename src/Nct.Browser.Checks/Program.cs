@@ -7941,7 +7941,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "287: the media/MSE/track constructors are installed as globals");
     Check(B287("(function(){ var v = new HTMLVideoElement(); var a = new Audio(); var m = new MediaSource(); var t = new TrackEvent('addtrack'); return (v instanceof HTMLVideoElement) && (v instanceof HTMLMediaElement) && (v instanceof HTMLElement) && (v instanceof Element) && (document.createElement('video') instanceof HTMLVideoElement) && !(document.createElement('div') instanceof HTMLVideoElement) && (a instanceof HTMLAudioElement) && (a instanceof HTMLMediaElement) && (m instanceof MediaSource) && (t instanceof TrackEvent) && (t.track === null) ? 'yes' : 'no'; })()"),
         "287: constructors build the right wrappers and instanceof answers per interface");
-    Check(Probe287("(function(){ var v = document.createElement('video'); return [v.networkState, v.readyState, v.paused, v.seeking, v.ended, v.currentTime, String(v.duration), v.volume, v.muted, v.playbackRate, v.defaultPlaybackRate, v.preservesPitch, v.videoWidth, v.videoHeight, v.preload, v.textTracks.length, v.audioTracks.length, v.videoTracks.length, v.buffered.length, v.played.length, v.seekable.length, v.poster, v.NETWORK_NO_SOURCE, v.HAVE_ENOUGH_DATA].join(','); })()") == "0,0,true,false,false,0,NaN,1,false,1,1,true,0,0,auto,0,0,0,0,0,0,,3,4"
+    Check(Probe287("(function(){ var v = document.createElement('video'); return [v.networkState, v.readyState, v.paused, v.seeking, v.ended, v.currentTime, String(v.duration), v.volume, v.muted, v.playbackRate, v.defaultPlaybackRate, v.preservesPitch, v.videoWidth, v.videoHeight, v.preload, v.textTracks.length, v.audioTracks.length, v.videoTracks.length, v.buffered.length, v.played.length, v.seekable.length, v.poster, v.NETWORK_NO_SOURCE, v.HAVE_ENOUGH_DATA].join(','); })()") == "0,0,true,false,false,0,NaN,1,false,1,1,true,0,0,metadata,0,0,0,0,0,0,,3,4"
         && B287("(function(){ var v = document.createElement('video'); return (v.error === null && v.srcObject === null) ? 'yes' : 'no'; })()"),
         "287: a fresh <video> reports the null-backend defaults");
     Check(Probe287("(function(){ var v = document.createElement('video'); return [v.canPlayType(''), v.canPlayType('video/mp4'), v.canPlayType('video/mp4; codecs=\"avc1.4d401f\"'), v.canPlayType('audio/mpeg'), v.canPlayType('application/octet-stream'), MediaSource.isTypeSupported('video/mp4'), MediaSource.isTypeSupported('')].join(','); })()") == ",,,,,false,false",
@@ -21515,7 +21515,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         ("input", "colorSpace", "colorspace", "display-p3", "limited-srgb", "limited-srgb"),
         ("input", "formEnctype", "formenctype", "text/plain", "", "application/x-www-form-urlencoded"),
         ("textarea", "wrap", "wrap", "hard", "soft", "soft"),
-        ("video", "preload", "preload", "metadata", "", ""),
+        ("video", "preload", "preload", "metadata", "metadata", "metadata"),
         ("dialog", "closedBy", "closedby", "none", "", ""),
         ("template", "shadowRootMode", "shadowrootmode", "closed", "", ""),
         ("template", "shadowRootSlotAssignment", "shadowrootslotassignment", "manual", "named", "named"),

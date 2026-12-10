@@ -6326,7 +6326,7 @@ internal sealed partial class DomBindings : IDisposable
     // prose-defined reflections. Each follows its section's
     // getter/setter steps against the state NCT models (content
     // attributes, the element tree, control state); state NCT
-    // does not model is recorded in checklist-idl.md as a named
+    // does not model is recorded in the section 288 ledger entry as a named
     // gap rather than built here.
 
     private static bool TranslateEnabled(BrowserDocument.Node node)
@@ -6496,7 +6496,7 @@ internal sealed partial class DomBindings : IDisposable
     {
         // No form-owner model: inheriting elements without an
         // own hint fall through to the default, recorded as a
-        // named gap in checklist-idl.md.
+        // named gap in the section 288 ledger entry.
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
@@ -6642,7 +6642,7 @@ internal sealed partial class DomBindings : IDisposable
         // the content attribute reads back verbatim and a
         // missing attribute exposes "on" (the no-form-owner
         // default). Recorded as a named gap in
-        // checklist-idl.md.
+        // the section 288 ledger entry.
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
@@ -6690,7 +6690,7 @@ internal sealed partial class DomBindings : IDisposable
         // NCT has no rendering or natural-size model for these
         // paths, so the getter reads the content attribute
         // (missing/invalid -> 0); rendered-vs-natural is a
-        // named gap in checklist-idl.md.
+        // named gap in the section 288 ledger entry.
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
@@ -16002,7 +16002,7 @@ internal sealed partial class DomBindings : IDisposable
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSlotElement"], ReceiverBrand.HtmlSlotElement,
             ("name", GetSlotName, SetSlotName));
         // (13) IDL reflection sweep (surface 4): the reflected
-        // attributes checklist-idl.md enumerates, homed on
+        // attributes the section 288 ledger entry enumerates, homed on
         // their declaring interfaces under per-interface
         // brands. Table-driven: the generic Reflect* factories
         // serve the mechanical reflections; the named
@@ -16180,19 +16180,12 @@ internal sealed partial class DomBindings : IDisposable
             ("value", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "value", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "value", value, out ex)),
             ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
             ("valueType", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "valuetype", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "valuetype", value, out ex)));
+        // Section 287 owns the media surface on this prototype (its
+        // MediaElementValues table in MediaSurface.cs); the one member it
+        // does not carry, disableRemotePlayback, is registered here
+        // (section 288).
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMediaElement"], ReceiverBrand.HtmlMediaElement,
-            ("crossOrigin", (ctx, obj, name, out ex) => ReflectNullableEnumGet(ctx, obj, "crossorigin", CrossOriginKeywords, null, "anonymous", out ex), (ctx, obj, name, value, out ex) => ReflectNullableEnumSet(ctx, obj, "crossorigin", value, out ex)),
-            ("preload", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "preload", PreloadKeywords, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "preload", value, out ex)),
-            ("loop", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "loop", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "loop", value, out ex)),
-            ("autoplay", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "autoplay", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "autoplay", value, out ex)),
-            ("controls", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "controls", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "controls", value, out ex)),
-            ("defaultMuted", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "muted", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "muted", value, out ex)),
             ("disableRemotePlayback", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "disableremoteplayback", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "disableremoteplayback", value, out ex)));
-        DefineRegisteredAccessors(tagInterfacePrototypes["HTMLVideoElement"], ReceiverBrand.HtmlVideoElement,
-            ("width", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "width", null, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "width", value, null, false, out ex)),
-            ("height", (ctx, obj, name, out ex) => ReflectULongGet(ctx, obj, "height", null, false, 0, 0, false, out ex), (ctx, obj, name, value, out ex) => ReflectULongSet(ctx, obj, "height", value, null, false, out ex)),
-            ("poster", (ctx, obj, name, out ex) => ReflectUrlGet(ctx, obj, "poster", out ex), (ctx, obj, name, value, out ex) => ReflectUrlSet(ctx, obj, "poster", value, out ex)),
-            ("playsInline", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "playsinline", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "playsinline", value, out ex)));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMapElement"], ReceiverBrand.HtmlMapElement,
             ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLTableElement"], ReceiverBrand.HtmlTableElement,

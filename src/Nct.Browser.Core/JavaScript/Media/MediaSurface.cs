@@ -476,7 +476,11 @@ internal sealed partial class DomBindings
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsMediaElement(target.Node)) return JSValueMakeUndefined(ctx);
-        return target.Node.GetAttribute("crossorigin") is { } v ? MakeString(ctx, v) : JSValueMakeNull(ctx);
+        // Canonical keyword reflection (section 288 integration; Chrome
+        // 158 measured): a present-but-invalid value reads "anonymous".
+        var rawCrossOrigin = target.Node.GetAttribute("crossorigin");
+        if (rawCrossOrigin is null) return JSValueMakeNull(ctx);
+        return MakeString(ctx, rawCrossOrigin.Equals("use-credentials", StringComparison.OrdinalIgnoreCase) ? "use-credentials" : "anonymous");
     }
 
     private static bool SetMediaCrossOrigin(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -500,7 +504,16 @@ internal sealed partial class DomBindings
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsMediaElement(target.Node)) return JSValueMakeUndefined(ctx);
-        return MakeString(ctx, NormalizePreload(target.Node.GetAttribute("preload") ?? "auto"));
+        // Chrome 158 (measured at the section 288 integration): a missing
+        // or invalid preload reads "metadata", not "auto".
+        var rawPreload = target.Node.GetAttribute("preload");
+        if (rawPreload is null) return MakeString(ctx, "metadata");
+        return MakeString(ctx, rawPreload.Trim().ToLowerInvariant() switch
+        {
+            "none" => "none",
+            "auto" => "auto",
+            _ => "metadata",
+        });
     }
 
     private static bool SetMediaPreload(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
