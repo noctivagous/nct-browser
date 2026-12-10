@@ -21029,8 +21029,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "286: the new version fires updatefound on the registration");
     Check(await SW286("fetch('/v/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "v:2",
         "286: the new version intercepts (old realm disposed)");
-    Check(await SW286("var r; navigator.serviceWorker.getRegistration('/v/').then(function (reg) { r = reg; return r.unregister().then(function (first) { return r.unregister().then(function (second) { window.__sw286 = first + ':' + second; }); }); });") == "True:False",
-        "286: unregister answers true once, then false");
+    var swUnreg = await SW286("var r; navigator.serviceWorker.getRegistration('/v/').then(function (reg) { r = reg; return r.unregister().then(function (first) { return r.unregister().then(function (second) { window.__sw286 = first + ':' + second; }); }); });");
+    Check(swUnreg == "true:false",
+        "286: unregister answers true once, then false (saw: " + (swUnreg ?? "none") + ")");
     Check(await SW286("fetch('/v/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw286 = t; });") == "network-v-data",
         "286: unregister stops interception (fall-through equality with the no-worker path)");
     Check(swView.ActiveServiceWorkerCount == 5,
