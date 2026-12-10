@@ -133,6 +133,14 @@ public partial class MainPage : ContentPage
         readingStore = new ReadingStore(profile);
         bookmarkStore = new BookmarkStore(profile);
         fileRendererStore = new FileRendererStore(profile);
+        settingsStore = new SettingsStore(profile);
+        settings = settingsStore.Read();
+        omnibox = new Omnibox(settings, KnownHistoryHostAsync);
+        downloadManager = new DownloadManager(new DownloadStore(profile), tabs.Fetcher,
+            () => string.IsNullOrWhiteSpace(settings.DownloadFolder) ? SettingsOverlay.DefaultDownloadFolder() : settings.DownloadFolder,
+            () => settings.RiskyFileBehavior);
+        tabs.Fetcher.NavigationDownload = downloadManager.AcceptNavigation;
+        InitializeComponent();
         secondaryHost = new SecondaryLayerHost(SecondaryLayerContainer);
         secondaryRegistry.Register("Settings", SecondaryBoundsMode.ViewportBound, () =>
         {
@@ -144,14 +152,6 @@ public partial class MainPage : ContentPage
                 Nct.Browser.Core.JavaScript.JavaScriptCoreEngine.IsAvailable);
             return settingsOverlay;
         });
-        settingsStore = new SettingsStore(profile);
-        settings = settingsStore.Read();
-        omnibox = new Omnibox(settings, KnownHistoryHostAsync);
-        downloadManager = new DownloadManager(new DownloadStore(profile), tabs.Fetcher,
-            () => string.IsNullOrWhiteSpace(settings.DownloadFolder) ? SettingsOverlay.DefaultDownloadFolder() : settings.DownloadFolder,
-            () => settings.RiskyFileBehavior);
-        tabs.Fetcher.NavigationDownload = downloadManager.AcceptNavigation;
-        InitializeComponent();
         ApplySettings(settings);
         if (LaunchOptions.Current.Url is { } initialUrl) UrlEntry.Text = initialUrl.AbsoluteUri;
         UpdateUrlDisplay();
