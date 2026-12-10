@@ -778,10 +778,12 @@ public sealed class WorkerScope : IDisposable
     {
         exception = IntPtr.Zero;
         var scope = WorkerScopeFor(ctx);
-        if (ResponseOf(thisObject) is not { } state) return JSValueMakeUndefined(ctx);
-        if (state.BodyUsed) { exception = scope.MakeNamedError("TypeError", "The body has already been consumed."); return JSValueMakeUndefined(ctx); }
+        if (ResponseOf(thisObject) is not { } state)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Response."), resolve: false);
+        if (state.BodyUsed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The body has already been consumed."), resolve: false);
         state.BodyUsed = true;
-        return scope.MakeString(Encoding.UTF8.GetString(state.Body));
+        return scope.SettledPromise(scope.MakeString(Encoding.UTF8.GetString(state.Body)), resolve: true);
     }
 
     private static readonly CallAsFunctionCallback CallResponseJson = CallResponseJsonImpl;
@@ -789,12 +791,26 @@ public sealed class WorkerScope : IDisposable
     {
         exception = IntPtr.Zero;
         var scope = WorkerScopeFor(ctx);
-        if (ResponseOf(thisObject) is not { } state) return JSValueMakeUndefined(ctx);
-        if (state.BodyUsed) { exception = scope.MakeNamedError("TypeError", "The body has already been consumed."); return JSValueMakeUndefined(ctx); }
+        if (ResponseOf(thisObject) is not { } state)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The receiver is not a Response."), resolve: false);
+        if (state.BodyUsed)
+            return scope.SettledPromise(scope.MakeNamedError("TypeError", "The body has already been consumed."), resolve: false);
         state.BodyUsed = true;
-        var parsed = scope.JsonParse(Encoding.UTF8.GetString(state.Body));
-        if (parsed == IntPtr.Zero) { exception = scope.MakeNamedError("SyntaxError", "The response body is not valid JSON."); return JSValueMakeUndefined(ctx); }
-        return parsed;
+        var text = Encoding.UTF8.GetString(state.Body);
+        var jsonObject = scope.GetGlobalProp("JSON");
+        var parse = scope.GetProp(jsonObject, "parse");
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        IntPtr parsed;
+        IntPtr parseError;
+        try
+        {
+            Marshal.WriteIntPtr(args, scope.MakeString(text));
+            parsed = JSObjectCallAsFunction(scope.ctx, parse, jsonObject, 1, args, out parseError);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+        if (parseError != IntPtr.Zero || parsed == IntPtr.Zero)
+            return scope.SettledPromise(parseError != IntPtr.Zero ? parseError : scope.MakeNamedError("SyntaxError", "The response body is not valid JSON."), resolve: false);
+        return scope.SettledPromise(parsed, resolve: true);
     }
 
     private static readonly GetPropertyCallback GetRequestUrl = GetRequestUrlImpl;
@@ -1423,6 +1439,29 @@ public sealed class WorkerScope : IDisposable
         if (promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
         scheduler.Post(() => CompleteFetch(call, null, new PageFetchFailure(message)));
         Signal();
+        return promise;
+    }
+
+    // Builds an already-settled promise with the same NewPromise plus
+    // fetchExecutor machinery the worker fetch path uses: the executor runs
+    // synchronously inside the Promise constructor, so resolve and reject
+    // are captured before NewPromise returns and are settled here at once.
+    // Settling now is still asynchronous to script: reactions run as
+    // microtasks. Used by the Response body readers.
+    private IntPtr SettledPromise(IntPtr value, bool resolve)
+    {
+        var call = new ScopeFetchCall(this);
+        fetchCalls.Add(call);
+        var executor = MakeHostFunction("fetchExecutor", call);
+        var promise = NewPromise(executor);
+        fetchCalls.Remove(call);
+        if (promise == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        if (call.Resolve != IntPtr.Zero && call.Reject != IntPtr.Zero)
+        {
+            CallWithOneArg(resolve ? call.Resolve : call.Reject, value);
+            JSValueUnprotect(ctx, call.Resolve);
+            JSValueUnprotect(ctx, call.Reject);
+        }
         return promise;
     }
 

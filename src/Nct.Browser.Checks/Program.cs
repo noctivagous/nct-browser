@@ -20913,6 +20913,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
                 "onfetch = function (e) { if (e.request.url.indexOf('/async/1') >= 0) e.respondWith(fetch('/async/upstream.txt').then(function (r) { return r.text().then(function (t) { return new Response('async:' + t); }); })); else if (e.request.url.indexOf('/async/upstream.txt') >= 0) e.respondWith(new Response('unexpected-interception')); };"),
             "/notfound-sw.js" => (200, "Content-Type: application/javascript",
                 "onfetch = function (e) { if (e.request.url.indexOf('/nf-') >= 0) e.respondWith(fetch('/missing-404')); };"),
+            "/json-sw.js" => (200, "Content-Type: application/javascript",
+                "onfetch = function (e) { if (e.request.url.indexOf('/json/1') >= 0) e.respondWith(fetch('/json/upstream.json').then(function (r) { return r.json().then(function (j) { return new Response('json:' + j.a); }); })); else if (e.request.url.indexOf('/json/2') >= 0) e.respondWith(fetch('/json/bad.json').then(function (r) { return r.json().then(function () { return new Response('bad:parsed'); }, function (err) { return new Response('bad:' + err.name); }); })); };"),
+            "/json/upstream.json" => (200, "Content-Type: application/json", "{\"a\":1}"),
+            "/json/bad.json" => (200, "Content-Type: application/json", "not-json{{{"),
             "/plain-sw.js" => (200, "Content-Type: text/plain", "onfetch = function (e) {};"),
             "/broken-sw.js" => (200, "Content-Type: application/javascript", "this is ((not valid javascript;"),
             "/a/sync" => (200, "Content-Type: text/plain", "network-a-sync"),
@@ -20984,6 +20988,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     var swAsync = await SW286("navigator.serviceWorker.register('/async-sw.js', { scope: '/async/' }).then(function () { return fetch('/async/1').then(function (r) { return r.text(); }); }).then(function (t) { window.__sw286 = 'resolved:' + t; }, function (e) { window.__sw286 = 'rejected:' + (e && e.name) + ':' + (e && e.message); });");
     Check(swAsync == "resolved:async:upstream-body",
         "286: async respondWith settles through the worker's own fetch, which rides the checked transport unintercepted (saw: " + (swAsync ?? "pending") + ")");
+    var swJson = await SW286("navigator.serviceWorker.register('/json-sw.js', { scope: '/json/' }).then(function (reg) { return fetch('/json/1').then(function (r) { return r.text(); }).then(function (t) { return fetch('/json/2').then(function (r2) { return r2.text(); }).then(function (t2) { return reg.unregister().then(function () { window.__sw286 = t + '|' + t2; }); }); }); }, function (e) { window.__sw286 = 'rejected:' + (e && e.name); });");
+    Check(swJson == "json:1|bad:SyntaxError",
+        "286: the worker json() reader resolves parsed bodies and rejects invalid JSON with SyntaxError (saw: " + (swJson ?? "pending") + ")");
     Check(await SW286("navigator.serviceWorker.register('/notfound-sw.js', { scope: '/nf/' }).then(function () { return fetch('/nf/1'); }).then(function (r) { window.__sw286 = r.status + ':' + r.ok; }, function (e) { window.__sw286 = 'threw:' + e.name; });") == "404:False",
         "286: a worker fetch the transport refuses (404) propagates the refusal to the page (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
     Check(await SW286("navigator.serviceWorker.register('/nav-sw.js', { scope: '/nav/' }).then(function () { window.__sw286 = 'nav-reg-ok'; });") == "nav-reg-ok",
