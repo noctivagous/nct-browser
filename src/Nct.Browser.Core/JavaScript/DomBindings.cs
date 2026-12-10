@@ -1875,6 +1875,11 @@ internal sealed class DomBindings : IDisposable
             "mutationDeliver" => bindings.DeliverMutations(ctx, host),
             "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
+            "constructAnimationHost" => bindings.ConstructAnimationFromHost(ctx, args, out exception),
+            "constructKeyframeEffectHost" => bindings.ConstructKeyframeEffectFromHost(ctx, args, out exception),
+            "constructDocumentTimelineHost" => bindings.ConstructDocumentTimelineFromHost(ctx, args, out exception),
+            "constructGroupEffectHost" => bindings.ConstructGroupChildrenFromHost(ctx, args, isSequence: false, out exception),
+            "constructSequenceEffectHost" => bindings.ConstructGroupChildrenFromHost(ctx, args, isSequence: true, out exception),
             "matchMedia" => bindings.MatchMedia(ctx, args),
             "constructPromiseRejectionEvent" => bindings.ConstructPromiseRejectionEventFromHost(ctx, args),
             "unhandledRejectionNotify" => bindings.UnhandledRejectionNotify(ctx, args),
@@ -8572,8 +8577,26 @@ internal sealed class DomBindings : IDisposable
             ("getComputedTiming", callEffectGetComputedTiming, 0),
             ("updateTiming", callEffectUpdateTiming, 1),
         ], constructKeyframeEffect, throwWithoutNew);
-        keyframeEffectCtorObject = JSObjectMakeConstructor(context, keyframeEffectClass, constructKeyframeEffect);
-        constructorBindings[keyframeEffectCtorObject] = this;
+        // The WAAPI globals are real constructor functions (the
+        // MakeInterface / Blob precedent): JSObjectMakeConstructor
+        // objects report typeof "object" on this JavaScriptCore
+        // build (measured, Checks section 83), which fails the
+        // section 283 pin 2. Each function carries the Web
+        // Animations IDL name and length and forwards to a host
+        // builder; the builder returns the record-backed wrapper,
+        // which a constructor yields in place of its implicit
+        // this -- instance shape, the hasInstance identity and
+        // the pin-20664 premise all stand. The .prototype is a
+        // fresh object (constructor link only); instances keep
+        // the prototype JSC gave them, the way the class-object
+        // wrappers do (MakeWrapper).
+        SetGlobal("__nctConstructKeyframeEffect", MakeHostFunction("constructKeyframeEffectHost"));
+        keyframeEffectCtorObject = EvaluateFunction("(function KeyframeEffect(sourceOrTarget, keyframes) {"
+            + " if (!new.target) throw new TypeError(\"Constructor KeyframeEffect requires 'new' operator.\");"
+            + " return __nctConstructKeyframeEffect(sourceOrTarget, keyframes, arguments.length > 2 ? arguments[2] : undefined); })");
+        var keyframeEffectPrototype = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(keyframeEffectCtorObject, "prototype", keyframeEffectPrototype);
+        SetProp(keyframeEffectPrototype, "constructor", keyframeEffectCtorObject);
         interfaceNames[keyframeEffectCtorObject] = "KeyframeEffect";
         SetGlobal("KeyframeEffect", keyframeEffectCtorObject);
         InstallHasInstance("KeyframeEffect");
@@ -8592,8 +8615,13 @@ internal sealed class DomBindings : IDisposable
             ("getComputedTiming", callEffectGetComputedTiming, 0),
             ("updateTiming", callEffectUpdateTiming, 1),
         ], constructGroupEffect, throwWithoutNew);
-        groupEffectCtorObject = JSObjectMakeConstructor(context, groupEffectClass, constructGroupEffect);
-        constructorBindings[groupEffectCtorObject] = this;
+        SetGlobal("__nctConstructGroupEffect", MakeHostFunction("constructGroupEffectHost"));
+        groupEffectCtorObject = EvaluateFunction("(function GroupEffect(children) {"
+            + " if (!new.target) throw new TypeError(\"Constructor GroupEffect requires 'new' operator.\");"
+            + " return __nctConstructGroupEffect(children, arguments.length > 1 ? arguments[1] : undefined); })");
+        var groupEffectPrototype = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(groupEffectCtorObject, "prototype", groupEffectPrototype);
+        SetProp(groupEffectPrototype, "constructor", groupEffectCtorObject);
         interfaceNames[groupEffectCtorObject] = "GroupEffect";
         SetGlobal("GroupEffect", groupEffectCtorObject);
         InstallHasInstance("GroupEffect");
@@ -8608,13 +8636,23 @@ internal sealed class DomBindings : IDisposable
             ("getComputedTiming", callEffectGetComputedTiming, 0),
             ("updateTiming", callEffectUpdateTiming, 1),
         ], constructSequenceEffect, throwWithoutNew);
-        sequenceEffectCtorObject = JSObjectMakeConstructor(context, sequenceEffectClass, constructSequenceEffect);
-        constructorBindings[sequenceEffectCtorObject] = this;
+        SetGlobal("__nctConstructSequenceEffect", MakeHostFunction("constructSequenceEffectHost"));
+        sequenceEffectCtorObject = EvaluateFunction("(function SequenceEffect(children) {"
+            + " if (!new.target) throw new TypeError(\"Constructor SequenceEffect requires 'new' operator.\");"
+            + " return __nctConstructSequenceEffect(children, arguments.length > 1 ? arguments[1] : undefined); })");
+        var sequenceEffectPrototype = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(sequenceEffectCtorObject, "prototype", sequenceEffectPrototype);
+        SetProp(sequenceEffectPrototype, "constructor", sequenceEffectCtorObject);
         interfaceNames[sequenceEffectCtorObject] = "SequenceEffect";
         SetGlobal("SequenceEffect", sequenceEffectCtorObject);
         InstallHasInstance("SequenceEffect");
-        animationCtorObject = JSObjectMakeConstructor(context, animationClass, constructAnimation);
-        constructorBindings[animationCtorObject] = this;
+        SetGlobal("__nctConstructAnimation", MakeHostFunction("constructAnimationHost"));
+        animationCtorObject = EvaluateFunction("(function Animation() {"
+            + " if (!new.target) throw new TypeError(\"Constructor Animation requires 'new' operator.\");"
+            + " return __nctConstructAnimation(arguments.length > 0 ? arguments[0] : undefined, arguments.length > 1 ? arguments[1] : undefined); })");
+        var animationPrototype = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(animationCtorObject, "prototype", animationPrototype);
+        SetProp(animationPrototype, "constructor", animationCtorObject);
         interfaceNames[animationCtorObject] = "Animation";
         SetGlobal("Animation", animationCtorObject);
         InstallHasInstance("Animation");
@@ -8623,8 +8661,13 @@ internal sealed class DomBindings : IDisposable
             ("currentTime", getTimelineCurrentTime, null, 2),
         ],
         [], constructDocumentTimeline, throwWithoutNew);
-        documentTimelineCtorObject = JSObjectMakeConstructor(context, documentTimelineClass, constructDocumentTimeline);
-        constructorBindings[documentTimelineCtorObject] = this;
+        SetGlobal("__nctConstructDocumentTimeline", MakeHostFunction("constructDocumentTimelineHost"));
+        documentTimelineCtorObject = EvaluateFunction("(function DocumentTimeline() {"
+            + " if (!new.target) throw new TypeError(\"Constructor DocumentTimeline requires 'new' operator.\");"
+            + " return __nctConstructDocumentTimeline(arguments.length > 0 ? arguments[0] : undefined); })");
+        var documentTimelinePrototype = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(documentTimelineCtorObject, "prototype", documentTimelinePrototype);
+        SetProp(documentTimelinePrototype, "constructor", documentTimelineCtorObject);
         interfaceNames[documentTimelineCtorObject] = "DocumentTimeline";
         SetGlobal("DocumentTimeline", documentTimelineCtorObject);
         InstallHasInstance("DocumentTimeline");
@@ -8835,6 +8878,15 @@ internal sealed class DomBindings : IDisposable
                 full: true, DefaultScriptTiming(), out var timing, out var scriptId, out exception))
             return JSValueMakeUndefined(ctx);
         var effect = new JsEffectState(bindings) { TargetNodeId = target.Node.Id, Keyframes = keyframes, Timing = timing };
+        // The animation's live effect object: animate() never
+        // constructed one, so .effect read null and every
+        // effect pin past section 283 pin 7 failed. The wrapper
+        // is the keyframe holder the constructors build (same
+        // class, same protection); listings share it through
+        // the Js state, so identity holds.
+        effect.Wrapper = JSObjectMake(ctx, bindings.keyframeEffectClass,
+            GCHandle.ToIntPtr(GCHandle.Alloc(new JsEffectHolder(effect))));
+        JSValueProtect(ctx, effect.Wrapper);
         var js = new JsAnimationState(bindings, ++bindings.animationSeq)
         {
             Effect = effect,
@@ -9109,6 +9161,13 @@ internal sealed class DomBindings : IDisposable
             values.Add(value);
             positions.Add(position);
         }
+        // Distribute unpositioned stops evenly between their
+        // positioned neighbours (CSS Easing 2, mirrored from
+        // Rendering's TryParseLinearStops, which already agrees
+        // with Chrome 158): a run touching neither end splits
+        // the interval, a run touching the start puts its first
+        // stop at 0, a run touching the end puts its last stop
+        // at 1 (Chrome 158: linear(0, 1) reads "0 0%, 1 100%").
         var resolved = new double[values.Count];
         int i = 0;
         while (i < values.Count)
@@ -9121,10 +9180,20 @@ internal sealed class DomBindings : IDisposable
             }
             int run = i;
             while (run < values.Count && positions[run] is null) run++;
+            int n = run - i;
             double before = i == 0 ? 0 : resolved[i - 1];
             double after = run >= values.Count ? 1 : positions[run]!.Value;
             for (int k = i; k < run; k++)
-                resolved[k] = before + (after - before) * (k - i + 1) / (run - i + 1);
+            {
+                if (i == 0 && run >= values.Count)
+                    resolved[k] = n == 1 ? 0 : before + (after - before) * (k - i) / (n - 1);
+                else if (i == 0)
+                    resolved[k] = after * (k - i) / n;
+                else if (run >= values.Count)
+                    resolved[k] = before + (after - before) * (k - i + 1) / n;
+                else
+                    resolved[k] = before + (after - before) * (k - i + 1) / (n + 1);
+            }
             i = run;
         }
         for (int k = 0; k < values.Count; k++) stops.Add((values[k], resolved[k]));
@@ -9305,30 +9374,39 @@ internal sealed class DomBindings : IDisposable
         return true;
     }
 
-    private static IntPtr ConstructGroupEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception) =>
-        ConstructGroupChildren(ctx, constructor, count, arguments, isSequence: false, out exception);
+    private static IntPtr ConstructGroupEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
+            return JSValueMakeUndefined(ctx);
+        return bindings.ConstructGroupChildrenFromHost(ctx, ReadArgs(arguments, (int)count), isSequence: false, out exception);
+    }
 
-    private static IntPtr ConstructSequenceEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception) =>
-        ConstructGroupChildren(ctx, constructor, count, arguments, isSequence: true, out exception);
+    private static IntPtr ConstructSequenceEffect(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
+            return JSValueMakeUndefined(ctx);
+        return bindings.ConstructGroupChildrenFromHost(ctx, ReadArgs(arguments, (int)count), isSequence: true, out exception);
+    }
 
     /// <summary>Group/SequenceEffect construction (spec text):
     /// an optional children array of effects plus optional
     /// timing. The default duration is "auto" (max child end
     /// for groups, their sum for sequences); children keep
-    /// their own objects (no copies, no clones).</summary>
-    private static IntPtr ConstructGroupChildren(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, bool isSequence, out IntPtr exception)
+    /// their own objects (no copies, no clones). The host half
+    /// of the evaluated GroupEffect / SequenceEffect functions.</summary>
+    private IntPtr ConstructGroupChildrenFromHost(IntPtr ctx, IntPtr[] args, bool isSequence, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var what = isSequence ? "SequenceEffect" : "GroupEffect";
-        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
-            return JSValueMakeUndefined(ctx);
-        var args = ReadArgs(arguments, (int)count);
-        var effect = new JsEffectState(bindings) { Kind = isSequence ? "sequence" : "group" };
+        int count = args.Length;
+        var effect = new JsEffectState(this) { Kind = isSequence ? "sequence" : "group" };
         if (count >= 1 && !JSValueIsNull(ctx, args[0]) && !JSValueIsUndefined(ctx, args[0]))
         {
             if (!JSValueIsArray(ctx, args[0]))
             {
-                exception = bindings.MakeNamedError("TypeError", $"{what} children must be an array of effects.");
+                exception = MakeNamedError("TypeError", $"{what} children must be an array of effects.");
                 return JSValueMakeUndefined(ctx);
             }
             var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, args[0], "length"), out _);
@@ -9337,7 +9415,7 @@ internal sealed class DomBindings : IDisposable
                 var item = JSObjectGetPropertyAtIndex(ctx, args[0], i, out _);
                 if (!JSValueIsObject(ctx, item) || JsEffectHolderOf(item) is not { } holder)
                 {
-                    exception = bindings.MakeNamedError("TypeError", $"{what} children must be AnimationEffects.");
+                    exception = MakeNamedError("TypeError", $"{what} children must be AnimationEffects.");
                     return JSValueMakeUndefined(ctx);
                 }
                 effect.Children.Add(holder.State);
@@ -9354,7 +9432,7 @@ internal sealed class DomBindings : IDisposable
         }
         effect.Timing = timing;
         var handle = GCHandle.Alloc(new JsEffectHolder(effect));
-        effect.Wrapper = JSObjectMake(ctx, isSequence ? bindings.sequenceEffectClass : bindings.groupEffectClass,
+        effect.Wrapper = JSObjectMake(ctx, isSequence ? sequenceEffectClass : groupEffectClass,
             GCHandle.ToIntPtr(handle));
         JSValueProtect(ctx, effect.Wrapper);
         return effect.Wrapper;
@@ -9374,12 +9452,20 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
             return JSValueMakeUndefined(ctx);
-        var args = ReadArgs(arguments, (int)count);
-        JsEffectState effect = new(bindings);
+        return bindings.ConstructKeyframeEffectFromHost(ctx, ReadArgs(arguments, (int)count), out exception);
+    }
+
+    /// <summary>The host half of the evaluated KeyframeEffect
+    /// function: copy, target-plus-keyframes and options forms.</summary>
+    private IntPtr ConstructKeyframeEffectFromHost(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        int count = args.Length;
+        JsEffectState effect = new(this);
         if (count >= 1 && JSValueIsObject(ctx, args[0]) && JsEffectHolderOf(args[0]) is { } source
             && source.State.Kind != "keyframe")
         {
-            exception = bindings.MakeNamedError("TypeError", "KeyframeEffect source must be a KeyframeEffect.");
+            exception = MakeNamedError("TypeError", "KeyframeEffect source must be a KeyframeEffect.");
             return JSValueMakeUndefined(ctx);
         }
         if (count >= 1 && JSValueIsObject(ctx, args[0]) && JsEffectHolderOf(args[0]) is { } source2
@@ -9395,7 +9481,7 @@ internal sealed class DomBindings : IDisposable
         {
             if (count < 2)
             {
-                exception = bindings.MakeNamedError("TypeError", "KeyframeEffect requires a target and keyframes.");
+                exception = MakeNamedError("TypeError", "KeyframeEffect requires a target and keyframes.");
                 return JSValueMakeUndefined(ctx);
             }
             if (!JSValueIsNull(ctx, args[0]) && !JSValueIsUndefined(ctx, args[0]))
@@ -9403,7 +9489,7 @@ internal sealed class DomBindings : IDisposable
                 var target = JSValueIsObject(ctx, args[0]) ? TargetOf(args[0]) : null;
                 if (target is null || target.Node.Kind != BrowserNodeKind.Element)
                 {
-                    exception = bindings.MakeNamedError("TypeError", "KeyframeEffect target must be an Element or null.");
+                    exception = MakeNamedError("TypeError", "KeyframeEffect target must be an Element or null.");
                     return JSValueMakeUndefined(ctx);
                 }
                 effect.TargetNodeId = target.Node.Id;
@@ -9417,7 +9503,7 @@ internal sealed class DomBindings : IDisposable
             effect.Timing = timing;
         }
         var handle = GCHandle.Alloc(new JsEffectHolder(effect));
-        effect.Wrapper = JSObjectMake(ctx, bindings.keyframeEffectClass, GCHandle.ToIntPtr(handle));
+        effect.Wrapper = JSObjectMake(ctx, keyframeEffectClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(ctx, effect.Wrapper);
         return effect.Wrapper;
     }
@@ -9433,7 +9519,15 @@ internal sealed class DomBindings : IDisposable
         exception = IntPtr.Zero;
         if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
             return JSValueMakeUndefined(ctx);
-        var args = ReadArgs(arguments, (int)count);
+        return bindings.ConstructAnimationFromHost(ctx, ReadArgs(arguments, (int)count), out exception);
+    }
+
+    /// <summary>The host half of the evaluated Animation
+    /// function: optional effect and timeline forms.</summary>
+    private IntPtr ConstructAnimationFromHost(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        int count = args.Length;
         JsEffectState? effect = null;
         double originMs = 0;
         bool nullTimeline = false;
@@ -9441,7 +9535,7 @@ internal sealed class DomBindings : IDisposable
         {
             if (!JSValueIsObject(ctx, args[0]) || JsEffectHolderOf(args[0]) is not { } holder)
             {
-                exception = bindings.MakeNamedError("TypeError", "Animation effect must be an AnimationEffect or null.");
+                exception = MakeNamedError("TypeError", "Animation effect must be an AnimationEffect or null.");
                 return JSValueMakeUndefined(ctx);
             }
             effect = holder.State;
@@ -9449,38 +9543,38 @@ internal sealed class DomBindings : IDisposable
         if (count >= 2 && !JSValueIsNull(ctx, args[1]) && !JSValueIsUndefined(ctx, args[1]))
         {
             var priv = JSValueIsObject(ctx, args[1]) ? JSObjectGetPrivate(args[1]) : IntPtr.Zero;
-            if (priv == IntPtr.Zero || GCHandle.FromIntPtr(priv).Target is not TimelineHolder holder || holder.Bindings != bindings)
+            if (priv == IntPtr.Zero || GCHandle.FromIntPtr(priv).Target is not TimelineHolder holder || holder.Bindings != this)
             {
-                exception = bindings.MakeNamedError("TypeError", "Animation timeline must be a DocumentTimeline or null.");
+                exception = MakeNamedError("TypeError", "Animation timeline must be a DocumentTimeline or null.");
                 return JSValueMakeUndefined(ctx);
             }
             originMs = holder.OriginMs;
         }
         if (count >= 2 && !JSValueIsUndefined(ctx, args[1]) && JSValueIsNull(ctx, args[1])) nullTimeline = true;
-        var js = new JsAnimationState(bindings, ++bindings.animationSeq)
+        var js = new JsAnimationState(this, ++animationSeq)
         {
             Effect = effect,
             TimelineOriginMs = originMs,
             NullTimeline = nullTimeline,
         };
-        if (effect is not null) bindings.TrackEffectUser(effect, js);
+        if (effect is not null) TrackEffectUser(effect, js);
         // Never-started animations have no host record (idle, null
         // times); play() creates it from the effect.
-        return bindings.MakeScriptAnimationWrapper(js);
+        return MakeScriptAnimationWrapper(js);
     }
 
-    private static IntPtr ConstructDocumentTimeline(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    /// <summary>The host half of the evaluated DocumentTimeline
+    /// function: optional originTime options form.</summary>
+    private IntPtr ConstructDocumentTimelineFromHost(IntPtr ctx, IntPtr[] args, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
-            return JSValueMakeUndefined(ctx);
-        var args = ReadArgs(arguments, (int)count);
+        int count = args.Length;
         double originMs = 0;
         if (count >= 1 && !JSValueIsNull(ctx, args[0]) && !JSValueIsUndefined(ctx, args[0]))
         {
             if (!JSValueIsObject(ctx, args[0]))
             {
-                exception = bindings.MakeNamedError("TypeError", "DocumentTimeline options must be an object.");
+                exception = MakeNamedError("TypeError", "DocumentTimeline options must be an object.");
                 return JSValueMakeUndefined(ctx);
             }
             var raw = GetNamedProp(ctx, args[0], "originTime");
@@ -9490,15 +9584,23 @@ internal sealed class DomBindings : IDisposable
                 if (double.IsNaN(originMs)) originMs = 0;
             }
         }
-        if (originMs == 0) return bindings.timelineWrapper;
-        if (!bindings.timelineWrappers.TryGetValue(originMs, out var wrapper))
+        if (originMs == 0) return timelineWrapper;
+        if (!timelineWrappers.TryGetValue(originMs, out var wrapper))
         {
-            wrapper = JSObjectMake(ctx, bindings.documentTimelineClass,
-                GCHandle.ToIntPtr(GCHandle.Alloc(new TimelineHolder(bindings, originMs))));
+            wrapper = JSObjectMake(ctx, documentTimelineClass,
+                GCHandle.ToIntPtr(GCHandle.Alloc(new TimelineHolder(this, originMs))));
             JSValueProtect(ctx, wrapper);
-            bindings.timelineWrappers[originMs] = wrapper;
+            timelineWrappers[originMs] = wrapper;
         }
         return wrapper;
+    }
+
+    private static IntPtr ConstructDocumentTimeline(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed)
+            return JSValueMakeUndefined(ctx);
+        return bindings.ConstructDocumentTimelineFromHost(ctx, ReadArgs(arguments, (int)count), out exception);
     }
 
     private static IntPtr GetDocumentTimeline(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -20408,7 +20510,12 @@ internal sealed class DomBindings : IDisposable
         // Web Animations wrappers carry their state in the private
         // data (AnimationTarget, JsEffectHolder, TimelineHolder),
         // answered here the way the Attr/SVG arms answer theirs.
-        if (name is "Animation" or "KeyframeEffect" or "DocumentTimeline")
+        // GroupEffect and SequenceEffect are AnimationEffect
+        // siblings of KeyframeEffect, not subclasses: each arm
+        // keys on the holder's record kind, so a group answers
+        // only GroupEffect and a sequence only SequenceEffect,
+        // while a keyframe effect keeps its existing answers.
+        if (name is "Animation" or "KeyframeEffect" or "GroupEffect" or "SequenceEffect" or "DocumentTimeline")
         {
             var priv = JSObjectGetPrivate(obj);
             object? waState = null;
@@ -20417,7 +20524,13 @@ internal sealed class DomBindings : IDisposable
             return JSValueMakeBoolean(ctx, waState switch
             {
                 AnimationTarget => name == "Animation",
-                JsEffectHolder => name == "KeyframeEffect",
+                JsEffectHolder h => (name, h.State.Kind) switch
+                {
+                    ("KeyframeEffect", "keyframe") => true,
+                    ("GroupEffect", "group") => true,
+                    ("SequenceEffect", "sequence") => true,
+                    _ => false,
+                },
                 TimelineHolder => name == "DocumentTimeline",
                 _ => false,
             });

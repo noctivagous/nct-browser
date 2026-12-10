@@ -20934,6 +20934,65 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: CSS animations require a KeyframeEffect (named gap)");
     Check(WB("var gA2 = new Animation(gk1); gA2.effect = gg; gA2.effect === gg") == "true",
         "283: effect assignment takes a group");
+    // Batch-5 constructor matrix: each WAAPI global is a real
+    // constructor function (Web Animations IDL name and length;
+    // Chrome 158), and new construction yields the record-backed
+    // wrapper the hasInstance arms identify.
+    Check(WB("typeof Animation") == "function" && WEv("Animation.name") == "Animation"
+        && WNum("Animation.length") == 0 && WB("new Animation() instanceof Animation") == "true",
+        "283: Animation is a real constructor (function, name, length 0, new yields an Animation)");
+    Check(WB("typeof KeyframeEffect") == "function" && WEv("KeyframeEffect.name") == "KeyframeEffect"
+        && WNum("KeyframeEffect.length") == 2 && WB("new KeyframeEffect(null, [{opacity: 0}]) instanceof KeyframeEffect") == "true",
+        "283: KeyframeEffect is a real constructor (function, name, length 2, new yields a KeyframeEffect)");
+    Check(WB("typeof DocumentTimeline") == "function" && WEv("DocumentTimeline.name") == "DocumentTimeline"
+        && WNum("DocumentTimeline.length") == 0 && WB("new DocumentTimeline() instanceof DocumentTimeline") == "true",
+        "283: DocumentTimeline is a real constructor (function, name, length 0, new yields a DocumentTimeline)");
+    Check(WB("typeof GroupEffect") == "function" && WEv("GroupEffect.name") == "GroupEffect"
+        && WNum("GroupEffect.length") == 1 && WB("new GroupEffect() instanceof GroupEffect") == "true",
+        "283: GroupEffect is a real constructor (function, name, length 1, new yields a GroupEffect)");
+    Check(WB("typeof SequenceEffect") == "function" && WEv("SequenceEffect.name") == "SequenceEffect"
+        && WNum("SequenceEffect.length") == 1 && WB("new SequenceEffect() instanceof SequenceEffect") == "true",
+        "283: SequenceEffect is a real constructor (function, name, length 1, new yields a SequenceEffect)");
+    // Batch-5 linear pins: unpositioned stops anchor the first at
+    // 0% and the last at 100%, interior runs split evenly
+    // (Chrome 158, via the KeyframeEffect construction probe 2).
+    Check(WEv("var fbL1 = new KeyframeEffect(waEl, [{opacity: '0'}, {opacity: '1'}], {duration: 1000, easing: 'linear(0, 1)'}); fbL1.getTiming().easing") == "linear(0 0%, 1 100%)",
+        "283: linear() with unpositioned stops anchors the first at 0% and the last at 100% (Chrome 158)");
+    Check(WEv("var fbL2 = new KeyframeEffect(waEl, [{opacity: '0'}, {opacity: '1'}], {duration: 1000, easing: 'linear(0, 0.25, 1)'}); fbL2.getTiming().easing") == "linear(0 0%, 0.25 50%, 1 100%)",
+        "283: linear() distributes an interior run evenly between positioned neighbours (Chrome 158)");
+    // Batch-5 instanceof matrix: GroupEffect and SequenceEffect
+    // are AnimationEffect siblings of KeyframeEffect, not
+    // subclasses (spec text; Chrome 158 ships neither).
+    Check(WEv("var fbG = new GroupEffect(); String(fbG instanceof GroupEffect)") == "true"
+        && WEv("String(fbG instanceof KeyframeEffect)") == "false" && WEv("String(fbG instanceof SequenceEffect)") == "false",
+        "283: group effects answer only GroupEffect (spec text: AnimationEffect siblings, not subclasses)");
+    Check(WEv("var fbS = new SequenceEffect(); String(fbS instanceof SequenceEffect)") == "true"
+        && WEv("String(fbS instanceof KeyframeEffect)") == "false" && WEv("String(fbS instanceof GroupEffect)") == "false",
+        "283: sequence effects answer only SequenceEffect (spec text: AnimationEffect siblings, not subclasses)");
+    Check(WEv("var fbK1 = new KeyframeEffect(waEl, [{opacity: 0}, {opacity: 1}], {duration: 1000}); String(fbK1 instanceof KeyframeEffect)") == "true"
+        && WEv("String(fbK1 instanceof GroupEffect)") == "false" && WEv("String(fbK1 instanceof SequenceEffect)") == "false",
+        "283: keyframe effects answer only KeyframeEffect (the existing arm is unchanged)");
+    // Batch-5 steps family: computed progress at 0.25 / 0.5 /
+    // 0.75 through the section's pause-and-seek idiom (Chrome
+    // 158 reference arms at duration 1000ms).
+    // Batch-5 steps family: direct pins on the shared steps
+    // evaluation at progress 0.25 / 0.5 / 0.75 (the entry probe
+    // 4 used; Chrome 158 arms at duration 1000ms). The
+    // section's pause-and-seek progress idiom cannot serve
+    // here: getComputedTiming reports null progress until a
+    // ready/finished read creates the observer (recorded in the
+    // fix-report as a named question).
+    Check(TimingFunction.TryParseEasing("steps(2, jump-none)", out var fbFnN, out _)
+        && fbFnN.Evaluate(0.25) == 0 && fbFnN.Evaluate(0.5) == 1 && fbFnN.Evaluate(0.75) == 1,
+        "283: steps(2, jump-none) saturates at both ends (Chrome 158: 0.25->0, 0.5->1, 0.75->1)");
+    Check(TimingFunction.TryParseEasing("steps(2, jump-end)", out var fbFnE, out _)
+        && fbFnE.Evaluate(0.25) == 0 && fbFnE.Evaluate(0.5) == 0.5 && fbFnE.Evaluate(0.75) == 0.5,
+        "283: steps(2, jump-end) holds each step to the interval end (Chrome 158: 0.25->0, 0.5->0.5, 0.75->0.5)");
+    Check(TimingFunction.TryParseEasing("steps(2, jump-both)", out var fbFnB, out _)
+        && Math.Abs(fbFnB.Evaluate(0.25) - 1.0 / 3.0) < 1e-12
+        && Math.Abs(fbFnB.Evaluate(0.5) - 2.0 / 3.0) < 1e-12
+        && Math.Abs(fbFnB.Evaluate(0.75) - 2.0 / 3.0) < 1e-12,
+        "283: steps(2, jump-both) jumps at both ends (Chrome 158: 0.25->1/3, 0.5->2/3, 0.75->2/3)");
     Console.WriteLine("Browser web-animations authoring checks passed");
 }
 else Console.WriteLine("283: skipped (no Lexbor/JSC - web-animations checks not run)");

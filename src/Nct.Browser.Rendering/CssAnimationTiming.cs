@@ -547,9 +547,10 @@ internal abstract class TimingFunction
         }
     }
 
-    /// <summary>steps() jump terms: End and None pace identically
-    /// (the change lands at the interval end); Start jumps at the
-    /// beginning; Both jumps at both ends.</summary>
+    /// <summary>steps() jump terms: End holds each step to the
+    /// interval end; None jumps at every interior step point
+    /// (0 before the first, 1 from the last); Start jumps at
+    /// the beginning; Both jumps at both ends.</summary>
     internal enum StepJump { Start, End, None, Both }
 
     private sealed class StepsTiming(int count, StepJump jump) : TimingFunction
@@ -561,6 +562,13 @@ internal abstract class TimingFunction
                 if (x <= 0) return 1.0 / (count + 1);
                 if (x >= 1) return 1;
                 return (Math.Floor(x * count) + 1) / (count + 1);
+            }
+            if (jump == StepJump.None)
+            {
+                if (x <= 0) return 0;
+                if (x >= 1) return 1;
+                if (count == 1) return 0;
+                return Math.Min(1, Math.Floor(x * count) / (count - 1));
             }
             if (x <= 0) return jump == StepJump.Start ? 1.0 / count : 0;
             if (x >= 1) return 1;
