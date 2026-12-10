@@ -351,6 +351,22 @@ try
     Check(PageSerializer.Serialize(saveDoc.DocumentNode, pageBase, rewrites).Contains("src=\"page_files/000-pic.png\"") &&
         PageSerializer.Serialize(saveDoc.DocumentNode, pageBase, rewrites).Contains("href=\"/app.css\""),
         "page serializer rewrites only downloaded subresource URLs");
+    var roundSource = "<html><head><link rel=\"stylesheet\" href=\"/a.css\"><title>T</title></head><body><p class=\"x\" id=\"y\">Fish &amp; chips</p><img src=\"p.png\" alt=\"q\"><script>if (a < b) { c(); }</script></body></html>";
+    var roundFirst = HtmlImport.Parse(new LexborHtmlParser(), Encoding.UTF8.GetBytes(roundSource));
+    var roundHtml = PageSerializer.Serialize(roundFirst.Document.DocumentNode, new Uri("https://example.test/"));
+    var roundSecond = HtmlImport.Parse(new LexborHtmlParser(), Encoding.UTF8.GetBytes(roundHtml));
+    Check(SameLiveTree(roundFirst.Document.DocumentNode, roundSecond.Document.DocumentNode),
+        "page serializer round-trips through parse, serialize, and re-parse");
+
+    static bool SameLiveTree(Nct.Layout.Browser.BrowserDocument.Node a, Nct.Layout.Browser.BrowserDocument.Node b)
+    {
+        if (a.Kind != b.Kind || a.Name != b.Name || a.Text != b.Text) return false;
+        var aAttributes = a.Attributes.OrderBy(attribute => attribute.Key, StringComparer.Ordinal).ToArray();
+        var bAttributes = b.Attributes.OrderBy(attribute => attribute.Key, StringComparer.Ordinal).ToArray();
+        if (!aAttributes.SequenceEqual(bAttributes)) return false;
+        if (a.Children.Count != b.Children.Count) return false;
+        return a.Children.Zip(b.Children).All(pair => SameLiveTree(pair.First, pair.Second));
+    }
     var damagedProfile = new ProfileStore(Path.Combine(shellTestDirectory, "damaged"));
     Directory.CreateDirectory(damagedProfile.Root);
     await File.WriteAllTextAsync(damagedProfile.BookmarksPath, "{invalid");
