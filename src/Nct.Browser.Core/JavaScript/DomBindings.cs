@@ -1326,6 +1326,11 @@ internal sealed class DomBindings : IDisposable
     private IntPtr xhrClass;
     private IntPtr formDataClass;
 
+    /// <summary>MessagePort wrappers by endpoint id (surface 3): every
+    /// wrapper a host hook adopts or registers is protected here until
+    /// its endpoint closes or these bindings are disposed.</summary>
+    private readonly Dictionary<string, IntPtr> portWrappers = new(StringComparer.Ordinal);
+
     private sealed class XhrState
     {
         public required DomBindings Bindings;
@@ -1934,6 +1939,16 @@ internal sealed class DomBindings : IDisposable
             "postHostTask" => bindings.PostHostTask(ctx, args),
             "queueMicrotask" => bindings.QueueMicrotaskNative(ctx, args, out exception),
             "cloneHostValue" => bindings.CloneHostValue(ctx, args),
+            "transportHostEncode" => bindings.TransportHostEncode(ctx, args),
+            "transportHostDecode" => bindings.TransportHostDecode(ctx, args),
+            "portCreatePair" => bindings.PortCreatePair(ctx),
+            "portTarget" => bindings.PortTarget(ctx, args),
+            "portPost" => bindings.PortPost(ctx, args),
+            "portTransferPrepare" => bindings.PortTransferPrepare(ctx, args),
+            "portAdopt" => bindings.PortAdopt(ctx, args),
+            "portRegister" => bindings.PortRegister(ctx, args),
+            "portStart" => bindings.PortStart(ctx, args),
+            "portClose" => bindings.PortClose(ctx, args),
             "adoptedCheck" => bindings.AdoptedCheckValue(ctx, args, out exception),
             "adoptedCommit" => bindings.AdoptedCommitList(ctx, args, out exception),
             "adoptedSnapshot" => bindings.AdoptedSnapshotForScope(ctx, args, out exception),
@@ -22383,6 +22398,12 @@ internal sealed class DomBindings : IDisposable
     // design recorded in the iframe pilot: child realms live in
     // separate JavaScriptCore context groups today, so there is
     // no shared heap to deliver into.
+    //
+    // Surface 3: the payload serialises through the messaging codec
+    // (structured-clone semantics + MessagePort transfer), replacing the
+    // JSON subset's role on this path. Cycles, Map/Set/Date and friends
+    // now clone instead of failing; history state stays on the JSON
+    // subset by deliberate split (it is stored, not messaged).
 
     private string SerializedOrigin()
     {
@@ -22394,18 +22415,19 @@ internal sealed class DomBindings : IDisposable
     private IntPtr PostMessage(IntPtr ctx, IntPtr[] args, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var dataJson = JsonStringify(ctx, args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out var serError);
-        if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
         string? targetOrigin = null;
+        IntPtr transferOptions = JSValueMakeUndefined(ctx);
         if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]))
         {
             if (JSValueIsObject(ctx, args[1]))
             {
                 var prop = GetNamedProp(ctx, args[1], "targetOrigin");
                 if (prop != IntPtr.Zero && !JSValueIsUndefined(ctx, prop)) targetOrigin = ToManagedString(ctx, prop);
+                transferOptions = args[1];
             }
             else targetOrigin = ToManagedString(ctx, args[1]);
         }
+        if (args.Length >= 3 && !JSValueIsUndefined(ctx, args[2]) && !JSValueIsNull(ctx, args[2])) transferOptions = args[2];
         var origin = SerializedOrigin();
         if (targetOrigin is not (null or "*" or "/"))
         {
@@ -22416,19 +22438,48 @@ internal sealed class DomBindings : IDisposable
             }
             if ($"{targetUri.Scheme}://{targetUri.Authority}" != origin) return JSValueMakeUndefined(ctx); // addressed elsewhere: not delivered
         }
-        scheduler.Post(() => DispatchMessageEvent(dataJson, origin));
+        var envelope = TransportEncode(args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), transferOptions, out var serError);
+        if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
+        scheduler.Post(() => DispatchMessageEvent(envelope, origin));
         return JSValueMakeUndefined(ctx);
     }
 
-    private void DispatchMessageEvent(string? dataJson, string origin)
+    private void DispatchMessageEvent(string? envelope, string origin)
     {
         if (disposed) return;
-        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("message", out var list) || list.Count == 0) return;
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType)) return;
+        if (!byType.TryGetValue("message", out var list) || list.Count == 0) return;
         var state = new EventState { Type = "message", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
-        SetProp(eventObject, "data", dataJson is null ? JSValueMakeNull(context) : JsonParse(context, dataJson));
+        if (envelope is not null && TransportDecode(envelope, out var value, out var ports, out _))
+        {
+            SetProp(eventObject, "data", value);
+            SetProp(eventObject, "ports", ports);
+        }
+        else
+        {
+            if (envelope is not null) DispatchWindowMessageError(origin);
+            SetProp(eventObject, "data", JSValueMakeUndefined(context));
+            SetProp(eventObject, "ports", MakeArray([]));
+        }
         SetProp(eventObject, "origin", MakeString(context, origin));
         SetProp(eventObject, "source", JSContextGetGlobalObject(context));
+        DeliverToWindowListeners(state, eventObject, list);
+    }
+
+    /// <summary>Fires messageerror at the window when a same-realm envelope
+    /// cannot be rebuilt (spec §9.4.4: deserialization failures surface as
+    /// messageerror, never as message).</summary>
+    private void DispatchWindowMessageError(string origin)
+    {
+        if (disposed) return;
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("messageerror", out var list) || list.Count == 0) return;
+        var state = new EventState { Type = "messageerror", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        SetProp(eventObject, "data", JSValueMakeUndefined(context));
+        SetProp(eventObject, "origin", MakeString(context, origin));
+        SetProp(eventObject, "source", JSContextGetGlobalObject(context));
+        SetProp(eventObject, "ports", MakeArray([]));
         DeliverToWindowListeners(state, eventObject, list);
     }
 
@@ -22438,8 +22489,9 @@ internal sealed class DomBindings : IDisposable
     // constructor below) backed by a separate script realm the host owns
     // through IWorkerBridge: the constructor resolves and same-origin
     // checks the URL, the host fetches and evaluates the script off the
-    // page's queue, and messages cross realms as JSON. Termination and page
-    // teardown drop the realm; nothing pending ever fires afterwards.
+    // page's queue, and messages cross realms as surface-3 envelopes.
+    // Termination and page teardown drop the realm; nothing pending ever
+    // fires afterwards.
 
     private sealed class WorkerInstanceState(DomBindings bindings, string id, IWorkerBridge bridge)
     {
@@ -23881,19 +23933,17 @@ internal sealed class DomBindings : IDisposable
 
     private static IntPtr CallWorkerPostMessage(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
+        // Surface 3: the payload serialises through the messaging codec
+        // (structured-clone semantics + MessagePort transfer), replacing
+        // the JSON subset's role on this path. The bridge still carries an
+        // opaque string; only producer/consumer semantics change.
         exception = IntPtr.Zero;
         if (WorkerInstanceOf(thisObject) is not { } state || state.Closed) return JSValueMakeUndefined(ctx);
         var args = count == 0 ? [] : ReadArgs(arguments, (int)count);
-        var dataJson = state.Bindings.JsonStringify(ctx, args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out var serError);
+        var options = args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]) ? args[1] : JSValueMakeUndefined(ctx);
+        var envelope = state.Bindings.TransportEncode(args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), options, out var serError);
         if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
-        if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]) && JSValueIsObject(ctx, args[1]))
-        {
-            var transfer = GetNamedProp(ctx, args[1], "transfer");
-            if (transfer != IntPtr.Zero && !JSValueIsUndefined(ctx, transfer) && !JSValueIsNull(ctx, transfer)
-                && JSValueIsObject(ctx, transfer) && TransferLength(ctx, transfer) > 0)
-            { exception = state.Bindings.MakeNamedError("DataCloneError", "transfer is not supported in this slice."); return JSValueMakeUndefined(ctx); }
-        }
-        try { state.Bridge.PostToWorker(state.Id, dataJson); }
+        try { state.Bridge.PostToWorker(state.Id, envelope); }
         catch (Exception ex) { state.Bindings.scheduler.Errors.Add("worker postMessage: " + ex.Message); }
         return JSValueMakeUndefined(ctx);
     }
@@ -23940,29 +23990,32 @@ internal sealed class DomBindings : IDisposable
         if (slot != IntPtr.Zero) JSValueProtect(context, slot);
     }
 
-    /// <summary>The transfer list's length (a sequence's item count), or
-    /// zero when the option is absent or not an object. Only the length
-    /// matters here: any non-empty transfer is rejected.</summary>
-    private static int TransferLength(IntPtr ctx, IntPtr transfer)
-    {
-        var lengthProp = GetNamedProp(ctx, transfer, "length");
-        if (lengthProp == IntPtr.Zero || JSValueIsUndefined(ctx, lengthProp)) return 0;
-        var length = JSValueToNumber(ctx, lengthProp, out _);
-        return double.IsNaN(length) || length <= 0 ? 0 : (int)length;
-    }
-
     /// <summary>Delivers a worker-to-page message to the Worker object with
-    /// the given id. Dropped when the worker is gone or terminated.</summary>
-    internal void DispatchWorkerMessage(string workerId, string? dataJson, string origin)
+    /// the given id. Dropped when the worker is gone or terminated. The
+    /// payload is a surface-3 envelope; a rebuild failure fires
+    /// messageerror instead of message (spec §9.4.4).</summary>
+    internal void DispatchWorkerMessage(string workerId, string? envelope, string origin)
     {
         if (disposed || !workerStates.TryGetValue(workerId, out var state) || state.Closed || state.Wrapper == IntPtr.Zero) return;
         var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
-        SetProp(evt, "type", MakeString(context, "message"));
-        SetProp(evt, "data", dataJson is null ? JSValueMakeUndefined(context) : JsonParse(context, dataJson));
-        SetProp(evt, "origin", MakeString(context, origin));
-        SetProp(evt, "source", state.Wrapper);
-        SetProp(evt, "ports", MakeArray([]));
-        DeliverToWorkerListeners(state.Wrapper, "worker:" + workerId, "message", evt, state.OnMessage);
+        if (envelope is not null && TransportDecode(envelope, out var value, out var ports, out _))
+        {
+            SetProp(evt, "type", MakeString(context, "message"));
+            SetProp(evt, "data", value);
+            SetProp(evt, "ports", ports);
+            SetProp(evt, "origin", MakeString(context, origin));
+            SetProp(evt, "source", state.Wrapper);
+            DeliverToWorkerListeners(state.Wrapper, "worker:" + workerId, "message", evt, state.OnMessage);
+        }
+        else
+        {
+            SetProp(evt, "type", MakeString(context, "messageerror"));
+            SetProp(evt, "data", JSValueMakeUndefined(context));
+            SetProp(evt, "origin", MakeString(context, origin));
+            SetProp(evt, "source", state.Wrapper);
+            SetProp(evt, "ports", MakeArray([]));
+            DeliverToWorkerListeners(state.Wrapper, "worker:" + workerId, "messageerror", evt, state.OnMessageError);
+        }
     }
 
     /// <summary>Delivers a worker error to the Worker object with the given
@@ -24540,96 +24593,265 @@ internal sealed class DomBindings : IDisposable
         return string.IsNullOrEmpty(prefix) ? attribute.Name.LocalName : prefix + ":" + attribute.Name.LocalName;
     }
 
-    // ---- MessageChannel / MessagePort -------------------------------------
-    // Entangled port pairs in script over the one host primitive
-    // (__nctPostTask): postMessage clones through the realm's
-    // structuredClone (so cycles raise DataCloneError, exactly
-    // the structured-clone path) and delivery is a page task -
-    // never synchronous. Messages posted before start() queue on
-    // the receiving port; assigning onmessage implicitly starts
-    // the port; a closed port drops its queue and delivers
-    // nothing further.
+    // ---- MessageChannel / MessagePort + structured-clone transport --------
+    // Surface 3: host-backed entangled endpoints (MessagePortHost) with the
+    // envelope codec (StructuredCloneCodec) as the serialiser. The port
+    // message queue lives on the endpoint: messages posted before start()
+    // queue there; assigning onmessage implicitly starts the port; close()
+    // detaches + disentangles and drops the queue; a transferred port is
+    // adopted in the receiving realm and arrives in event.ports. Delivery
+    // is always a page task, never synchronous.
     private void InstallMessageChannel()
     {
-        var installer = EvaluateFunction(MessageChannelSetupSource);
-        if (installer == IntPtr.Zero) return;
-        JSObjectCallAsFunction(context, installer, JSContextGetGlobalObject(context), 0, IntPtr.Zero, out _);
+        SetGlobal("__nctHostEncode", MakeHostFunction("transportHostEncode"));
+        SetGlobal("__nctHostDecode", MakeHostFunction("transportHostDecode"));
+        SetGlobal("__nctPortCreatePair", MakeHostFunction("portCreatePair"));
+        SetGlobal("__nctPortTarget", MakeHostFunction("portTarget"));
+        SetGlobal("__nctPortPost", MakeHostFunction("portPost"));
+        SetGlobal("__nctPortTransferPrepare", MakeHostFunction("portTransferPrepare"));
+        SetGlobal("__nctPortAdopt", MakeHostFunction("portAdopt"));
+        SetGlobal("__nctPortRegister", MakeHostFunction("portRegister"));
+        SetGlobal("__nctPortStart", MakeHostFunction("portStart"));
+        SetGlobal("__nctPortClose", MakeHostFunction("portClose"));
+        EvaluateFunction(StructuredCloneCodec.CodecSource);
+        EvaluateFunction(StructuredCloneCodec.PortsSource);
+        MessagePortHost.RegisterRealm(this,
+            task => scheduler.Post(() =>
+            {
+                try { if (!disposed) task(); }
+                catch { /* a dead page never receives the message */ }
+            }),
+            (endpointId, envelope) => DeliverPortMessage(endpointId, envelope));
     }
 
-    private const string MessageChannelSetupSource = @"(function () {
-  function MessagePort() {
-    this._other = null;
-    this._queue = [];
-    this._started = false;
-    this._closed = false;
-    this._listeners = [];
-    this._onmessage = null;
-  }
-  MessagePort.prototype.postMessage = function (data) {
-    if (this._closed) return;
-    var other = this._other;
-    if (!other || other._closed) return;
-    var cloned = structuredClone(data);
-    other._receive(cloned);
-  };
-  MessagePort.prototype._receive = function (data) {
-    if (this._closed) return;
-    if (this._started) {
-      var self = this;
-      __nctPostTask(function () { self._dispatch(data); });
-    } else {
-      this._queue.push(data);
+    /// <summary>Serialises a value with the messaging codec: the shared
+    /// envelope (structured-clone semantics + transfer) as a JSON string.
+    /// A serialisation failure comes back as a JS DataCloneError/TypeError
+    /// in <paramref name="exception"/>.</summary>
+    private string? TransportEncode(IntPtr value, IntPtr options, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var encode = GetGlobalProp("__nctEncode");
+        if (encode == IntPtr.Zero) { exception = MakeNamedError("Error", "The messaging serialiser is not installed."); return null; }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, value);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, options);
+            var result = JSObjectCallAsFunction(context, encode, JSContextGetGlobalObject(context), 2, buffer, out var ex);
+            if (ex != IntPtr.Zero) { exception = ex; return null; }
+            return ToManagedString(context, result);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
-  };
-  MessagePort.prototype._dispatch = function (data) {
-    if (this._closed) return;
-    var event = { type: 'message', data: data, origin: '', source: null, ports: [], target: this, currentTarget: this, bubbles: false, cancelable: false, timeStamp: 0 };
-    if (typeof this._onmessage === 'function') this._onmessage.call(this, event);
-    var listeners = this._listeners.slice();
-    for (var i = 0; i < listeners.length; i++) listeners[i].call(this, event);
-  };
-  MessagePort.prototype.start = function () {
-    if (this._closed || this._started) return;
-    this._started = true;
-    var pending = this._queue;
-    this._queue = [];
-    var self = this;
-    for (var i = 0; i < pending.length; i++) {
-      (function (d) { __nctPostTask(function () { self._dispatch(d); }); })(pending[i]);
+
+    /// <summary>Deserialises a messaging envelope back into this realm.
+    /// Returns false (with the JS error in <paramref name="exception"/>)
+    /// when the envelope cannot be rebuilt here.</summary>
+    private bool TransportDecode(string envelope, out IntPtr value, out IntPtr ports, out IntPtr exception)
+    {
+        value = IntPtr.Zero;
+        ports = IntPtr.Zero;
+        exception = IntPtr.Zero;
+        var decode = GetGlobalProp("__nctDecode");
+        if (decode == IntPtr.Zero) { exception = MakeNamedError("Error", "The messaging serialiser is not installed."); return false; }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, MakeString(context, envelope));
+            var result = JSObjectCallAsFunction(context, decode, JSContextGetGlobalObject(context), 1, buffer, out var ex);
+            if (ex != IntPtr.Zero || result == IntPtr.Zero) { exception = ex != IntPtr.Zero ? ex : MakeNamedError("DataCloneError", "The message cannot be deserialized."); return false; }
+            value = GetNamedProp(context, result, "v");
+            ports = GetNamedProp(context, result, "p");
+            if (value == IntPtr.Zero || ports == IntPtr.Zero) { exception = MakeNamedError("DataCloneError", "The message cannot be deserialized."); return false; }
+            return true;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
-  };
-  MessagePort.prototype.close = function () {
-    this._closed = true;
-    this._queue = [];
-  };
-  MessagePort.prototype.addEventListener = function (type, listener) {
-    if (type === 'message' && typeof listener === 'function') this._listeners.push(listener);
-  };
-  MessagePort.prototype.removeEventListener = function (type, listener) {
-    if (type !== 'message') return;
-    var i = this._listeners.indexOf(listener);
-    if (i >= 0) this._listeners.splice(i, 1);
-  };
-  MessagePort.prototype.dispatchEvent = function () { return true; };
-  Object.defineProperty(MessagePort.prototype, 'onmessage', {
-    get: function () { return this._onmessage; },
-    set: function (fn) {
-      this._onmessage = (typeof fn === 'function') ? fn : null;
-      if (this._onmessage) this.start();
-    },
-    enumerable: true, configurable: true
-  });
-  function MessageChannel() {
-    var a = new MessagePort();
-    var b = new MessagePort();
-    a._other = b;
-    b._other = a;
-    this.port1 = a;
-    this.port2 = b;
-  }
-  globalThis.MessagePort = MessagePort;
-  globalThis.MessageChannel = MessageChannel;
-})";
+
+    /// <summary>Delivers one queued port message (posted from any realm) to
+    /// the wrapper bound to <paramref name="endpointId"/>: decode in this
+    /// realm, then dispatch. A decode failure fires messageerror at the
+    /// port (spec §9.4.4 post steps); a gone/closed wrapper drops.</summary>
+    private void DeliverPortMessage(string endpointId, string envelope)
+    {
+        if (disposed || !portWrappers.TryGetValue(endpointId, out var wrapper) || wrapper == IntPtr.Zero) return;
+        if (TransportDecode(envelope, out var value, out var ports, out _))
+        {
+            var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString(context, "message"));
+            SetProp(evt, "data", value);
+            SetProp(evt, "origin", MakeString(context, ""));
+            SetProp(evt, "source", JSValueMakeNull(context));
+            SetProp(evt, "ports", ports);
+            DispatchToPort(wrapper, evt);
+        }
+        else
+        {
+            var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString(context, "messageerror"));
+            SetProp(evt, "data", JSValueMakeUndefined(context));
+            SetProp(evt, "origin", MakeString(context, ""));
+            SetProp(evt, "source", JSValueMakeNull(context));
+            SetProp(evt, "ports", MakeArray([]));
+            DispatchToPort(wrapper, evt);
+        }
+    }
+
+    private void DispatchToPort(IntPtr wrapper, IntPtr evt)
+    {
+        if (disposed) return;
+        var dispatch = GetNamedProp(context, wrapper, "_dispatch");
+        if (dispatch == IntPtr.Zero || !JSObjectIsFunction(context, dispatch)) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, evt);
+            JSObjectCallAsFunction(context, dispatch, wrapper, 1, buffer, out var ex);
+            if (ex != IntPtr.Zero) scheduler.Errors.Add("port dispatch: " + ToManagedString(context, ex));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>The codec's host leaf (surface 3): Blob/File values encode
+    /// to transport nodes (bytes + type); every other host wrapper is a
+    /// DataCloneError, never a silent plain-object copy. Plain values
+    /// answer undefined so the script walker continues.</summary>
+    private IntPtr TransportHostEncode(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSValueIsObject(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var priv = JSObjectGetPrivate(args[0]);
+        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        object? target;
+        try { target = GCHandle.FromIntPtr(priv).Target; }
+        catch (Exception) { return JSValueMakeUndefined(ctx); }
+        if (target is BlobHolder blob)
+            return EncodeBlobNode(ctx, Convert.ToBase64String(blob.State.Data), blob.State.Type, isFile: false, name: null, lastModified: 0);
+        if (target is FileHolder file)
+            return EncodeBlobNode(ctx, Convert.ToBase64String(file.State.Data), file.State.Type, isFile: true, file.State.Name, file.State.LastModified);
+        return MakeNamedError("DataCloneError", "The value cannot be cloned in this slice.");
+    }
+
+    private IntPtr EncodeBlobNode(IntPtr ctx, string base64, string type, bool isFile, string? name, long lastModified)
+    {
+        var node = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(node, "t", MakeString(ctx, isFile ? "file" : "blob"));
+        SetProp(node, "b", MakeString(ctx, base64));
+        SetProp(node, "type", MakeString(ctx, type));
+        if (isFile)
+        {
+            SetProp(node, "name", MakeString(ctx, name ?? ""));
+            SetProp(node, "last", JSValueMakeNumber(ctx, lastModified));
+        }
+        return node;
+    }
+
+    /// <summary>The codec's host decode (surface 3): Blob/File nodes are
+    /// rebuilt with their bytes; anything else the walker could not make
+    /// is a DataCloneError (surfaced as messageerror at delivery).</summary>
+    private IntPtr TransportHostDecode(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSValueIsObject(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var tag = ToManagedString(ctx, GetNamedProp(ctx, args[0], "t"));
+        if (tag is not ("blob" or "file")) return MakeNamedError("DataCloneError", "The value cannot be deserialized.");
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(ToManagedString(ctx, GetNamedProp(ctx, args[0], "b"))); }
+        catch (Exception) { return MakeNamedError("DataCloneError", "The value cannot be deserialized."); }
+        var type = ToManagedString(ctx, GetNamedProp(ctx, args[0], "type"));
+        if (tag == "file")
+        {
+            var name = ToManagedString(ctx, GetNamedProp(ctx, args[0], "name"));
+            var lastProp = GetNamedProp(ctx, args[0], "last");
+            var last = lastProp == IntPtr.Zero ? 0 : (long)JSValueToNumber(ctx, lastProp, out _);
+            var fileObj = JSObjectMake(ctx, fileClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FileHolder(new BlobState { Data = bytes, Type = type, Name = name, LastModified = last }, this))));
+            JSValueProtect(ctx, fileObj);
+            return fileObj;
+        }
+        var blobObj = JSObjectMake(ctx, blobClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BlobHolder(new BlobState { Data = bytes, Type = type }, this))));
+        JSValueProtect(ctx, blobObj);
+        return blobObj;
+    }
+
+    private IntPtr PortCreatePair(IntPtr ctx)
+    {
+        var (a, b) = MessagePortHost.CreatePair(this);
+        return MakeArray([MakeString(ctx, a), MakeString(ctx, b)]);
+    }
+
+    private IntPtr PortTarget(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0) return JSValueMakeNull(ctx);
+        var id = ToManagedString(ctx, args[0]);
+        return MessagePortHost.TargetOf(id) is { } target ? MakeString(ctx, target) : JSValueMakeNull(ctx);
+    }
+
+    private IntPtr PortPost(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 2)
+            MessagePortHost.Post(ToManagedString(ctx, args[0]), ToManagedString(ctx, args[1]));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr PortTransferPrepare(IntPtr ctx, IntPtr[] args)
+    {
+        var srcIds = new List<string>();
+        if (args.Length >= 1 && JSValueIsObject(ctx, args[0]))
+        {
+            var lengthProp = GetNamedProp(ctx, args[0], "length");
+            var length = lengthProp == IntPtr.Zero ? 0 : (int)JSValueToNumber(ctx, lengthProp, out _);
+            for (var i = 0; i < length; i++)
+            {
+                var item = JSObjectGetPropertyAtIndex(ctx, args[0], (uint)i, out _);
+                if (item != IntPtr.Zero) srcIds.Add(ToManagedString(ctx, item));
+            }
+        }
+        if (MessagePortHost.PrepareTransfer(srcIds) is null)
+            return MakeNamedError("DataCloneError", "A detached port cannot be transferred.");
+        return MakeArray(srcIds.Select(id => MakeString(ctx, id)).ToArray());
+    }
+
+    private IntPtr PortAdopt(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeNamedError("DataCloneError", "The port cannot be adopted here.");
+        var srcId = ToManagedString(ctx, args[0]);
+        var wrapper = args[1];
+        if (MessagePortHost.Adopt(srcId, this) is not { } freshId)
+            return MakeNamedError("DataCloneError", "The port was never transferred here.");
+        JSValueProtect(ctx, wrapper);
+        portWrappers[freshId] = wrapper;
+        return MakeString(ctx, freshId);
+    }
+
+    private IntPtr PortRegister(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeNamedError("DataCloneError", "The port cannot be registered here.");
+        var id = ToManagedString(ctx, args[0]);
+        var wrapper = args[1];
+        if (!MessagePortHost.Contains(id))
+            return MakeNamedError("DataCloneError", "The port cannot be registered here.");
+        JSValueProtect(ctx, wrapper);
+        portWrappers[id] = wrapper;
+        return wrapper;
+    }
+
+    private IntPtr PortStart(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 1) MessagePortHost.Start(ToManagedString(ctx, args[0]));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr PortClose(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 1)
+        {
+            var id = ToManagedString(ctx, args[0]);
+            MessagePortHost.Close(id);
+            if (portWrappers.TryGetValue(id, out var wrapper) && wrapper != IntPtr.Zero)
+                JSValueUnprotect(ctx, wrapper);
+            portWrappers.Remove(id);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
 
     // ---- helpers ----------------------------------------------------------------
 
@@ -24710,6 +24932,9 @@ internal sealed class DomBindings : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        MessagePortHost.UnregisterRealm(this);
+        foreach (var wrapper in portWrappers.Values) { try { JSValueUnprotect(context, wrapper); } catch { } }
+        portWrappers.Clear();
         if (swReadyCalls is { } ready)
         {
             if (!ready.Settled) JSValueUnprotect(context, ready.Resolve);

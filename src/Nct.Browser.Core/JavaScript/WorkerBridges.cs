@@ -55,7 +55,7 @@ public interface IWorkerBridge
     string CreateWorker(string scriptUrl);
 
     /// <summary>Queues a page-to-worker message (already serialized with the
-    /// page realm's JSON serialization; null carries an undefined value).
+    /// page realm's surface-3 envelope codec; null carries an undefined value).
     /// Dropped when the worker is gone.</summary>
     void PostToWorker(string workerId, string? dataJson);
 

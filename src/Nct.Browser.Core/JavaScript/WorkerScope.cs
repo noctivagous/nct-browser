@@ -13,20 +13,22 @@ namespace Nct.Browser.Core.JavaScript;
 /// <c>close()</c>.
 ///
 /// The global surface is a deliberate subset, and every boundary fails
-/// closed. Common: timers, queueMicrotask, structuredClone (the JSON-subset
-/// semantics, over values with no host identity), addEventListener /
-/// removeEventListener, navigator.userAgent, performance.now, location
-/// (the worker script's URL). Dedicated adds: self, postMessage, close,
-/// onmessage/onerror.
-/// Message payloads cross realms as JSON: JSON-serializable values round
-/// trip; functions, symbols, BigInt, cycles and host objects are a
-/// DataCloneError at the sending postMessage.
+/// closed. Common: timers, queueMicrotask, structuredClone, MessageChannel
+/// / MessagePort, addEventListener / removeEventListener,
+/// navigator.userAgent, performance.now, location (the worker script's
+/// URL). Dedicated adds: self, postMessage, close,
+/// onmessage/onmessageerror/onerror.
+/// Message payloads cross realms as surface-3 envelopes (structured-clone
+/// semantics + MessagePort transfer): the full clone table round-trips;
+/// functions, symbols and unlisted host objects are a DataCloneError at
+/// the sending postMessage, and ArrayBuffer transfer is a DataCloneError
+/// (the binding cannot detach).
 ///
 /// Not implemented: importScripts (synchronous script fetch cannot ride the
 /// asynchronous checked transport; the global throws an explicit Error),
 /// worker-initiated fetch/Request/Response/Headers (needs a thread-safe
-/// bridge design of its own), MessagePort transfer (a non-empty transfer
-/// list is a DataCloneError), SharedArrayBuffer, and worker-to-worker
+/// bridge design of its own), worker-side Blob/File (a page-sent Blob
+/// surfaces as messageerror), SharedArrayBuffer, and worker-to-worker
 /// nesting.
 /// </summary>
 public sealed class WorkerScope : IDisposable
@@ -51,6 +53,7 @@ public sealed class WorkerScope : IDisposable
     private readonly record struct ListenerEntry(IntPtr Function, bool Once);
     private readonly Dictionary<string, List<ListenerEntry>> listeners = new(StringComparer.Ordinal);
     private IntPtr onmessage = IntPtr.Zero;
+    private IntPtr onmessageerror = IntPtr.Zero;
     private IntPtr onerror = IntPtr.Zero;
     private IntPtr onfetch = IntPtr.Zero;
     private IntPtr oninstall = IntPtr.Zero;
@@ -63,8 +66,8 @@ public sealed class WorkerScope : IDisposable
         public string Name = name;
     }
 
-    /// <summary>A worker-to-host message: the JSON-serialized payload
-    /// (null carries an undefined value) and the page origin.</summary>
+    /// <summary>A worker-to-host message: the surface-3 envelope payload
+    /// (an opaque string; null carries an undefined value) and the page origin.</summary>
     public event Action<string?, string>? MessageToHost;
 
     /// <summary>An uncaught worker error (listener, timer or microtask):
@@ -80,6 +83,11 @@ public sealed class WorkerScope : IDisposable
     public string ScriptUrl => scriptUrl;
 
     // ---- own thread ------------------------------------------------------
+
+    /// <summary>MessagePort wrappers by endpoint id (surface 3): every
+    /// wrapper a host hook adopts or registers is protected here until
+    /// its endpoint closes or this scope is disposed.</summary>
+    private readonly Dictionary<string, IntPtr> portWrappers = new(StringComparer.Ordinal);
 
     private readonly Thread workerThread;
     private readonly AutoResetEvent wakeup = new(false);
@@ -221,8 +229,8 @@ public sealed class WorkerScope : IDisposable
         Signal();
     }
 
-    /// <summary>Queues a page-to-worker message for the worker's task queue.
-    /// Dropped when the worker is closed.</summary>
+    /// <summary>Queues a page-to-worker message (a surface-3 envelope) for
+    /// the worker's task queue. Dropped when the worker is closed.</summary>
     public void PostMessageToWorker(string? dataJson)
     {
         if (closed || disposed) return;
@@ -242,6 +250,7 @@ public sealed class WorkerScope : IDisposable
             return type switch
             {
                 "message" => onmessage != IntPtr.Zero,
+                "messageerror" => onmessageerror != IntPtr.Zero,
                 "error" => onerror != IntPtr.Zero,
                 "fetch" => onfetch != IntPtr.Zero,
                 "install" => oninstall != IntPtr.Zero,
@@ -315,16 +324,32 @@ public sealed class WorkerScope : IDisposable
     /// page gate, the host re-posts to the page queue itself.</summary>
     private readonly ConcurrentQueue<Action> inbox = new();
 
-    private void DispatchMessageEvent(string? dataJson)
+    /// <summary>Delivers a page-to-worker message: the payload is a
+    /// surface-3 envelope, rebuilt in this realm (adopting any transferred
+    /// ports). A rebuild failure fires messageerror instead of message
+    /// (spec §9.4.4). Dropped when the worker is closed.</summary>
+    private void DispatchMessageEvent(string? envelope)
     {
         if (closed || disposed) return;
         var evt = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
-        SetProp(evt, "type", MakeString("message"));
-        SetProp(evt, "data", dataJson is null ? JSValueMakeUndefined(ctx) : JsonParse(dataJson));
-        SetProp(evt, "origin", MakeString(pageOrigin));
-        SetProp(evt, "source", JSValueMakeNull(ctx));
-        SetProp(evt, "ports", JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _));
-        Deliver("message", evt);
+        if (envelope is not null && TransportDecode(envelope, out var value, out var ports))
+        {
+            SetProp(evt, "type", MakeString("message"));
+            SetProp(evt, "data", value);
+            SetProp(evt, "origin", MakeString(pageOrigin));
+            SetProp(evt, "source", JSValueMakeNull(ctx));
+            SetProp(evt, "ports", ports);
+            Deliver("message", evt);
+        }
+        else
+        {
+            SetProp(evt, "type", MakeString("messageerror"));
+            SetProp(evt, "data", JSValueMakeUndefined(ctx));
+            SetProp(evt, "origin", MakeString(pageOrigin));
+            SetProp(evt, "source", JSValueMakeNull(ctx));
+            SetProp(evt, "ports", JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _));
+            Deliver("messageerror", evt);
+        }
     }
 
     private void Deliver(string type, IntPtr evt)
@@ -333,6 +358,7 @@ public sealed class WorkerScope : IDisposable
         var handler = type switch
         {
             "message" => onmessage,
+            "messageerror" => onmessageerror,
             "error" => onerror,
             "fetch" => onfetch,
             "install" => oninstall,
@@ -404,11 +430,13 @@ public sealed class WorkerScope : IDisposable
         SetGlobal("removeEventListener", MakeHostFunction("removeEventListener"));
         SetGlobal("structuredClone", EvaluateFunction(StructuredCloneSource));
         SetGlobal("__nctHostClone", MakeHostFunction("cloneHostValue"));
+        InstallMessageTransport();
         if (!serviceWorker)
         {
             SetGlobal("postMessage", MakeHostFunction("postMessage"));
             SetGlobal("close", MakeHostFunction("close"));
             DefineAccessor("onmessage", "onmessage");
+            DefineAccessor("onmessageerror", "onmessageerror");
             DefineAccessor("onerror", "onerror");
         }
         else
@@ -937,14 +965,18 @@ public sealed class WorkerScope : IDisposable
 
     private void ReleaseRealm(JavaScriptCoreEngine created)
     {
+        MessagePortHost.UnregisterRealm(this);
+        foreach (var wrapper in portWrappers.Values) { try { JSValueUnprotect(ctx, wrapper); } catch { } }
+        portWrappers.Clear();
         foreach (var list in listeners.Values) foreach (var entry in list) JSValueUnprotect(ctx, entry.Function);
         listeners.Clear();
         if (onmessage != IntPtr.Zero) JSValueUnprotect(ctx, onmessage);
+        if (onmessageerror != IntPtr.Zero) JSValueUnprotect(ctx, onmessageerror);
         if (onerror != IntPtr.Zero) JSValueUnprotect(ctx, onerror);
         if (onfetch != IntPtr.Zero) JSValueUnprotect(ctx, onfetch);
         if (oninstall != IntPtr.Zero) JSValueUnprotect(ctx, oninstall);
         if (onactivate != IntPtr.Zero) JSValueUnprotect(ctx, onactivate);
-        onmessage = onerror = onfetch = oninstall = onactivate = IntPtr.Zero;
+        onmessage = onmessageerror = onerror = onfetch = oninstall = onactivate = IntPtr.Zero;
         foreach (var call in fetchCalls)
         {
             if (call.Resolve != IntPtr.Zero) JSValueUnprotect(ctx, call.Resolve);
@@ -1018,14 +1050,6 @@ public sealed class WorkerScope : IDisposable
         var value = JSObjectGetProperty(ctx, obj, jsName, out _);
         JSStringRelease(jsName);
         return value;
-    }
-
-    private int TransferLength(IntPtr transfer)
-    {
-        var lengthProp = GetProp(transfer, "length");
-        if (lengthProp == IntPtr.Zero || JSValueIsUndefined(ctx, lengthProp)) return 0;
-        var length = JSValueToNumber(ctx, lengthProp, out _);
-        return double.IsNaN(length) || length <= 0 ? 0 : (int)length;
     }
 
     private IntPtr MakeHostFunction(string name, object? state = null)
@@ -1108,6 +1132,17 @@ public sealed class WorkerScope : IDisposable
             "onHandlerGet" => scope.OnHandlerGet(host.State as string ?? ""),
             "onHandlerSet" => scope.OnHandlerSet(host.State as string ?? "", args),
             "cloneHostValue" => scope.CloneHostValue(args),
+            "transportHostEncode" => scope.TransportHostEncode(args),
+            "transportHostDecode" => scope.TransportHostDecode(args),
+            "portCreatePair" => scope.PortCreatePair(),
+            "portTarget" => scope.PortTarget(args),
+            "portPost" => scope.PortPost(args),
+            "portTransferPrepare" => scope.PortTransferPrepare(args),
+            "portAdopt" => scope.PortAdopt(args),
+            "portRegister" => scope.PortRegister(args),
+            "portStart" => scope.PortStart(args),
+            "portClose" => scope.PortClose(args),
+            "postTask" => scope.PostTask(args),
             _ => JSValueMakeUndefined(ctx),
         };
         if (scope.pendingHostException != IntPtr.Zero)
@@ -1142,6 +1177,7 @@ public sealed class WorkerScope : IDisposable
         var handler = kind switch
         {
             "onmessage" => onmessage,
+            "onmessageerror" => onmessageerror,
             "onerror" => onerror,
             "onfetch" => onfetch,
             "oninstall" => oninstall,
@@ -1153,12 +1189,13 @@ public sealed class WorkerScope : IDisposable
 
     private IntPtr OnHandlerSet(string kind, IntPtr[] args)
     {
-        if (kind is not ("onmessage" or "onerror" or "onfetch" or "oninstall" or "onactivate"))
+        if (kind is not ("onmessage" or "onmessageerror" or "onerror" or "onfetch" or "oninstall" or "onactivate"))
             return JSValueMakeUndefined(ctx);
         var value = args.Length >= 1 && JSObjectIsFunction(ctx, args[0]) ? args[0] : IntPtr.Zero;
         switch (kind)
         {
             case "onmessage": SwapHandler(ref onmessage, value); break;
+            case "onmessageerror": SwapHandler(ref onmessageerror, value); break;
             case "onerror": SwapHandler(ref onerror, value); break;
             case "onfetch": SwapHandler(ref onfetch, value); break;
             case "oninstall": SwapHandler(ref oninstall, value); break;
@@ -1176,20 +1213,17 @@ public sealed class WorkerScope : IDisposable
 
     private IntPtr WorkerPostMessage(IntPtr[] args, out IntPtr exception)
     {
+        // Surface 3: the payload serialises through the messaging codec
+        // (structured-clone semantics + MessagePort transfer), replacing the
+        // JSON subset's role on this path. The host event still carries an
+        // opaque string; only producer/consumer semantics change.
         exception = IntPtr.Zero;
-        var dataJson = JsonStringify(args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), out var serError);
+        var options = args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1])
+            ? args[1]
+            : JSValueMakeUndefined(ctx);
+        var envelope = TransportEncode(args.Length >= 1 ? args[0] : JSValueMakeUndefined(ctx), options, out var serError);
         if (serError != IntPtr.Zero) { exception = serError; return JSValueMakeUndefined(ctx); }
-        if (args.Length >= 2 && !JSValueIsUndefined(ctx, args[1]) && !JSValueIsNull(ctx, args[1]))
-        {
-            var transfer = JSValueIsObject(ctx, args[1]) ? GetProp(args[1], "transfer") : IntPtr.Zero;
-            if (transfer != IntPtr.Zero && !JSValueIsUndefined(ctx, transfer) && !JSValueIsNull(ctx, transfer)
-                && JSValueIsObject(ctx, transfer) && TransferLength(transfer) > 0)
-            {
-                exception = MakeNamedError("DataCloneError", "transfer is not supported in this slice.");
-                return JSValueMakeUndefined(ctx);
-            }
-        }
-        try { MessageToHost?.Invoke(dataJson, pageOrigin); }
+        try { MessageToHost?.Invoke(envelope, pageOrigin); }
         catch { /* host reporting failures stay local */ }
         return JSValueMakeUndefined(ctx);
     }
@@ -1238,6 +1272,237 @@ public sealed class WorkerScope : IDisposable
     }
 
     private interface ICloneReject;
+
+    // ---- structured-clone messaging transport (surface 3) -------------------
+    //
+    // Same envelope codec as the page realm (StructuredCloneCodec): the
+    // worker serialises worker-to-page payloads and deserialises
+    // page-to-worker (and port) payloads with it. Host leaves differ: this
+    // realm has no Blob/File surface, so Blob/File nodes are a
+    // DataCloneError here (surfaced as messageerror at delivery), and any
+    // other private-data host object is likewise uncloneable.
+
+    private void InstallMessageTransport()
+    {
+        SetGlobal("__nctHostEncode", MakeHostFunction("transportHostEncode"));
+        SetGlobal("__nctHostDecode", MakeHostFunction("transportHostDecode"));
+        SetGlobal("__nctPortCreatePair", MakeHostFunction("portCreatePair"));
+        SetGlobal("__nctPortTarget", MakeHostFunction("portTarget"));
+        SetGlobal("__nctPortPost", MakeHostFunction("portPost"));
+        SetGlobal("__nctPortTransferPrepare", MakeHostFunction("portTransferPrepare"));
+        SetGlobal("__nctPortAdopt", MakeHostFunction("portAdopt"));
+        SetGlobal("__nctPortRegister", MakeHostFunction("portRegister"));
+        SetGlobal("__nctPortStart", MakeHostFunction("portStart"));
+        SetGlobal("__nctPortClose", MakeHostFunction("portClose"));
+        SetGlobal("__nctPostTask", MakeHostFunction("postTask"));
+        EvaluateFunction(StructuredCloneCodec.CodecSource);
+        EvaluateFunction(StructuredCloneCodec.PortsSource);
+        MessagePortHost.RegisterRealm(this,
+            task =>
+            {
+                if (closed || disposed) return;
+                inbox.Enqueue(() =>
+                {
+                    try { if (!closed && !disposed) task(); }
+                    catch { /* a dead worker never receives the message */ }
+                });
+                Signal();
+            },
+            (endpointId, envelope) => DeliverPortMessage(endpointId, envelope));
+    }
+
+    private IntPtr TransportHostEncode(IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSValueIsObject(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var priv = JSObjectGetPrivate(args[0]);
+        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        return MakeNamedError("DataCloneError", "The value cannot be cloned in this slice.");
+    }
+
+    private IntPtr TransportHostDecode(IntPtr[] args)
+    {
+        // No Blob/File surface exists in this realm: a Blob/File node can
+        // only arrive here from the page, and rebuilding it would invent a
+        // worker-side Blob API this surface does not commission.
+        return MakeNamedError("DataCloneError", "Blobs cannot be received in a worker in this slice.");
+    }
+
+    private string? TransportEncode(IntPtr value, IntPtr options, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var encode = GetGlobalProp("__nctEncode");
+        if (encode == IntPtr.Zero) { exception = MakeNamedError("Error", "The messaging serialiser is not installed."); return null; }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, value);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, options);
+            var global = JSContextGetGlobalObject(ctx);
+            var result = JSObjectCallAsFunction(ctx, encode, global, 2, buffer, out var ex);
+            if (ex != IntPtr.Zero) { exception = ex; return null; }
+            return ToManagedString(result);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private bool TransportDecode(string envelope, out IntPtr value, out IntPtr ports)
+    {
+        value = IntPtr.Zero;
+        ports = IntPtr.Zero;
+        var decode = GetGlobalProp("__nctDecode");
+        if (decode == IntPtr.Zero) return false;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, MakeString(envelope));
+            var global = JSContextGetGlobalObject(ctx);
+            var result = JSObjectCallAsFunction(ctx, decode, global, 1, buffer, out var ex);
+            if (ex != IntPtr.Zero || result == IntPtr.Zero) return false;
+            value = GetProp(result, "v");
+            ports = GetProp(result, "p");
+            return value != IntPtr.Zero && ports != IntPtr.Zero;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private void DeliverPortMessage(string endpointId, string envelope)
+    {
+        if (closed || disposed || !portWrappers.TryGetValue(endpointId, out var wrapper) || wrapper == IntPtr.Zero) return;
+        if (TransportDecode(envelope, out var value, out var ports))
+        {
+            var evt = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString("message"));
+            SetProp(evt, "data", value);
+            SetProp(evt, "origin", MakeString(""));
+            SetProp(evt, "source", JSValueMakeNull(ctx));
+            SetProp(evt, "ports", ports);
+            DispatchToPort(wrapper, evt);
+        }
+        else
+        {
+            var evt = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString("messageerror"));
+            SetProp(evt, "data", JSValueMakeUndefined(ctx));
+            SetProp(evt, "origin", MakeString(""));
+            SetProp(evt, "source", JSValueMakeNull(ctx));
+            SetProp(evt, "ports", JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _));
+            DispatchToPort(wrapper, evt);
+        }
+    }
+
+    private void DispatchToPort(IntPtr wrapper, IntPtr evt)
+    {
+        if (closed || disposed) return;
+        var dispatch = GetProp(wrapper, "_dispatch");
+        if (dispatch == IntPtr.Zero || !JSObjectIsFunction(ctx, dispatch)) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, evt);
+            JSObjectCallAsFunction(ctx, dispatch, wrapper, 1, buffer, out var ex);
+            if (ex != IntPtr.Zero) Errors.Add("port dispatch: " + ToManagedString(ex));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private IntPtr PostTask(IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSObjectIsFunction(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var function = args[0];
+        JSValueProtect(ctx, function);
+        inbox.Enqueue(() =>
+        {
+            try
+            {
+                if (closed || disposed) return;
+                JSObjectCallAsFunction(ctx, function, JSContextGetGlobalObject(ctx), 0, IntPtr.Zero, out var ex);
+                if (ex != IntPtr.Zero) Errors.Add("host task: " + ToManagedString(ex));
+            }
+            finally { JSValueUnprotect(ctx, function); }
+        });
+        Signal();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr PortCreatePair()
+    {
+        var (a, b) = MessagePortHost.CreatePair(this);
+        return MakeValueArray([MakeString(a), MakeString(b)]);
+    }
+
+    private IntPtr PortTarget(IntPtr[] args)
+    {
+        if (args.Length == 0) return JSValueMakeNull(ctx);
+        return MessagePortHost.TargetOf(ToManagedString(args[0])) is { } target ? MakeString(target) : JSValueMakeNull(ctx);
+    }
+
+    private IntPtr PortPost(IntPtr[] args)
+    {
+        if (args.Length >= 2)
+            MessagePortHost.Post(ToManagedString(args[0]), ToManagedString(args[1]));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr PortTransferPrepare(IntPtr[] args)
+    {
+        var srcIds = new List<string>();
+        if (args.Length >= 1 && JSValueIsObject(ctx, args[0]))
+        {
+            var lengthProp = GetProp(args[0], "length");
+            var length = lengthProp == IntPtr.Zero ? 0 : (int)JSValueToNumber(ctx, lengthProp, out _);
+            for (var i = 0; i < length; i++)
+            {
+                var item = JSObjectGetPropertyAtIndex(ctx, args[0], (uint)i, out _);
+                if (item != IntPtr.Zero) srcIds.Add(ToManagedString(item));
+            }
+        }
+        if (MessagePortHost.PrepareTransfer(srcIds) is null)
+            return MakeNamedError("DataCloneError", "A detached port cannot be transferred.");
+        return MakeValueArray(srcIds.Select(MakeString).ToArray());
+    }
+
+    private IntPtr PortAdopt(IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeNamedError("DataCloneError", "The port cannot be adopted here.");
+        var srcId = ToManagedString(args[0]);
+        var wrapper = args[1];
+        if (MessagePortHost.Adopt(srcId, this) is not { } freshId)
+            return MakeNamedError("DataCloneError", "The port was never transferred here.");
+        JSValueProtect(ctx, wrapper);
+        portWrappers[freshId] = wrapper;
+        return MakeString(freshId);
+    }
+
+    private IntPtr PortRegister(IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeNamedError("DataCloneError", "The port cannot be registered here.");
+        var id = ToManagedString(args[0]);
+        var wrapper = args[1];
+        if (!MessagePortHost.Contains(id))
+            return MakeNamedError("DataCloneError", "The port cannot be registered here.");
+        JSValueProtect(ctx, wrapper);
+        portWrappers[id] = wrapper;
+        return wrapper;
+    }
+
+    private IntPtr PortStart(IntPtr[] args)
+    {
+        if (args.Length >= 1) MessagePortHost.Start(ToManagedString(args[0]));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr PortClose(IntPtr[] args)
+    {
+        if (args.Length >= 1)
+        {
+            var id = ToManagedString(args[0]);
+            MessagePortHost.Close(id);
+            if (portWrappers.TryGetValue(id, out var wrapper) && wrapper != IntPtr.Zero)
+                JSValueUnprotect(ctx, wrapper);
+            portWrappers.Remove(id);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
 
     // ---- timers -----------------------------------------------------------------
 
@@ -1372,36 +1637,6 @@ public sealed class WorkerScope : IDisposable
             return ex != IntPtr.Zero || result == IntPtr.Zero ? IntPtr.Zero : result;
         }
         finally { JSStringRelease(source); }
-    }
-
-    private string? JsonStringify(IntPtr value, out IntPtr exception)
-    {
-        exception = IntPtr.Zero;
-        var json = GetGlobalProp("JSON");
-        var stringify = GetProp(json, "stringify");
-        var args = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(args, value);
-            var result = JSObjectCallAsFunction(ctx, stringify, json, 1, args, out var ex);
-            if (ex != IntPtr.Zero) { exception = MakeNamedError("DataCloneError", "The value cannot be serialized for posting."); return null; }
-            return JSValueIsUndefined(ctx, result) ? null : ToManagedString(result);
-        }
-        finally { Marshal.FreeHGlobal(args); }
-    }
-
-    private IntPtr JsonParse(string json)
-    {
-        var jsonObject = GetGlobalProp("JSON");
-        var parse = GetProp(jsonObject, "parse");
-        var args = Marshal.AllocHGlobal(IntPtr.Size);
-        try
-        {
-            Marshal.WriteIntPtr(args, MakeString(json));
-            var result = JSObjectCallAsFunction(ctx, parse, jsonObject, 1, args, out var ex);
-            return ex != IntPtr.Zero || result == IntPtr.Zero ? JSValueMakeNull(ctx) : result;
-        }
-        finally { Marshal.FreeHGlobal(args); }
     }
 
     // ---- scope fetch ------------------------------------------------------------
