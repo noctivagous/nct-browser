@@ -20695,25 +20695,25 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     waView.Relayout(400, 300);
     Check(WB("waP0.pending") == "false" && WEv("waP0.playState") == "paused",
         "283: the frame update resolves the pause task");
-    Check(WB("waP0.play(); waP0.pending") == "true" && WEv("waP0.playState") == "running",
+    Check(WEv("waP0.play(); String(waP0.pending)") == "true" && WEv("waP0.playState") == "running",
         "283: play() applies synchronously and pends (Chrome 158)");
     waView.Relayout(400, 300);
     Check(WB("waP0.pending") == "false", "283: the frame update resolves the play task");
     Check(WEv("var waP1 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP1.pause(); waP1.play(); String(waP1.pending)") == "true"
         && WEv("waP1.playState") == "running", "283: pause-then-play pends with running state (Chrome 158)");
-    Check(WB("waP1.play(); waP1.pause(); waP1.pending") == "true" && WEv("waP1.playState") == "paused",
+    Check(WEv("waP1.play(); waP1.pause(); String(waP1.pending)") == "true" && WEv("waP1.playState") == "paused",
         "283: play-then-pause pends with paused state (Chrome 158)");
-    Check(WB("waP1.cancel(); waP1.pending") == "false" && WEv("waP1.playState") == "idle",
+    Check(WEv("waP1.cancel(); String(waP1.pending)") == "false" && WEv("waP1.playState") == "idle",
         "283: cancel() clears pending (Chrome 158)");
     Check(WEv("var waP2 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP2.finish(); String(waP2.pending)") == "false",
         "283: finish() clears pending (Chrome 158)");
     Check(WB("cssA.pending") == "false" && WEv("cssA.playState") == "running",
         "283: the frame resolves the CSS pending task");
-    Check(WB("cssA.pause(); cssA.pending") == "true" && WEv("cssA.playState") == "paused",
+    Check(WEv("cssA.pause(); String(cssA.pending)") == "true" && WEv("cssA.playState") == "paused",
         "283: CSS pause() pends (Chrome 158)");
     waView.Relayout(400, 300);
     Check(WB("cssA.pending") == "false"
-        && WB("cssA.play(); cssA.pending") == "true" && WEv("cssA.playState") == "running",
+        && WEv("cssA.play(); String(cssA.pending)") == "true" && WEv("cssA.playState") == "running",
         "283: CSS play() repends and resumes");
     waClock.Advance(TimeSpan.FromMilliseconds(500));
     waView.Relayout(400, 300);
@@ -20928,7 +20928,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(WEv("gA.pause(); gA.currentTime = 500; 'staged'") == "staged", "283: group seek stages");
     waView.Relayout(400, 300);
     Check(WNum("getComputedStyle(waGrp).opacity") == 0.75, "283: group samples children in parallel, later wins");
-    Check(WB("gA.commitStyles(); String(waGrp.getAttribute('style')).includes('opacity: 0.75')") == "true",
+    Check(WEv("gA.commitStyles(); String(String(waGrp.getAttribute('style')).includes('opacity: 0.75'))") == "true",
         "283: commitStyles writes the group's sampled value");
     Check(WEv("var gk5 = new KeyframeEffect(waGrp, [{opacity: '0'}, {opacity: '1'}], {duration: 1000}); var gk6 = new KeyframeEffect(waGrp, [{opacity: '1'}, {opacity: '0'}], {duration: 2000}); var sA = new Animation(new SequenceEffect([gk5, gk6]), document.timeline); sA.pause(); sA.currentTime = 2500; 'staged'") == "staged",
         "283: sequence seek stages");
