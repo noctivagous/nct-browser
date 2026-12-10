@@ -21224,6 +21224,145 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("287: skipped (no Lexbor/JSC)");
 
+// ---- 288. Service-worker lifecycle remainders: the waiting phase,
+// skipWaiting, async waitUntil capture, and clients.matchAll/get. The
+// waiting worker is reached through a worker-side timer (the only
+// channel into a waiting realm — the SW global has no postMessage):
+// v2 self-skips 8s after its evaluation, so the waiting pins run first
+// and the activation pins poll after. Navigations stay out of scope or
+// unintercepted (the navigation-kill base property in
+// stop-report-cache-build.md still holds).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var wV2 = false;
+    var wcV2 = false;
+    const string wSkipTimer = "setTimeout(function () { try { skipWaiting().then(function (v) { self.__skipret = (v === undefined) ? 'undef' : 'other'; }, function (err) { self.__skipret = 'rejected:' + err.name; }); } catch (err) { self.__skipret = 'threw:' + err.name; } }, 8000);";
+    const string wFetchRoutes = "onfetch = function (e) { var u = e.request.url;"
+        + " if (u.indexOf('/w/waiting-rec') >= 0) { e.respondWith(new Response((self.__wrec || 'pending') + ';skipret=' + (self.__skipret || 'pending'))); return; }"
+        + " if (u.indexOf('/w/shape') >= 0) { e.respondWith(new Response('shape:' + (typeof skipWaiting) + ':' + (typeof clients.claim) + ':' + (typeof clients.matchAll) + ':' + (typeof clients.get))); return; }"
+        + " if (u.indexOf('/w/skip') >= 0) { var r = skipWaiting(); e.respondWith(Promise.resolve(r).then(function (v) { return new Response('skip:' + (v === undefined ? 'undef' : typeof v)); })); return; }"
+        + " if (u.indexOf('/w/data') >= 0) { e.respondWith(new Response('w:' + wv)); return; }"
+        + " if (u.indexOf('/w/clients-u') >= 0) { e.respondWith(clients.matchAll({ includeUncontrolled: true }).then(function (cs) { return new Response(cs.length + ':' + (cs[0] ? cs[0].id + '|' + cs[0].url + '|' + cs[0].type : 'none')); })); return; }"
+        + " if (u.indexOf('/w/clients-w') >= 0) { e.respondWith(clients.matchAll({ type: 'worker' }).then(function (cs) { return new Response(String(cs.length)); })); return; }"
+        + " if (u.indexOf('/w/clients') >= 0) { e.respondWith(clients.matchAll().then(function (cs) { return new Response(cs.length + ':' + (cs[0] ? cs[0].id + '|' + cs[0].url + '|' + cs[0].type : 'none')); })); return; }"
+        + " if (u.indexOf('/w/client-get') >= 0) { e.respondWith(clients.matchAll({ includeUncontrolled: true }).then(function (cs) { var id = cs[0] ? cs[0].id : 'no-id'; return clients.get(id).then(function (c) { return clients.get('no-such-client').then(function (m) { return new Response('get=' + (c ? c.url : 'none') + ';miss=' + String(m)); }); }); })); return; }"
+        + " if (u.indexOf('/w/claim') >= 0) { e.respondWith(clients.claim().then(function () { return new Response('claim:resolved'); }, function (err) { return new Response('claim:rejected:' + err.name); })); return; }"
+        + " };";
+    const string wV1Script = "var wv = 1; addEventListener('install', function (e) { }); addEventListener('activate', function (e) { }); " + wSkipTimer + " " + wFetchRoutes;
+    const string wV2Script = "var wv = 2; var __wrec = 'pending'; var __skipret = 'pending';"
+        + " addEventListener('install', function (e) { var rec = []; e.waitUntil(Promise.all(["
+        + " clients.matchAll().then(function (cs) { rec.push('dflt=' + cs.length); }),"
+        + " clients.matchAll({ includeUncontrolled: true }).then(function (cs) { rec.push('unctrl=' + cs.length + ':' + (cs[0] ? cs[0].id + '|' + cs[0].url + '|' + cs[0].type : 'none')); }),"
+        + " clients.matchAll({ type: 'worker' }).then(function (cs) { rec.push('worker=' + cs.length); }),"
+        + " clients.get('no-such-client').then(function (c) { rec.push('get-miss=' + String(c)); }),"
+        + " clients.claim().then(function () { rec.push('claim=no-throw'); }, function (err) { rec.push('claim=' + err.name); })"
+        + " ]).then(function () { __wrec = rec.join(';'); }); });"
+        + " addEventListener('activate', function (e) { }); " + wSkipTimer + " " + wFetchRoutes;
+    const string wcV1Script = "var wcv = 1; onfetch = function (e) { if (e.request.url.indexOf('/wc/data') >= 0) e.respondWith(new Response('wc:' + wcv)); };";
+    const string wcV2Script = "var wcv = 2; onfetch = function (e) { if (e.request.url.indexOf('/wc/data') >= 0) e.respondWith(new Response('wc:' + wcv)); };";
+    const string wuScript = "var __late = 'pending';"
+        + " addEventListener('install', function (e) {"
+        + " var p1 = new Promise(function (res) { setTimeout(res, 400); }); e.waitUntil(p1);"
+        + " var chained = p1.then(function () { var p2 = new Promise(function (res) { setTimeout(res, 400); }); e.waitUntil(p2); return p2; });"
+        + " e.waitUntil(chained);"
+        + " chained.then(function () { try { e.waitUntil(Promise.resolve()); __late = 'no-throw'; } catch (err) { __late = err.name; } });"
+        + " });"
+        + " onfetch = function (e) { if (e.request.url.indexOf('/wu/late') >= 0) e.respondWith(new Response(__late)); };";
+    using var w288 = new MiniHttpServer(path =>
+    {
+        if (path == "/w-flip") { wV2 = true; return (200, "Content-Type: text/plain", "flipped"); }
+        if (path == "/w-sw.js") return (200, "Content-Type: application/javascript", wV2 ? wV2Script : wV1Script);
+        if (path == "/wc-flip") { wcV2 = true; return (200, "Content-Type: text/plain", "flipped"); }
+        if (path == "/wc-sw.js") return (200, "Content-Type: application/javascript", wcV2 ? wcV2Script : wcV1Script);
+        return path switch
+        {
+            "/wu-sw.js" => (200, "Content-Type: application/javascript", wuScript),
+            "/w/app" => (200, "Content-Type: text/html", "<title>w288</title><p>w288</p>"),
+            "/wc/app" => (200, "Content-Type: text/html", "<title>wc288</title><p>wc288</p>"),
+            "/wu/app" => (200, "Content-Type: text/html", "<title>wu288</title><p>wu288</p>"),
+            _ => (200, "Content-Type: text/html", "<title>w288</title><p>w288</p>"),
+        };
+    });
+    var w288Fetcher = new PageFetcher();
+    using var w288View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w288Fetcher), w288Fetcher, networkGrant);
+    await w288View.NavigateAsync(new Uri($"http://127.0.0.1:{w288.Port}/w/app"));
+    string WBase() => $"http://127.0.0.1:{w288.Port}";
+    async Task<string?> SW288(string script, int budgetMs = 12000)
+    {
+        w288View.Evaluate("window.__sw288 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w288View.PumpScriptTasks();
+            if (w288View.Evaluate("window.__sw288") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check(await SW288("fetch('/w/shape').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "shape:function:function:function:function",
+        "288: the worker realm exposes skipWaiting/clients.claim/matchAll/get (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("window.__cc288 = 'none'; navigator.serviceWorker.oncontrollerchange = function () { window.__cc288 = 'fired'; }; navigator.serviceWorker.register('/w-sw.js', { scope: '/w/' }).then(function (r) { window.__sw288 = r.scope + '|' + r.active.state + '|' + (r.waiting === null ? 'wait-null' : 'wait-some'); });") == WBase() + "/w/|activated|wait-null",
+        "288: fresh register resolves activated with no waiting worker (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
+        "288: the first version intercepts with its own state");
+    var wId = await SW288("fetch('/w/clients').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });");
+    Check(wId is not null && wId.StartsWith("1:client-", StringComparison.Ordinal) && wId.EndsWith("|" + WBase() + "/w/app|window", StringComparison.Ordinal),
+        "288: matchAll returns the controlled client with id, url and type (saw: " + (wId ?? "none") + ")");
+    var wIdOnly = wId is null ? "no-id" : wId.Substring(2).Split('|')[0];
+    Check(await SW288("fetch('/w/clients-u').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == wId,
+        "288: matchAll with includeUncontrolled agrees on the controlled client");
+    Check(await SW288("fetch('/w/clients-w').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "0",
+        "288: matchAll with type worker answers [] (no worker clients modeled)");
+    Check(await SW288("fetch('/w/client-get').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "get=" + WBase() + "/w/app;miss=undefined",
+        "288: get round-trips a matched id and resolves unknown ids undefined (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/claim').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "claim:resolved",
+        "288: claim from the active worker resolves (attachment is the live controller model)");
+    Check(await SW288("window.__cc288 = 'none'; fetch('/w/skip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t + '|' + window.__cc288; });") == "skip:undef|none",
+        "288: skipWaiting with nothing waiting resolves undefined and fires no controllerchange (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
+        "288: the no-op skip leaves the active version in place");
+    Check(await SW288("fetch('/w-flip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "flipped",
+        "288: the stub script changes bytes (flip control)");
+    var wUpdate = await SW288("window.__uf288 = 'none'; navigator.serviceWorker.getRegistration('/w/').then(function (r) { r.onupdatefound = function () { window.__uf288 = 'fired'; }; return r.update().then(function (u) { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some:' + u.waiting.state) + '|' + u.active.state + '|' + window.__uf288; }); });");
+    Check(wUpdate == "wait-some:installed|activated|fired",
+        "288: update with changed bytes installs a waiting worker (installed) while active stays activated, firing updatefound (saw: " + (wUpdate ?? "none") + ")");
+    Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
+        "288: fetches are still answered by the active first version while v2 waits");
+    Check(w288View.ActiveServiceWorkerCount == 2,
+        "288: two live realms while waiting (active + waiting) — count: " + w288View.ActiveServiceWorkerCount);
+    var wActivated = await SW288("function poll288() { fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { if (t == 'w:2') window.__sw288 = 'v2|' + window.__cc288; else setTimeout(poll288, 100); }); } poll288();", 20000);
+    Check(wActivated == "v2|fired",
+        "288: the waiting worker self-skips into active with the client open; controllerchange fires (saw: " + (wActivated ?? "none") + ")");
+    Check(await SW288("navigator.serviceWorker.getRegistration('/w/').then(function (r) { window.__sw288 = (r.waiting === null ? 'wait-null' : 'wait-some') + '|' + r.active.state; });") == "wait-null|activated",
+        "288: after activation no worker waits and the new version is active");
+    Check(w288View.ActiveServiceWorkerCount == 1,
+        "288: the old realm is disposed on activation — count: " + w288View.ActiveServiceWorkerCount);
+    var wRec = await SW288("function pollRec288() { fetch('/w/waiting-rec').then(function (r) { return r.text(); }).then(function (t) { if (t.indexOf('skipret=') >= 0) window.__sw288 = t; else setTimeout(pollRec288, 100); }); } pollRec288();", 20000);
+    Check(wRec == "dflt=0;unctrl=1:" + wIdOnly + "|" + WBase() + "/w/app|window;worker=0;get-miss=undefined;claim=InvalidStateError;skipret=undef",
+        "288: the waiting realm saw the spec Clients view (default empty, uncontrolled present, worker none, miss undefined, claim InvalidStateError) and skipWaiting resolved undefined (saw: " + (wRec ?? "none") + ")");
+    await w288View.NavigateAsync(new Uri(WBase() + "/wc/app"));
+    Check(await SW288("navigator.serviceWorker.register('/wc-sw.js', { scope: '/wc/' }).then(function (r) { window.__sw288 = r.scope + '|' + r.active.state; });") == WBase() + "/wc/|activated",
+        "288: a second scope registers its own active worker");
+    Check(await SW288("fetch('/wc-flip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "flipped",
+        "288: the second stub script changes bytes (flip control)");
+    Check(await SW288("navigator.serviceWorker.getRegistration('/wc/').then(function (r) { return r.update().then(function (u) { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some') + '|' + u.active.state; }); });") == "wait-some|activated",
+        "288: the controlled second scope update waits too (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    await w288View.NavigateAsync(new Uri(WBase() + "/"));
+    Check(await SW288("function pollWc288() { navigator.serviceWorker.getRegistration('/wc/').then(function (r) { if (r.waiting === null) window.__sw288 = 'wait-null|' + r.active.state; else setTimeout(pollWc288, 100); }); } pollWc288();", 20000) == "wait-null|activated",
+        "288: closing the last controlled client activates the waiting worker (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/wc/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "wc:2",
+        "288: after client-close activation the new version intercepts");
+    await w288View.NavigateAsync(new Uri(WBase() + "/wu/app"));
+    var wuElapsed = await SW288("window.__t0 = Date.now(); navigator.serviceWorker.register('/wu-sw.js', { scope: '/wu/' }).then(function () { window.__sw288 = String(Date.now() - window.__t0); });", 20000);
+    Check(wuElapsed is not null && int.TryParse(wuElapsed, out var wuMs) && wuMs >= 700,
+        "288: async waitUntil gates activation on BOTH promises (dispatch-time + continuation-added; elapsed: " + (wuElapsed ?? "none") + "ms)");
+    Check(await SW288("fetch('/wu/late').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = (t == 'InvalidStateError' || t == 'pending') ? t : 'other:' + t; });", 20000) == "InvalidStateError",
+        "288: waitUntil after the event has fully settled throws InvalidStateError (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(w288View.ActiveServiceWorkerCount == 3,
+        "288: three realms tracked (/w, /wc, /wu) — count: " + w288View.ActiveServiceWorkerCount);
+    Console.WriteLine("Browser lifecycle checks passed");
+}
+else Console.WriteLine("288: skipped (no Lexbor/JSC)");
+
 
 
 

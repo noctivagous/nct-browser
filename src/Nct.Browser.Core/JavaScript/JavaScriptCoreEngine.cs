@@ -1052,6 +1052,16 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         }
     }
 
+    /// <summary>A service-worker activation happened under this page
+    /// (waiting phase): recompute the controller so a version swap under
+    /// the same scope surfaces as controllerchange. Additive, no
+    /// behaviour change otherwise.</summary>
+    public void NoteServiceWorkerControllerChanged()
+    {
+        try { dom?.NoteServiceWorkerControllerChanged(); }
+        catch { /* a reporting failure never breaks activation */ }
+    }
+
     /// <summary>A background @font-face settlement for one host-set
     /// entry: marshalled onto the engine task queue so the face's
     /// loaded promise and document.fonts.ready settle on the engine

@@ -6,8 +6,36 @@ public sealed record WorkerBridgeFailure(string Name, string Message);
 
 /// <summary>Page-side information about a service-worker registration,
 /// as the view resolved it (scope identity, script URL, lifecycle state).
-/// Changed marks an update that installed a new version (fires updatefound).</summary>
-public sealed record WorkerRegistrationInfo(string Scope, string ScriptUrl, string State, bool Changed = false);
+/// Changed marks an update that installed a new version (fires updatefound).
+/// Version identifies the active worker the info was read from, so page
+/// bindings can tell a same-scope worker swap apart from no change.</summary>
+public sealed record WorkerRegistrationInfo(string Scope, string ScriptUrl, string State, bool Changed = false, long Version = 0);
+
+/// <summary>A service-worker client snapshot for the Clients surface:
+/// the view's current page as a WindowClient. The id is minted by the
+/// view per page context ("client-" + generation) and dies with it.</summary>
+public sealed record ServiceWorkerClientInfo(string Id, string Url, string Type, string FrameType, string VisibilityState, bool Focused);
+
+/// <summary>Hooks a service-worker realm calls back into its registry
+/// with. All delegates, so the dependency still points from Rendering
+/// toward Core. Each hook is bound to the calling realm's own version.</summary>
+public sealed class ServiceWorkerRealmHooks
+{
+    /// <summary>Sets the calling version's skip-waiting flag and tries
+    /// to activate (spec skipWaiting).</summary>
+    public Action? SkipWaiting { get; set; }
+
+    /// <summary>Whether the calling version is the registration's
+    /// active worker (the spec claim gate).</summary>
+    public Func<bool>? IsActiveVersion { get; set; }
+
+    /// <summary>Clients for matchAll: same-origin pages, control-
+    /// filtered to the calling version unless includeUncontrolled.</summary>
+    public Func<bool, string, IReadOnlyList<ServiceWorkerClientInfo>>? MatchAll { get; set; }
+
+    /// <summary>Client by id (no control requirement), or null.</summary>
+    public Func<string, ServiceWorkerClientInfo?>? GetClient { get; set; }
+}
 
 /// <summary>
 /// The page's dedicated-worker surface, implemented by the host (the page
@@ -76,6 +104,10 @@ public interface IServiceWorkerBridge
     /// <summary>The registration covering the exact scope, or null when
     /// none does. Synchronous: answers from the host's registration set.</summary>
     WorkerRegistrationInfo? LookupRegistration(string scope);
+
+    /// <summary>The waiting version's handle for the scope, or null
+    /// when no worker is waiting. Synchronous.</summary>
+    WorkerRegistrationInfo? WaitingFor(string scope);
 
     /// <summary>Every current registration, in scope order. Synchronous:
     /// answers from the host's registration set.</summary>

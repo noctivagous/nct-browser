@@ -40,6 +40,10 @@ public sealed class WorkerScope : IDisposable
     private readonly string pageOrigin;
     private readonly bool serviceWorker;
     private readonly IPageNetworkBridge? network;
+    /// <summary>The calling version's registry hooks (skipWaiting, the
+    /// claim gate, Clients queries). Null only for dedicated workers,
+    /// whose global never exposes the Clients surface.</summary>
+    private readonly ServiceWorkerRealmHooks? serviceHooks;
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     private volatile bool closed;
     private volatile bool disposed;
@@ -94,21 +98,23 @@ public sealed class WorkerScope : IDisposable
     /// service-worker interception (a worker's own fetch reaches the
     /// checked transport directly, never re-entering the registration it
     /// belongs to). The cache store is the registry-owned origin map the
-    /// realm's caches global binds against.</summary>
-    public static WorkerScope CreateServiceWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network, CacheStore cacheStore)
+    /// realm's caches global binds against. The hooks bind the realm to
+    /// its own version (skipWaiting, claim gate, Clients queries).</summary>
+    public static WorkerScope CreateServiceWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network, CacheStore cacheStore, ServiceWorkerRealmHooks? hooks = null)
     {
         ArgumentNullException.ThrowIfNull(network);
         ArgumentNullException.ThrowIfNull(cacheStore);
-        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: true, network: network, cacheStore: cacheStore);
+        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: true, network: network, cacheStore: cacheStore, hooks: hooks);
     }
 
-    private WorkerScope(string scriptUrl, string pageOrigin, bool serviceWorker, IPageNetworkBridge? network, CacheStore? cacheStore)
+    private WorkerScope(string scriptUrl, string pageOrigin, bool serviceWorker, IPageNetworkBridge? network, CacheStore? cacheStore, ServiceWorkerRealmHooks? hooks = null)
     {
         this.scriptUrl = scriptUrl;
         this.pageOrigin = pageOrigin;
         this.serviceWorker = serviceWorker;
         this.network = network;
         this.cacheStore = cacheStore;
+        this.serviceHooks = hooks;
         workerThread = new Thread(ThreadProc) { IsBackground = true, Name = (serviceWorker ? "NctServiceWorker:" : "NctWorker:") + scriptUrl };
         workerThread.Start();
         // Engine creation happens on the worker thread; surface a broken
@@ -410,6 +416,8 @@ public sealed class WorkerScope : IDisposable
             SetGlobal("skipWaiting", MakeHostFunction("skipWaiting"));
             var clients = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
             SetProp(clients, "claim", MakeHostFunction("clientsClaim"));
+            SetProp(clients, "matchAll", MakeHostFunction("clientsMatchAll"));
+            SetProp(clients, "get", MakeHostFunction("clientsGet"));
             SetGlobal("clients", clients);
             DefineAccessor("onfetch", "onfetch");
             DefineAccessor("oninstall", "oninstall");
@@ -1084,8 +1092,10 @@ public sealed class WorkerScope : IDisposable
             "postMessage" => scope.WorkerPostMessage(args, out exception),
             "close" => scope.WorkerClose(),
             "importScripts" => scope.ImportScripts(out exception),
-            "skipWaiting" => JSValueMakeUndefined(ctx),
-            "clientsClaim" => JSValueMakeUndefined(ctx),
+            "skipWaiting" => scope.RequestSkipWaiting(),
+            "clientsClaim" => scope.ClaimClients(),
+            "clientsMatchAll" => scope.MatchAllClients(args),
+            "clientsGet" => scope.GetClient(args),
             "fetch" => scope.StartFetch(args),
             "fetchExecutor" => scope.FetchExecutor(host, args),
             "fetchRespondWith" => scope.FetchRespondWith(host, args),
@@ -2230,32 +2240,180 @@ public sealed class WorkerScope : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
+    /// <summary>Spec skipWaiting: sets the calling version's
+    /// skip-waiting flag and tries to activate, then resolves with
+    /// undefined (an already-resolved promise: reactions run as
+    /// microtasks, the observable shape of "queue a task to resolve").
+    /// A call with nothing waiting only sets a flag nobody reads.</summary>
+    private IntPtr RequestSkipWaiting()
+    {
+        try { serviceHooks?.SkipWaiting?.Invoke(); }
+        catch { /* a host reporting failure must not break the worker */ }
+        return SettledPromise(JSValueMakeUndefined(ctx), resolve: true);
+    }
+
+    /// <summary>Spec clients.claim: control already attaches through
+    /// the live controller model, so the active worker resolves
+    /// undefined; a non-active caller rejects InvalidStateError.</summary>
+    private IntPtr ClaimClients()
+    {
+        var active = true;
+        try { if (serviceHooks?.IsActiveVersion is { } isActive) active = isActive(); }
+        catch { active = true; }
+        return active
+            ? SettledPromise(JSValueMakeUndefined(ctx), resolve: true)
+            : SettledPromise(MakeNamedError("InvalidStateError", "clients.claim() called from a worker that is not active."), resolve: false);
+    }
+
+    /// <summary>Spec Clients.matchAll, over the registry's client
+    /// snapshot. Unknown option types reject TypeError (WebIDL enum).</summary>
+    private IntPtr MatchAllClients(IntPtr[] args)
+    {
+        var includeUncontrolled = false;
+        var type = "window";
+        if (args.Length >= 1 && !JSValueIsUndefined(ctx, args[0]) && !JSValueIsNull(ctx, args[0]))
+        {
+            if (!JSValueIsObject(ctx, args[0]))
+            {
+                pendingHostException = MakeNamedError("TypeError", "clients.matchAll options must be an object.");
+                return JSValueMakeUndefined(ctx);
+            }
+            var inc = GetProp(args[0], "includeUncontrolled");
+            if (inc != IntPtr.Zero) includeUncontrolled = JSValueToBoolean(ctx, inc);
+            var typeValue = GetProp(args[0], "type");
+            if (typeValue != IntPtr.Zero && !JSValueIsUndefined(ctx, typeValue) && !JSValueIsNull(ctx, typeValue))
+            {
+                type = ToManagedString(typeValue);
+                if (type is not ("window" or "worker" or "sharedworker" or "all"))
+                {
+                    pendingHostException = MakeNamedError("TypeError", "clients.matchAll type must be 'window', 'worker', 'sharedworker' or 'all'.");
+                    return JSValueMakeUndefined(ctx);
+                }
+            }
+        }
+        IReadOnlyList<ServiceWorkerClientInfo> clients = [];
+        try { clients = serviceHooks?.MatchAll?.Invoke(includeUncontrolled, type) ?? []; }
+        catch { clients = []; }
+        var values = new IntPtr[clients.Count];
+        for (var i = 0; i < clients.Count; i++) values[i] = NewClientObject(clients[i]);
+        return SettledPromise(MakeValueArray(values), resolve: true);
+    }
+
+    /// <summary>Spec Clients.get: by id with no control requirement;
+    /// unknown ids resolve undefined.</summary>
+    private IntPtr GetClient(IntPtr[] args)
+    {
+        var id = args.Length >= 1 ? ToManagedString(args[0]) : "";
+        ServiceWorkerClientInfo? client = null;
+        try { client = serviceHooks?.GetClient?.Invoke(id); }
+        catch { client = null; }
+        return SettledPromise(client is null ? JSValueMakeUndefined(ctx) : NewClientObject(client), resolve: true);
+    }
+
+    private IntPtr NewClientObject(ServiceWorkerClientInfo client)
+    {
+        var obj = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(obj, "url", MakeString(client.Url));
+        SetProp(obj, "id", MakeString(client.Id));
+        SetProp(obj, "type", MakeString(client.Type));
+        if (client.Type == "window")
+        {
+            SetProp(obj, "frameType", MakeString(client.FrameType));
+            SetProp(obj, "visibilityState", MakeString(client.VisibilityState));
+            SetProp(obj, "focused", JSValueMakeBoolean(ctx, client.Focused));
+        }
+        return obj;
+    }
+
     private IntPtr LifecycleWaitUntil(HostFunction host, IntPtr[] args)
     {
         if (host.State is LifecycleGate gate && args.Length >= 1)
         {
-            if (gate.Promise != IntPtr.Zero) JSValueUnprotect(ctx, gate.Promise);
-            gate.Promise = args[0];
-            JSValueProtect(ctx, gate.Promise);
+            // Spec add-lifetime-promise: the event is active while its
+            // dispatch runs or its pending set is unsettled. A call
+            // past full settle throws InvalidStateError.
+            if (gate.Closed || (gate.DispatchComplete && gate.Pending.Count == 0))
+            {
+                pendingHostException = MakeNamedError("InvalidStateError", "The event has already finished; waitUntil() accepts no more promises.");
+                return JSValueMakeUndefined(ctx);
+            }
+            var target = args[0];
+            if (!(JSValueIsObject(ctx, target) && GetProp(target, "then") is { } then && JSObjectIsFunction(ctx, then)))
+            {
+                // Promise.resolve semantics: a non-promise value is an
+                // already-resolved extension (still extends the event
+                // across its settlement microtask).
+                target = SettledPromise(args[0], resolve: true);
+                if (target == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+                then = GetProp(target, "then");
+                if (then == IntPtr.Zero || !JSObjectIsFunction(ctx, then)) return JSValueMakeUndefined(ctx);
+            }
+            var extension = new LifetimePromise(gate, target);
+            JSValueProtect(ctx, target);
+            gate.Pending.Add(target);
+            var fulfill = MakeHostFunction("lifecycleFulfill", extension);
+            var reject = MakeHostFunction("lifecycleReject", extension);
+            var callArgs = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.WriteIntPtr(callArgs, 0, fulfill);
+                Marshal.WriteIntPtr(callArgs, IntPtr.Size, reject);
+                JSObjectCallAsFunction(ctx, then, target, 2, callArgs, out var ex);
+                if (ex != IntPtr.Zero) PromiseSettled(extension, failed: true);
+            }
+            finally { Marshal.FreeHGlobal(callArgs); }
         }
         return JSValueMakeUndefined(ctx);
     }
 
-    private void ReleaseGatePromise(LifecycleGate gate)
+    /// <summary>One extended lifetime promise: settles its gate when it
+    /// settles (the worker thread runs every hookup and reaction).</summary>
+    private sealed class LifetimePromise(LifecycleGate Gate, IntPtr Promise)
     {
-        if (gate.Promise != IntPtr.Zero) JSValueUnprotect(ctx, gate.Promise);
-        gate.Promise = IntPtr.Zero;
+        public LifecycleGate Gate = Gate;
+        public IntPtr Promise = Promise;
     }
+
+    private void PromiseSettled(LifetimePromise extension, bool failed)
+    {
+        var gate = extension.Gate;
+        if (extension.Promise != IntPtr.Zero)
+        {
+            gate.Pending.Remove(extension.Promise);
+            JSValueUnprotect(ctx, extension.Promise);
+            extension.Promise = IntPtr.Zero;
+        }
+        if (gate.Closed || gate.Failed) return;
+        if (failed)
+        {
+            gate.Failed = true;
+            gate.Completion.TrySetResult(false);
+        }
+        else if (gate.DispatchComplete && gate.Pending.Count == 0)
+        {
+            gate.Completion.TrySetResult(true);
+        }
+    }
+
+    private void CloseGate(LifecycleGate gate)
+    {
+        gate.Closed = true;
+        foreach (var pending in gate.Pending)
+            JSValueUnprotect(ctx, pending);
+        gate.Pending.Clear();
+    }
+
+    private void ReleaseGatePromise(LifecycleGate gate) => CloseGate(gate);
 
     private IntPtr LifecycleFulfill(HostFunction host)
     {
-        if (host.State is LifecycleGate gate) gate.Completion.TrySetResult(true);
+        if (host.State is LifetimePromise extension) PromiseSettled(extension, failed: false);
         return JSValueMakeUndefined(ctx);
     }
 
     private IntPtr LifecycleReject(HostFunction host, IntPtr[] args)
     {
-        if (host.State is LifecycleGate gate) gate.Completion.TrySetResult(false);
+        if (host.State is LifetimePromise extension) PromiseSettled(extension, failed: true);
         return JSValueMakeUndefined(ctx);
     }
 
@@ -2271,15 +2429,18 @@ public sealed class WorkerScope : IDisposable
         public IntPtr Promise = IntPtr.Zero;
     }
 
-    /// <summary>One lifecycle step's waitUntil tracking: the captured
-    /// promise (protected only across the synchronous dispatch window,
-    /// released once the step's .then hookup is in place) and the step's
-    /// completion.</summary>
+    /// <summary>One lifecycle step's waitUntil tracking: the extended
+    /// promise SET (each protected until it settles) and the step's
+    /// completion. The event is active while dispatch runs or the set
+    /// is unsettled (spec ExtendableEvent); CloseGate ends it.</summary>
     private sealed class LifecycleGate(WorkerScope scope)
     {
         public WorkerScope Scope = scope;
         public TaskCompletionSource<bool> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public IntPtr Promise = IntPtr.Zero;
+        public List<IntPtr> Pending = [];
+        public bool DispatchComplete;
+        public bool Closed;
+        public bool Failed;
     }
 
     /// <summary>Evaluates the worker's script source, in order with every
@@ -2307,9 +2468,11 @@ public sealed class WorkerScope : IDisposable
     }
 
     /// <summary>Dispatches an install or activate lifecycle event on the
-    /// worker thread and awaits its waitUntil promise (bounded): only a
-    /// dispatch-time waitUntil call gates. No waitUntil call settles
-    /// immediately. Returns whether the step settled successfully.</summary>
+    /// worker thread and awaits its extended promise set (bounded): the
+    /// set holds every waitUntil promise added while the event is
+    /// active (during dispatch, and afterwards while the set is
+    /// unsettled). No waitUntil call settles immediately. Returns
+    /// whether the step settled successfully.</summary>
     public async Task<bool> RunLifecycleEventAsync(string type, TimeSpan budget, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(closed || disposed, this);
@@ -2322,37 +2485,12 @@ public sealed class WorkerScope : IDisposable
                 SetProp(evt, "type", MakeString(type));
                 SetProp(evt, "waitUntil", MakeHostFunction("lifecycleWaitUntil", gate));
                 Deliver(type, evt);
-                // The waitUntil promise was protected across the dispatch
-                // window; the .then hookup below keeps it alive from here,
-                // so release it now (or settle at once when no hookup).
-                var captured = gate.Promise;
-                gate.Promise = IntPtr.Zero;
-                try
-                {
-                    if (captured == IntPtr.Zero)
-                    {
-                        gate.Completion.TrySetResult(true);
-                    }
-                    else if (JSValueIsObject(ctx, captured) && GetProp(captured, "then") is { } then && JSObjectIsFunction(ctx, then))
-                    {
-                        var fulfill = MakeHostFunction("lifecycleFulfill", gate);
-                        var reject = MakeHostFunction("lifecycleReject", gate);
-                        var callArgs = Marshal.AllocHGlobal(IntPtr.Size * 2);
-                        try
-                        {
-                            Marshal.WriteIntPtr(callArgs, 0, fulfill);
-                            Marshal.WriteIntPtr(callArgs, IntPtr.Size, reject);
-                            JSObjectCallAsFunction(ctx, then, captured, 2, callArgs, out var ex);
-                            if (ex != IntPtr.Zero) gate.Completion.TrySetResult(false);
-                        }
-                        finally { Marshal.FreeHGlobal(callArgs); }
-                    }
-                    else gate.Completion.TrySetResult(true);
-                }
-                finally
-                {
-                    if (captured != IntPtr.Zero) JSValueUnprotect(ctx, captured);
-                }
+                // Dispatch is done: each waitUntil already hooked its
+                // own fulfill/reject at call time, so settle at once
+                // only when nothing was extended.
+                gate.DispatchComplete = true;
+                if (!gate.Failed && gate.Pending.Count == 0)
+                    gate.Completion.TrySetResult(true);
             }
             catch (Exception) { gate.Completion.TrySetResult(false); }
         });
@@ -2366,6 +2504,14 @@ public sealed class WorkerScope : IDisposable
         catch (OperationCanceledException)
         {
             return false;
+        }
+        finally
+        {
+            // End the event on the worker thread whatever the outcome
+            // (success, rejection, budget timeout, caller cancel): later
+            // waitUntil calls throw, and pending settles only release.
+            inbox.Enqueue(() => CloseGate(gate));
+            Signal();
         }
     }
 

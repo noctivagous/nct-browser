@@ -955,7 +955,57 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         RecordHistoryOnPublish(context);
         Stage(context, "published");
         if (old is not null) { TerminateWorkersFor(old); UnregisterTraceContext(old); old.Dispose(); }
+        // The client set can only have shrunk here (the old page is
+        // gone): waiting service workers whose last user went away are
+        // tried for activation (the unload analogue).
+        serviceWorkerRegistry.OnClientSetChanged();
         PagePublished?.Invoke();
+    }
+
+    /// <summary>The current page's URL, or null when no live page has
+    /// one. The registry reads this to decide whether a registration is
+    /// still used by a client.</summary>
+    internal string? CurrentPageUrl
+    {
+        get
+        {
+            lock (gate)
+            {
+                var context = current;
+                if (context is null || context.IsDisposed || context.Uri is null) return null;
+                return context.Uri.AbsoluteUri;
+            }
+        }
+    }
+
+    /// <summary>The view's service-worker client snapshot: the current
+    /// committed page, if any. The id is minted per page context
+    /// ("client-" + generation): stable for the page's lifetime, gone
+    /// with it. The building context is not yet a client.</summary>
+    internal (string Id, string Url)? GetServiceWorkerClient()
+    {
+        lock (gate)
+        {
+            var context = current;
+            if (context is null || context.IsDisposed || context.Uri is null) return null;
+            return ("client-" + context.Generation, context.Uri.AbsoluteUri);
+        }
+    }
+
+    /// <summary>Best-effort controller refresh on the current page after
+    /// a service-worker activation (e.g. skipWaiting with the client
+    /// open): its controller may have swapped versions under the same
+    /// scope, which the bindings report as controllerchange.</summary>
+    internal void NoteServiceWorkerActivation(string scope)
+    {
+        PageContext? context;
+        lock (gate) { context = current; }
+        if (context is null || context.IsDisposed) return;
+        QueueSwCompletion(context, () =>
+        {
+            try { context.JsEngine?.NoteServiceWorkerControllerChanged(); }
+            catch { /* a reporting failure never breaks activation */ }
+        });
     }
 
     private void RecordHistoryOnPublish(PageContext context)
@@ -4715,6 +4765,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public WorkerRegistrationInfo? LookupRegistration(string scope)
         {
             try { return view.serviceWorkerRegistry.LookupRegistration(scope); }
+            catch { return null; }
+        }
+
+        public WorkerRegistrationInfo? WaitingFor(string scope)
+        {
+            try { return view.serviceWorkerRegistry.WaitingFor(scope); }
             catch { return null; }
         }
 

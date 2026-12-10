@@ -346,6 +346,9 @@ internal sealed class DomBindings : IDisposable
     private IntPtr swRegistrationClass;
     private IntPtr swWorkerClass;
     private readonly List<IntPtr> swRegistrationWrappers = [];
+    /// <summary>The last observed controller key (scope + active
+    /// version), so a version swap under the same scope still reads as
+    /// a controller change.</summary>
     private string? lastControllerScope;
     private SwPromiseCalls? swReadyCalls;
 
@@ -23153,8 +23156,12 @@ internal sealed class DomBindings : IDisposable
              ("removeEventListener", callSwRegistrationRemoveListener, 0)]);
         swWorkerClass = CreateClass("NctServiceWorker",
             [("scriptURL", getSwHandleScriptUrl, null, 2), ("state", getSwHandleState, null, 2)], []);
-        lastControllerScope = CurrentControllerScope();
+        lastControllerScope = CurrentControllerKey();
     }
+
+    /// <summary>The view-driven activation poke (waiting phase): a
+    /// worker swap happened outside any page call, so recompute.</summary>
+    internal void NoteServiceWorkerControllerChanged() => NoteControllerChanged();
 
     private string? CurrentControllerScope()
     {
@@ -23164,18 +23171,32 @@ internal sealed class DomBindings : IDisposable
         catch { return null; }
     }
 
+    private string? CurrentControllerKey()
+    {
+        var pageUrl = navigation?.CurrentUrl;
+        if (pageUrl is null || serviceWorkerBridge is null) return null;
+        try
+        {
+            var info = serviceWorkerBridge.ControllerFor(pageUrl);
+            return info is null ? null : info.Scope + "#" + info.Version;
+        }
+        catch { return null; }
+    }
+
     /// <summary>Recomputes the page's controller after a registration
     /// settles; when it changed since the last observation, the
-    /// controllerchange event is queued as a task (spec ordering).</summary>
+    /// controllerchange event is queued as a task (spec ordering). The
+    /// key is scope + active version: a same-scope worker swap (waiting
+    /// activation) changes the controller too.</summary>
     private void NoteControllerChanged()
     {
         if (disposed || serviceWorkerBridge is null || swContainerObject == IntPtr.Zero) return;
-        string? scope;
-        try { scope = CurrentControllerScope(); }
+        string? key;
+        try { key = CurrentControllerKey(); }
         catch { return; }
         CheckSwReady();
-        if (string.Equals(scope, lastControllerScope, StringComparison.Ordinal)) return;
-        lastControllerScope = scope;
+        if (string.Equals(key, lastControllerScope, StringComparison.Ordinal)) return;
+        lastControllerScope = key;
         scheduler.Post(() =>
         {
             if (disposed || swContainerObject == IntPtr.Zero) return;
@@ -23604,10 +23625,17 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getSwRegistrationWaiting = GetSwRegistrationWaitingImpl;
     private static IntPtr GetSwRegistrationWaitingImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
-        // No waiting phase in this pilot: updates swap immediately, so
-        // waiting is always null (named subset rule).
+        // Waiting phase (lifecycle remainders): an update whose active
+        // worker still controls a client installs into waiting; the
+        // handle reports the spec "installed" state.
         exception = IntPtr.Zero;
-        return JSValueMakeNull(ctx);
+        if (SwRegistrationOf(obj) is not { } state || state.Bindings.disposed || state.Bindings.serviceWorkerBridge is null) return JSValueMakeNull(ctx);
+        try
+        {
+            var waiting = state.Bindings.serviceWorkerBridge.WaitingFor(state.Scope);
+            return waiting is not null ? state.Bindings.NewSwHandle(waiting, "installed") : JSValueMakeNull(ctx);
+        }
+        catch { return JSValueMakeNull(ctx); }
     }
 
     private static readonly GetPropertyCallback getSwRegistrationActive = GetSwRegistrationActiveImpl;
