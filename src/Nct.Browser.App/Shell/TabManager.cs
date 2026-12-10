@@ -5,18 +5,67 @@ using Nct.Browser.Rendering;
 namespace Nct.Browser.App.Shell;
 
 internal sealed record SiteDataState(int Cookies, int LocalStorageEntries, int SessionStorageEntries);
+internal sealed record TabGroup(Guid Id, string Name, string Color, bool Collapsed);
 
 /// <summary>Owns the browsing contexts in a window and their shared profile transport.</summary>
 internal sealed class TabManager
 {
     private readonly List<BrowserTab> tabs = [];
+    private readonly List<TabGroup> groups = [];
     private readonly Stack<(BrowserTab Tab, int Index)> closed = new();
     private readonly PageFetcher fetcher;
     private readonly PageCapabilities capabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
         ? PageCapabilities.None : new PageCapabilities(new[] { PageCapability.Network });
 
     public IReadOnlyList<BrowserTab> Tabs => tabs;
+    public IReadOnlyList<TabGroup> Groups => groups;
     public IReadOnlyList<(BrowserTab Tab, int Index)> ClosedTabs => closed.ToArray();
+
+    public static readonly IReadOnlyList<string> GroupColors =
+        ["#E57373", "#F06292", "#BA68C8", "#7986CB", "#64B5F6", "#4DB6AC", "#81C784", "#FFD54F", "#FF8A65", "#A1887F"];
+
+    public TabGroup CreateGroup(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Group name must not be empty.", nameof(name));
+        var group = new TabGroup(Guid.NewGuid(), name.Trim(), GroupColors[groups.Count % GroupColors.Count], false);
+        groups.Add(group);
+        return group;
+    }
+
+    public void RestoreGroup(TabGroup group)
+    {
+        ArgumentNullException.ThrowIfNull(group);
+        if (groups.Any(existing => existing.Id == group.Id)) return;
+        if (string.IsNullOrWhiteSpace(group.Name)) throw new ArgumentException("Group name must not be empty.", nameof(group));
+        groups.Add(group);
+    }
+
+    public void SetTabGroup(BrowserTab tab, Guid? groupId)
+    {
+        if (!tabs.Contains(tab)) throw new ArgumentException("Tab is not in this window.", nameof(tab));
+        if (groupId is not null && groups.All(group => group.Id != groupId)) throw new ArgumentException("Tab group does not exist.", nameof(groupId));
+        tab.GroupId = groupId;
+    }
+
+    public void UpdateGroup(Guid id, string? name = null, string? color = null, bool? collapsed = null)
+    {
+        var index = groups.FindIndex(group => group.Id == id);
+        if (index < 0) throw new ArgumentException("Tab group does not exist.", nameof(id));
+        var current = groups[index];
+        var nextName = name?.Trim() ?? current.Name;
+        if (string.IsNullOrWhiteSpace(nextName)) throw new ArgumentException("Group name must not be empty.", nameof(name));
+        var nextColor = color ?? current.Color;
+        if (string.IsNullOrWhiteSpace(nextColor)) throw new ArgumentException("Group color must not be empty.", nameof(color));
+        groups[index] = current with { Name = nextName, Color = nextColor, Collapsed = collapsed ?? current.Collapsed };
+    }
+
+    public void RemoveGroup(Guid id)
+    {
+        var index = groups.FindIndex(group => group.Id == id);
+        if (index < 0) return;
+        groups.RemoveAt(index);
+        foreach (var tab in tabs.Concat(closed.Select(entry => entry.Tab)).Where(tab => tab.GroupId == id)) tab.GroupId = null;
+    }
     public BrowserTab ActiveTab { get; private set; }
     public PageFetcher Fetcher => fetcher;
 
@@ -141,6 +190,7 @@ internal sealed class BrowserTab(BrowserPageView view)
     public Task? RestoreTask { get; set; }
     public bool IsPinned { get; set; }
     public bool IsMuted { get; set; }
+    public Guid? GroupId { get; set; }
     public Guid Id { get; } = Guid.NewGuid();
     public string? LastRecordedUri { get; set; }
     public bool IsNewTab { get; set; } = true;

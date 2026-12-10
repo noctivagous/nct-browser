@@ -157,6 +157,26 @@ public partial class MainPage : ContentPage
         commands.Register<BrowserTab>("Tab.TogglePin", tab => { tabs.SetPinned(tab, !tab.IsPinned); sessionDirty = true; RenderTabs(); return Task.CompletedTask; });
         commands.Register<BrowserTab>("Tab.ToggleMute", tab => { tab.IsMuted = !tab.IsMuted; sessionDirty = true; RenderTabs(); return Task.CompletedTask; });
         commands.Register("Tab.ToggleMuteActive", () => commands.ExecuteAsync("Tab.ToggleMute", tabs.ActiveTab));
+        commands.Register<BrowserTab>("Tab.GroupNew", GroupNewAsync, "Move the tab into a new colour-coded group");
+        commands.Register<(BrowserTab Tab, Guid? GroupId)>("Tab.SetGroup", move =>
+        {
+            tabs.SetTabGroup(move.Tab, move.GroupId);
+            sessionDirty = true;
+            RenderTabs();
+            return Task.CompletedTask;
+        });
+        commands.Register<Guid>("Group.ToggleCollapsed", id => { tabs.UpdateGroup(id, collapsed: !tabs.Groups.First(group => group.Id == id).Collapsed); sessionDirty = true; RenderTabs(); return Task.CompletedTask; });
+        commands.Register<Guid>("Group.Rename", GroupRenameAsync);
+        commands.Register<Guid>("Group.NextColor", id =>
+        {
+            var current = tabs.Groups.First(group => group.Id == id).Color;
+            var next = TabManager.GroupColors[(TabManager.GroupColors.IndexOf(current) + 1) % TabManager.GroupColors.Count];
+            tabs.UpdateGroup(id, color: next);
+            sessionDirty = true;
+            RenderTabs();
+            return Task.CompletedTask;
+        });
+        commands.Register<Guid>("Group.Remove", id => { tabs.RemoveGroup(id); sessionDirty = true; RenderTabs(); return Task.CompletedTask; });
         commands.Register("Debug.Open", () => { OnDebug(this, EventArgs.Empty); return Task.CompletedTask; });
         commands.Register<(BrowserTab Tab, BrowserTab Destination, bool After)>("Tab.Move", move =>
         {
@@ -536,8 +556,50 @@ public partial class MainPage : ContentPage
     private void RenderTabs()
     {
         TabStrip.Children.Clear();
+        var renderedGroups = new HashSet<Guid>();
         foreach (var tab in tabs.Tabs)
         {
+            if (tab.GroupId is { } groupId && tabs.Groups.FirstOrDefault(group => group.Id == groupId) is { } group)
+            {
+                if (renderedGroups.Add(groupId)) RenderGroupHeader(group);
+                if (group.Collapsed) continue;
+            }
+            RenderTabRow(tab);
+        }
+    }
+
+    private void RenderGroupHeader(TabGroup group)
+    {
+        var count = tabs.Tabs.Count(tab => tab.GroupId == group.Id);
+        var toggle = new Button
+        {
+            Text = $"{(group.Collapsed ? "▸" : "▾")} ● {group.Name} ({count})",
+            TextColor = Color.FromArgb(group.Color),
+            MaximumWidthRequest = 220,
+            FontAttributes = FontAttributes.Bold,
+            Padding = new Thickness(8, 2)
+        };
+        toggle.Clicked += (_, _) => _ = commands.ExecuteAsync("Group.ToggleCollapsed", group.Id);
+        toggle.HandlerChanged += (_, _) =>
+        {
+            if (toggle.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native) return;
+            var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
+            var rename = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "Rename group" };
+            rename.Click += (_, _) => _ = commands.ExecuteAsync("Group.Rename", group.Id);
+            var color = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "Next color" };
+            color.Click += (_, _) => _ = commands.ExecuteAsync("Group.NextColor", group.Id);
+            var remove = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "Remove group (keeps tabs)" };
+            remove.Click += (_, _) => _ = commands.ExecuteAsync("Group.Remove", group.Id);
+            menu.Items.Add(rename);
+            menu.Items.Add(color);
+            menu.Items.Add(remove);
+            native.ContextFlyout = menu;
+        };
+        TabStrip.Children.Add(toggle);
+    }
+
+    private void RenderTabRow(BrowserTab tab)
+    {
             var row = new HorizontalStackLayout { Spacing = 0 };
             var label = tab.View.CurrentUri?.Host;
             if (string.IsNullOrEmpty(label)) label = tab.View.CurrentUri?.ToString() ?? "New tab";
@@ -556,6 +618,24 @@ public partial class MainPage : ContentPage
                 closeItem.Click += (_, _) => _ = commands.ExecuteAsync("Tab.CloseTarget", tab);
                 menu.Items.Add(pin);
                 menu.Items.Add(mute);
+                var groupSubmenu = new Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem { Text = "Move to group" };
+                foreach (var group in tabs.Groups)
+                {
+                    var entry = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = group.Name };
+                    var target = (tab, (Guid?)group.Id);
+                    entry.Click += (_, _) => _ = commands.ExecuteAsync("Tab.SetGroup", target);
+                    groupSubmenu.Items.Add(entry);
+                }
+                var newGroup = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "New group…" };
+                newGroup.Click += (_, _) => _ = commands.ExecuteAsync("Tab.GroupNew", tab);
+                groupSubmenu.Items.Add(newGroup);
+                menu.Items.Add(groupSubmenu);
+                if (tab.GroupId is not null)
+                {
+                    var ungroup = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "Remove from group" };
+                    ungroup.Click += (_, _) => _ = commands.ExecuteAsync("Tab.SetGroup", (tab, (Guid?)null));
+                    menu.Items.Add(ungroup);
+                }
                 menu.Items.Add(closeItem);
                 native.ContextFlyout = menu;
                 native.AddHandler(Microsoft.UI.Xaml.UIElement.PointerPressedEvent,
@@ -584,7 +664,6 @@ public partial class MainPage : ContentPage
             row.Children.Add(select);
             row.Children.Add(close);
             TabStrip.Children.Add(row);
-        }
     }
 
     private void SelectTab(BrowserTab tab)
@@ -718,6 +797,34 @@ public partial class MainPage : ContentPage
             menu.Items.Add(item);
         }
         menu.ShowAt(native);
+    }
+
+    private async Task GroupNewAsync(BrowserTab tab)
+    {
+        var name = await DisplayPromptAsync("New tab group", "Group name:", initialValue: "Group");
+        if (string.IsNullOrWhiteSpace(name)) return;
+        try
+        {
+            var group = tabs.CreateGroup(name);
+            tabs.SetTabGroup(tab, group.Id);
+            sessionDirty = true;
+            RenderTabs();
+        }
+        catch (Exception ex) { SetStatus($"Tab group unavailable: {ex.Message}"); BrowserDebugLog.LogException("tabs", ex); }
+    }
+
+    private async Task GroupRenameAsync(Guid id)
+    {
+        var current = tabs.Groups.FirstOrDefault(group => group.Id == id)?.Name ?? "";
+        var name = await DisplayPromptAsync("Rename tab group", "Group name:", initialValue: current);
+        if (string.IsNullOrWhiteSpace(name)) return;
+        try
+        {
+            tabs.UpdateGroup(id, name: name);
+            sessionDirty = true;
+            RenderTabs();
+        }
+        catch (Exception ex) { SetStatus($"Tab group unavailable: {ex.Message}"); BrowserDebugLog.LogException("tabs", ex); }
     }
 
     private void CloseTab(BrowserTab tab)
@@ -1131,11 +1238,12 @@ public partial class MainPage : ContentPage
             // turn a saved session file into authority to read a local file.
             if (history.Entries.Count == 0 || history.Entries.Any(e =>
                 !Uri.TryCreate(e.Url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))) history = null;
-            return new SavedTab(history, tab.ScrollX, tab.ScrollY, tab.IsPinned, tab.Zoom, tab.IsMuted);
+            return new SavedTab(history, tab.ScrollX, tab.ScrollY, tab.IsPinned, tab.Zoom, tab.IsMuted, tab.GroupId);
         }
         var savedTabs = tabs.Tabs.Select(Capture).ToList();
         var closedTabs = tabs.ClosedTabs.Take(100).Select(entry => new SavedClosedTab(Capture(entry.Tab), entry.Index)).ToList();
-        var saved = new SavedSession(1, tabs.Tabs.ToList().IndexOf(tabs.ActiveTab), savedTabs, closedTabs);
+        var savedGroups = tabs.Groups.Select(group => new SavedGroup(group.Id, group.Name, group.Color, group.Collapsed)).ToList();
+        var saved = new SavedSession(1, tabs.Tabs.ToList().IndexOf(tabs.ActiveTab), savedTabs, closedTabs, savedGroups);
         try { await sessionStore.WriteAsync(saved); }
         catch (Exception ex)
         {
@@ -1146,6 +1254,12 @@ public partial class MainPage : ContentPage
 
     private void RestoreSession(SavedSession saved)
     {
+        foreach (var group in saved.Groups ?? [])
+        {
+            try { tabs.RestoreGroup(new TabGroup(group.Id, group.Name, group.Color, group.Collapsed)); }
+            catch (Exception ex) { BrowserDebugLog.LogException("session", ex); }
+        }
+        var knownGroups = tabs.Groups.Select(group => group.Id).ToHashSet();
         var restored = new List<BrowserTab> { tabs.ActiveTab };
         while (restored.Count < saved.Tabs.Count)
         {
@@ -1162,6 +1276,7 @@ public partial class MainPage : ContentPage
             tab.IsPinned = state.IsPinned;
             tab.Zoom = state.Zoom;
             tab.IsMuted = state.IsMuted;
+            tab.GroupId = state.GroupId is { } groupId && knownGroups.Contains(groupId) ? groupId : null;
             tab.PendingHistory = state.History;
         }
         foreach (var closed in (saved.ClosedTabs ?? []).AsEnumerable().Reverse())
@@ -1173,6 +1288,7 @@ public partial class MainPage : ContentPage
             tab.IsPinned = closed.Tab.IsPinned;
             tab.Zoom = closed.Tab.Zoom;
             tab.IsMuted = closed.Tab.IsMuted;
+            tab.GroupId = closed.Tab.GroupId is { } groupId && knownGroups.Contains(groupId) ? groupId : null;
             tab.PendingHistory = closed.Tab.History;
             tabs.RestoreClosed(tab, closed.Index);
         }

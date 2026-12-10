@@ -101,6 +101,17 @@ Check(!shellTabs.Move(firstShellTab, secondShellTab, false), "reordering cannot 
 Check(shellTabs.Move(thirdShellTab, firstShellTab, false) && ReferenceEquals(shellTabs.Tabs[1], thirdShellTab), "tabs can be reordered within a partition");
 shellTabs.Close(secondShellTab);
 Check(ReferenceEquals(shellTabs.Reopen(), secondShellTab) && ReferenceEquals(shellTabs.Tabs[0], secondShellTab), "reopening preserves the pinned partition");
+var shellGroup = shellTabs.CreateGroup("Work");
+Check(shellGroup.Color == TabManager.GroupColors[0] && !shellGroup.Collapsed, "new groups take the next palette color and start expanded");
+shellTabs.SetTabGroup(thirdShellTab, shellGroup.Id);
+Check(thirdShellTab.GroupId == shellGroup.Id, "tabs can join a group");
+shellTabs.UpdateGroup(shellGroup.Id, collapsed: true);
+Check(shellTabs.Groups.Single().Collapsed, "groups can collapse");
+shellTabs.RemoveGroup(shellGroup.Id);
+Check(shellTabs.Groups.Count == 0 && thirdShellTab.GroupId is null, "removing a group keeps its tabs ungrouped");
+try { shellTabs.SetTabGroup(thirdShellTab, Guid.NewGuid()); throw new Exception("unknown group accepted"); }
+catch (ArgumentException) { }
+Check(thirdShellTab.GroupId is null, "assigning an unknown group leaves the tab unchanged");
 firstShellTab.View.Dispose();
 secondShellTab.View.Dispose();
 thirdShellTab.View.Dispose();
@@ -119,6 +130,13 @@ try
     Check(shellTabs.ActiveTab.IsMuted, "tabs carry a mute flag independent of pin state");
     await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 0, 0, false, 1, true)]));
     Check(shellStore.Read()?.Tabs[0].IsMuted == true, "session store round-trips tab mute");
+    var savedGroupId = Guid.NewGuid();
+    await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 0, 0, false, 1, false, savedGroupId)], null,
+        [new SavedGroup(savedGroupId, "Work", TabManager.GroupColors[0], true)]));
+    var loadedGroups = shellStore.Read();
+    Check(loadedGroups?.Tabs[0].GroupId == savedGroupId && loadedGroups.Groups?.Single().Collapsed == true, "session store round-trips tab groups and collapse state");
+    await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 0, 0, false, 1, false, Guid.NewGuid())]));
+    Check(shellStore.Read() is null, "session rejects tabs pointing at unknown groups");
     await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 10, 20, true, 1.5)], [new SavedClosedTab(new SavedTab(savedHistory, 0, 0), 0)]));
     await File.WriteAllTextAsync(sessionPath, "{\"Version\":1,\"ActiveTab\":0,\"Tabs\":[{\"History\":null,\"ScrollX\":0,\"ScrollY\":0}]}");
     Check(shellStore.Read()?.Tabs[0].Zoom == 1, "older sessions default to 100 percent zoom");
