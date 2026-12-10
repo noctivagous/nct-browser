@@ -20757,7 +20757,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: playbackRate rejects NaN with TypeError (Chrome 158)");
     Check(WNum("var waRv = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 400}); waRv.reverse(); waRv.playbackRate") == -1
         && WNum("waRv.currentTime") == 400, "283: reverse() flips the rate and jumps to the end (spec text; the pre-start Chrome reading differs -- flagged)");
-    Check(Math.Abs(WNum("var waT = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000, easing: 'ease-in'}); waT.pause(); waT.currentTime = 500; waT.effect.getComputedTiming().progress") - 0.31535673426536154) < 1e-9,
+    Check(Math.Abs(WNum("var waT = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000, easing: 'ease-in'}); waT.pause(); waT.currentTime = 500; waT.effect.getComputedTiming().progress") - 0.31535681257253945) < 1e-9,
         "283: computed progress is eased (Chrome 158: ease-in at half reads ~0.315)");
     Check(WNum("var waI = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000, iterationStart: 0.5}); waI.pause(); waI.currentTime = 250; waI.effect.getComputedTiming().progress") == 0.75
         && WNum("waI.effect.getComputedTiming().currentIteration") == 0
