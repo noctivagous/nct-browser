@@ -21504,6 +21504,194 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("289: skipped (no Lexbor/JSC)");
 
+// ---- 290. Worker-realm fetch: fetch/Request/Response/Headers on the
+// dedicated global plus SW-realm alignment, through the host's
+// SkipServiceWorkers bridge (checked transport supremacy: every path
+// rides the transport's gates; worker fetches never re-enter a
+// registration). The fetch-worker answers commands inside its message
+// handler (the handler-fetch pin is structural: every async pin below
+// runs there); the slow worker proves terminate-during-flight.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    const string FetchWorkerJs =
+        "onmessage = function (e) { var cmd = e.data; " +
+        "if (cmd === 'get') { fetch('/w/data').then(function (r) { var imm; try { r.headers.set('x','y'); imm = 'no-throw'; } catch (err) { imm = err.name; } return r.text().then(function (t) { postMessage('get:' + r.status + '|' + r.ok + '|' + r.url + '|' + r.headers.get('content-type') + '|' + r.type + '|' + imm + '|' + t); }); }, function (err) { postMessage('get:rejected:' + err.name); }); } " +
+        "else if (cmd === 'post') { fetch('/w/echo', { method: 'POST', body: 'payload-123' }).then(function (r) { return r.text().then(function (t) { postMessage('post:' + r.status + '|' + t); }); }, function (err) { postMessage('post:rejected:' + err.name); }); } " +
+        "else if (cmd === 'json') { fetch('/w/json').then(function (r) { return r.json().then(function (j) { postMessage('json:' + j.a + '|' + r.headers.get('content-type')); }); }, function (err) { postMessage('json:rejected:' + err.name); }); } " +
+        "else if (cmd === 'method') { fetch('/w/echo', { method: 'delete' }).then(function (r) { return r.text().then(function (t) { postMessage('method:' + r.status + '|' + t); }); }, function (err) { postMessage('method:rejected:' + err.name); }); } " +
+        "else if (cmd === 'redir') { fetch('/w/redir-src').then(function (r) { return r.text().then(function (t) { postMessage('redir:' + r.status + '|' + r.redirected + '|' + r.url + '|' + r.type + '|' + t); }); }, function (err) { postMessage('redir:rejected:' + err.name); }); } " +
+        "else if (cmd === 'refused') { fetch('http://lan.test/w/data').then(function (r) { return r.text().then(function (t) { postMessage('refused:resolved:' + r.status); }); }, function (err) { postMessage('refused:' + err.name); }); } " +
+        "else if (cmd === 'resp-text') { new Response('hi').text().then(function (t) { postMessage('resp-text:' + t); }); } " +
+        "else if (cmd === 'resp-badjson') { new Response('nope').json().then(function () { postMessage('resp-badjson:no-throw'); }, function (err) { postMessage('resp-badjson:' + err.name); }); } " +
+        "else if (cmd.indexOf('probe:') === 0) { var out; try { out = runProbe(cmd.slice(6)); } catch (err) { out = 'threw:' + err.name; } postMessage('probe:' + cmd.slice(6) + ':' + out); } }; " +
+        "function runProbe(name) { " +
+        "if (name === 'exposure') return typeof fetch + '|' + typeof Request + '|' + typeof Response + '|' + typeof Headers; " +
+        "if (name === 'req-url') return new Request('/w/data').url; " +
+        "if (name === 'req-copy') { var q = new Request('/w/data', { method: 'POST', body: 'x' }); var c = new Request(q); return c.url + '|' + c.method + '|' + c.headers.get('content-type'); } " +
+        "if (name === 'method-norm') return new Request('/w/data', { method: 'delete' }).method; " +
+        "if (name === 'method-keep') return new Request('/w/data', { method: 'patch' }).method; " +
+        "if (name === 'method-forbidden') { var o = []; try { new Request('/w/data', { method: 'CONNECT' }); o.push('no-throw'); } catch (err) { o.push(err.name); } try { fetch('/w/data', { method: 'TRACE' }); o.push('no-throw'); } catch (err) { o.push(err.name); } return o.join('|'); } " +
+        "if (name === 'body-bar') { try { new Request('/w/data', { method: 'GET', body: 'x' }); return 'no-throw'; } catch (err) { return err.name; } } " +
+        "if (name === 'creds') { try { new Request('http://u:p@example.test/'); return 'no-throw'; } catch (err) { return err.name; } } " +
+        "if (name === 'init-replace') { var r = new Request('/a', { headers: { a: '1' } }); var c = new Request(r, { headers: { b: '2' } }); return c.headers.get('a') + '|' + c.headers.get('b'); } " +
+        "if (name === 'guard-drop') { var r = new Request('/w/data', { headers: { cookie: 'c', 'x-ok': '1', 'x-http-method-override': 'TRACE' } }); return r.headers.get('cookie') + '|' + r.headers.has('cookie') + '|' + r.headers.get('x-ok') + '|' + r.headers.has('x-http-method-override'); } " +
+        "if (name === 'guard-standalone') { var h = new Headers({ cookie: 'c' }); return h.get('cookie'); } " +
+        "if (name === 'resp-guard') { var r = new Response('x', { headers: { 'set-cookie': 'a=1', 'x-ok': '1' } }); return r.headers.get('set-cookie') + '|' + r.headers.get('x-ok'); } " +
+        "if (name === 'delete') { var h = new Headers({ a: '1', b: '2' }); h.delete('a'); var o = h.get('a') + '|' + h.has('b'); try { h.delete('a b'); o += '|no-throw'; } catch (err) { o += '|' + err.name; } return o; } " +
+        "if (name === 'iter') { var h = new Headers({ b: '2', a: '1' }); return [...h.keys()].join(',') + '|' + [...h.values()].join(',') + '|' + [...h].map(function (p) { return p.join('='); }).join(','); } " +
+        "if (name === 'foreach') { var h = new Headers({ b: '2', a: '1' }); var s = []; h.forEach(function (v, k) { s.push(k + '=' + v); }); return s.join(','); } " +
+        "if (name === 'getsetcookie') return new Headers({ 'set-cookie': 'a' }).getSetCookie().join(','); " +
+        "if (name === 'value-norm') { var h = new Headers({ a: '  x  ' }); var o = h.get('a'); try { h.set('a', 'x\\ny'); o += '|no-throw'; } catch (err) { o += '|' + err.name; } return o; } " +
+        "if (name === 'get-invalid') { var o = []; try { new Headers().get('a b'); o.push('no-throw'); } catch (err) { o.push(err.name); } try { new Headers().has('a(b)'); o.push('no-throw'); } catch (err) { o.push(err.name); } return o.join('|'); } " +
+        "if (name === 'resp-ctor') { var r = new Response('hi', { status: 201, statusText: 'Created', headers: { 'x-a': 'b' } }); return r.status + '|' + r.ok + '|' + r.statusText + '|' + r.headers.get('x-a') + '|' + r.headers.get('content-type'); } " +
+        "if (name === 'resp-nullbody') { var o = ''; try { new Response('x', { status: 204 }); o += 'no-throw'; } catch (err) { o += err.name; } return o + '|' + new Response(null, { status: 204 }).status; } " +
+        "if (name === 'resp-range') { var o = ''; try { new Response('x', { status: 99 }); o += 'no-throw'; } catch (err) { o += err.name; } return o + '|' + new Response().status; } " +
+        "if (name === 'req-zero') { var o = []; try { new Request(); o.push('no-throw'); } catch (err) { o.push(err.name); } try { new Headers(null); o.push('no-throw'); } catch (err) { o.push(err.name); } try { fetch(); o.push('no-throw'); } catch (err) { o.push(err.name); } return o.join('|'); } " +
+        "if (name === 'mode') return new Request('/w/data').mode; " +
+        "return 'unknown-probe'; }";
+    const string Sw290Js =
+        "onfetch = function (e) { var u = e.request.url; " +
+        "if (u.indexOf('/swr/req') >= 0) { e.respondWith(new Response(new Request('/swr/req').url)); } " +
+        "else if (u.indexOf('/swr/guard') >= 0) { var r = new Request('/x', { headers: { cookie: 'c', 'x-ok': '1' } }); e.respondWith(new Response(r.headers.has('cookie') + '|' + r.headers.get('x-ok') + '|' + r.method + '|' + r.mode)); } " +
+        "else if (u.indexOf('/swr/imm') >= 0) { e.respondWith(fetch('/swr/data').then(function (r) { var t; try { r.headers.set('x', 'y'); t = 'no-throw'; } catch (err) { t = err.name; } return new Response(t + '|' + r.type + '|' + r.redirected + '|' + r.status); })); } " +
+        "else if (u.indexOf('/swr/redir-probe') >= 0) { e.respondWith(fetch('/swr/redir-src').then(function (r) { return r.text().then(function (t) { return new Response(r.redirected + '|' + r.url + '|' + r.type + '|' + t); }); })); } };";
+    using var w290 = new MiniHttpServer(path =>
+    {
+        if (path == "/w/slow") return MiniHttpServer.Gated;
+        return path switch
+        {
+            "/fetch-worker.js" => (200, "Content-Type: application/javascript", FetchWorkerJs),
+            "/slow-worker.js" => (200, "Content-Type: application/javascript", "fetch('/w/slow').then(function (r) { return r.text().then(function (t) { postMessage('slow:settled:' + t); }); }, function (e) { postMessage('slow:rejected:' + e.name); });"),
+            "/sw290.js" => (200, "Content-Type: application/javascript", Sw290Js),
+            "/w/data" => (200, "Content-Type: text/plain", "w-data"),
+            "/w/json" => (200, "Content-Type: application/json", "{\"a\":42}"),
+            "/w/echo" => (200, "Content-Type: text/plain", "echo-ok"),
+            "/w/redir-src" => (302, "Location: /w/data", ""),
+            "/swr/data" => (200, "Content-Type: text/plain", "swr-data"),
+            "/swr/redir-src" => (302, "Location: /swr/data", ""),
+            _ => (200, "Content-Type: text/html", "<title>w290</title><p>w290</p>"),
+        };
+    });
+    var w290Fetcher = new PageFetcher();
+    using var w290View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w290Fetcher), w290Fetcher, networkGrant);
+    await w290View.NavigateAsync(new Uri($"http://127.0.0.1:{w290.Port}/"));
+    string WBase() => $"http://127.0.0.1:{w290.Port}";
+    async Task<string?> W290(string script, int budgetMs = 15000)
+    {
+        w290View.Evaluate("window.__w290 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w290View.PumpScriptTasks();
+            if (w290View.Evaluate("window.__w290") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    void EndWorker290()
+    {
+        try { w290View.Evaluate("try { window.__w.terminate(); } catch (e) { } try { window.__w2.terminate(); } catch (e) { } window.__w = undefined; window.__w2 = undefined;"); } catch { }
+        w290View.PumpScriptTasks();
+    }
+    // Constructor objects report typeof object on this build (Checks
+    // section 83, pinned again by 287 for Cache/CacheStorage); fetch
+    // stays a genuine function.
+    Check(await W290("window.__w = new Worker('/fetch-worker.js'); window.__w.onmessage = function (e) { window.__w290 = e.data; }; window.__w.postMessage('probe:exposure');") == "probe:exposure:function|object|object|object",
+        "290: the dedicated global exposes fetch/Request/Response/Headers (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('get');") == $"get:200|true|{WBase()}/w/data|text/plain|basic|TypeError|w-data",
+        "290: dedicated fetch() GET round trip (status, ok, url, headers, type, immutable set, text) from inside the message handler (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('post');") == "post:200|echo-ok"
+        && w290.Requests.Any(r => r.Path == "/w/echo" && r.Method == "POST" && Encoding.UTF8.GetString(r.Body ?? []) == "payload-123"),
+        "290: POST with a string body arrives intact (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('json');") == "json:42|application/json",
+        "290: json() resolves parsed bodies (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('method');") == "method:200|echo-ok"
+        && w290.Requests.Any(r => r.Path == "/w/echo" && r.Method == "DELETE"),
+        "290: the init method normalises on the wire (delete arrives as DELETE; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('redir');") == $"redir:200|true|{WBase()}/w/data|basic|w-data",
+        "290: a same-origin redirect follows with redirected and the final url and type mapped (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:req-url');") == "probe:req-url:" + WBase() + "/w/data",
+        "290: Request resolves a relative URL against the worker location (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:req-copy');") == "probe:req-copy:" + WBase() + "/w/data|POST|text/plain;charset=UTF-8",
+        "290: new Request(Request) copies url, method and the implied content type (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:method-norm');") == "probe:method-norm:DELETE",
+        "290: the constructor normalises delete to DELETE (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:method-keep');") == "probe:method-keep:patch",
+        "290: the constructor keeps patch's case (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:method-forbidden');") == "probe:method-forbidden:TypeError|TypeError",
+        "290: forbidden methods throw at construction, sync from fetch too (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:body-bar');") == "probe:body-bar:TypeError",
+        "290: GET with a body throws (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:creds');") == "probe:creds:TypeError",
+        "290: a credentials-bearing input URL throws (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:init-replace');") == "probe:init-replace:null|2",
+        "290: init headers replace copied headers (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:guard-drop');") == "probe:guard-drop:null|false|1|false",
+        "290: the request guard drops cookie and the value-conditional override (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:guard-standalone');") == "probe:guard-standalone:c",
+        "290: standalone Headers carry no guard (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-guard');") == "probe:resp-guard:null|1",
+        "290: the response guard drops set-cookie (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:delete');") == "probe:delete:null|true|TypeError",
+        "290: delete() removes, and an invalid name throws (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:iter');") == "probe:iter:a,b|1,2|a=1,b=2",
+        "290: keys/values/entries iterate the sorted snapshot (spread works: Symbol.iterator is tagged; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:foreach');") == "probe:foreach:a=1,b=2",
+        "290: forEach visits (value, key) in sorted order (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:getsetcookie');") == "probe:getsetcookie:a",
+        "290: getSetCookie reads back (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:value-norm');") == "probe:value-norm:x|TypeError",
+        "290: values trim HTTP whitespace and reject newlines (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:get-invalid');") == "probe:get-invalid:TypeError|TypeError",
+        "290: get/has validate the name (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-ctor');") == "probe:resp-ctor:201|true|Created|b|text/plain;charset=UTF-8",
+        "290: Response construction (status, ok, statusText, headers, implied content type; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-nullbody');") == "probe:resp-nullbody:TypeError|204",
+        "290: a null-body status cannot carry a body (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-range');") == "probe:resp-range:RangeError|200",
+        "290: an out-of-range status throws RangeError (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:req-zero');") == "probe:req-zero:TypeError|TypeError|TypeError",
+        "290: missing input throws (Request, null Headers init, fetch URL; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:mode');") == "probe:mode:cors",
+        "290: the Request mode member is cors (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('resp-text');") == "resp-text:hi",
+        "290: Response text() reads (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('resp-badjson');") == "resp-badjson:SyntaxError",
+        "290: Response json() rejects invalid JSON with SyntaxError (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290View.SetAddressResolverOverride((host, _) => Task.FromResult(host == "lan.test" ? new[] { IPAddress.Parse("192.168.1.20") } : new[] { IPAddress.Parse("93.184.216.34") }));
+    Check(await W290("window.__w.postMessage('refused');") == "refused:TypeError",
+        "290: the private-network gate refuses the worker fetch with a TypeError, never a hang or crash (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290View.SetAddressResolverOverride(null);
+    Check(w290.Requests.All(r => !r.Path.Contains("lan.test")),
+        "290: the refused request was never sent");
+    Check(await W290("window.__w.postMessage('get');") == $"get:200|true|{WBase()}/w/data|text/plain|basic|TypeError|w-data",
+        "290: the realm survives the refusal (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("navigator.serviceWorker.register('/sw290.js', { scope: '/swr/' }).then(function () { window.__w290 = 'reg-ok'; }, function (e) { window.__w290 = 'rejected:' + e.name; });") == "reg-ok",
+        "290: the fetch-alignment service worker registers (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/req').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == WBase() + "/swr/req",
+        "290: SW Request stores the resolved URL (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/guard').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == "false|1|GET|cors",
+        "290: SW Request shares the guard, method and mode alignment (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/imm').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == "TypeError|basic|false|200",
+        "290: SW fetch responses are immutable with type and redirected mapped (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/redir-probe').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == "true|" + WBase() + "/swr/data|basic|swr-data",
+        "290: SW fetch maps a followed redirect (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290View.Evaluate("window.__w290 = 'pending'; window.__w2 = new Worker('/slow-worker.js'); window.__w2.onmessage = function (e) { window.__w290 = e.data; };");
+    for (int i = 0; i < 200 && !w290.Requests.Any(r => r.Path == "/w/slow"); i++) { w290View.PumpScriptTasks(); await Task.Delay(25); }
+    Check(w290.Requests.Any(r => r.Path == "/w/slow"), "290: the slow fetch reaches the transport before termination");
+    w290View.Evaluate("try { window.__w2.terminate(); } catch (e) { } window.__w2 = undefined;");
+    for (int i = 0; i < 20; i++) { w290View.PumpScriptTasks(); await Task.Delay(25); }
+    Check((w290View.Evaluate("window.__w290") as string ?? "none") == "pending" && w290View.ActiveWorkerCount == 1,
+        "290: terminate() during an in-flight fetch settles nothing on the dead realm (workers: " + w290View.ActiveWorkerCount + ", saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290.ReleaseGate();
+    for (int i = 0; i < 20; i++) { w290View.PumpScriptTasks(); await Task.Delay(25); }
+    Check((w290View.Evaluate("window.__w290") as string ?? "none") == "pending" && w290View.ActiveWorkerCount == 1,
+        "290: the late transport completion still settles nothing (workers: " + w290View.ActiveWorkerCount + ", saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    EndWorker290();
+    Check(w290View.ActiveWorkerCount == 0, "290: the fetch workers leave no realms (count back to 0)");
+    Console.WriteLine("Browser worker-realm fetch checks passed");
+}
+else Console.WriteLine("290: skipped (no Lexbor/JSC)");
+
 
 
 

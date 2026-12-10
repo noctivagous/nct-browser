@@ -4562,7 +4562,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 WorkerScope scope;
                 try
                 {
-                    scope = new WorkerScope(scriptTarget.AbsoluteUri, SerializePageOrigin(context));
+                    // Dedicated-worker fetch (surface 5): the realm rides
+                    // the host's SkipServiceWorkers bridge — a worker's
+                    // own fetch reaches the checked transport directly.
+                    scope = WorkerScope.CreateDedicatedWorker(scriptTarget.AbsoluteUri, SerializePageOrigin(context), view.WorkerNetworkBridge(context));
                 }
                 catch (Exception ex)
                 {
