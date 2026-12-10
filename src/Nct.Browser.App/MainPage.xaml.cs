@@ -23,6 +23,7 @@ public partial class MainPage : ContentPage
     private readonly CommandRegistry commands = new();
     private readonly SessionStore sessionStore;
     private readonly HistoryStore historyStore;
+    private readonly ReadingStore readingStore;
     private readonly BookmarkStore bookmarkStore;
     private readonly SettingsStore settingsStore;
     private readonly DownloadManager downloadManager;
@@ -125,6 +126,7 @@ public partial class MainPage : ContentPage
         tabs = new TabManager(profile);
         sessionStore = new SessionStore(profile.SessionPath);
         historyStore = new HistoryStore(profile);
+        readingStore = new ReadingStore(profile);
         bookmarkStore = new BookmarkStore(profile);
         settingsStore = new SettingsStore(profile);
         settings = settingsStore.Read();
@@ -167,6 +169,11 @@ public partial class MainPage : ContentPage
         commands.Register("Bookmark.Manager", OpenBookmarkManagerAsync);
         commands.Register("History.OpenPage", OpenHistoryAsync);
         commands.Register<Uri>("History.Open", uri => NavigateToAsync(uri));
+        commands.Register("Reading.OpenPage", OpenReadingAsync, "Show the read-later list");
+        commands.Register("Reading.AddPage", AddReadingAsync, "Save the current page to the reading list");
+        commands.Register<Uri>("Reading.Open", uri => NavigateToAsync(uri));
+        commands.Register("Tab.Search", OpenTabSwitcherAsync, "Search and switch tabs");
+        commands.Register("Palette.Open", OpenPaletteAsync, "Show the command palette");
         commands.Register("Settings.Open", OpenSettingsAsync);
         commands.Register("Site.Info", () => { ShowSiteInfo(); return Task.CompletedTask; });
         commands.Register<Uri>("Site.ClearData", uri => { ClearSiteData(uri); return Task.CompletedTask; });
@@ -303,6 +310,32 @@ public partial class MainPage : ContentPage
     {
         try { await Navigation.PushModalAsync(new HistoryPage(historyStore, uri => commands.ExecuteAsync("History.Open", uri))); }
         catch (Exception ex) { SetStatus($"History unavailable: {ex.Message}"); BrowserDebugLog.LogException("history", ex); }
+    }
+
+    private async Task OpenReadingAsync()
+    {
+        try { await Navigation.PushModalAsync(new ReadingPage(readingStore, uri => commands.ExecuteAsync("Reading.Open", uri))); }
+        catch (Exception ex) { SetStatus($"Reading list unavailable: {ex.Message}"); BrowserDebugLog.LogException("reading", ex); }
+    }
+
+    private Task AddReadingAsync()
+    {
+        if (view.CurrentUri is not { Scheme: "http" or "https" } uri) { SetStatus("Only web pages can be saved to the reading list."); return Task.CompletedTask; }
+        try { readingStore.Add(uri.AbsoluteUri, uri.Host); SetStatus("Saved to the reading list."); }
+        catch (Exception ex) { SetStatus($"Reading list unavailable: {ex.Message}"); BrowserDebugLog.LogException("reading", ex); }
+        return Task.CompletedTask;
+    }
+
+    private async Task OpenTabSwitcherAsync()
+    {
+        try { await Navigation.PushModalAsync(new TabSwitcherPage(tabs.Tabs, tab => { SelectTab(tab); return Task.CompletedTask; })); }
+        catch (Exception ex) { SetStatus($"Tab search unavailable: {ex.Message}"); BrowserDebugLog.LogException("tabs", ex); }
+    }
+
+    private async Task OpenPaletteAsync()
+    {
+        try { await Navigation.PushModalAsync(new CommandPalettePage(commands)); }
+        catch (Exception ex) { SetStatus($"Command palette unavailable: {ex.Message}"); BrowserDebugLog.LogException("palette", ex); }
     }
 
     private void OnSettings(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Settings.Open");
@@ -989,6 +1022,8 @@ public partial class MainPage : ContentPage
             Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control, "Tab.New");
             Bind(Windows.System.VirtualKey.W, Windows.System.VirtualKeyModifiers.Control, "Tab.Close");
             Bind(Windows.System.VirtualKey.M, Windows.System.VirtualKeyModifiers.Control, "Tab.ToggleMuteActive");
+            Bind(Windows.System.VirtualKey.A, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.Search");
+            Bind(Windows.System.VirtualKey.P, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Palette.Open");
             Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.ReopenClosed");
             Bind(Windows.System.VirtualKey.L, Windows.System.VirtualKeyModifiers.Control, "Nav.FocusAddress");
             Bind(Windows.System.VirtualKey.D, Windows.System.VirtualKeyModifiers.Control, "Bookmark.Add");

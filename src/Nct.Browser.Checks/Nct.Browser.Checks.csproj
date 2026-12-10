@@ -20,6 +20,7 @@
     <Compile Include="..\Nct.Browser.App\Shell\InternalPageRouter.cs" Link="Shell\InternalPageRouter.cs" />
     <Compile Include="..\Nct.Browser.App\Shell\DownloadStore.cs" Link="Shell\DownloadStore.cs" />
     <Compile Include="..\Nct.Browser.App\Shell\DownloadManager.cs" Link="Shell\DownloadManager.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\ReadingStore.cs" Link="Shell\ReadingStore.cs" />
     <EmbeddedResource Include="..\Nct.Browser.App\Shell\iana-tlds.txt" LogicalName="Nct.Browser.App.iana-tlds.txt" />
   </ItemGroup>
   <ItemGroup>

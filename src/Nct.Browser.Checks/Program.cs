@@ -71,6 +71,16 @@ var receivedCommandValue = 0;
 shellCommands.Register<int>("test.argument", value => { receivedCommandValue = value; return Task.CompletedTask; });
 await shellCommands.ExecuteAsync("test.argument", 42);
 Check(receivedCommandValue == 42, "shell command registry passes typed action context");
+shellCommands.Register("test.listed", () => Task.CompletedTask, "A listed command");
+var listedCommands = shellCommands.List();
+Check(listedCommands.Any(info => info.Name == "test.listed" && info.Description == "A listed command" && !info.RequiresArgument) &&
+    listedCommands.Any(info => info.Name == "test.argument" && info.RequiresArgument) &&
+    listedCommands.SequenceEqual(listedCommands.OrderBy(info => info.Name, StringComparer.Ordinal)),
+    "command registry lists commands with descriptions and argument requirements");
+Check(TabManager.FuzzyScore("example.com/docs", "exd") is { } fuzzy && TabManager.FuzzyScore("example.com/docs", "zzz") is null &&
+    TabManager.FuzzyScore("anything", "") == 0 && TabManager.FuzzyScore("Example.COM", "example") is not null &&
+    TabManager.FuzzyScore("docs archive", "docs") > TabManager.FuzzyScore("example.com/docs", "exd"),
+    "tab fuzzy search matches subsequences case-insensitively and prefers closer matches");
 Check(ZoomGeometry.Step(1, 1) == 1.1 && ZoomGeometry.Step(1, -1) == 0.9 && ZoomGeometry.Step(5, 1) == 5 && ZoomGeometry.Step(0.25, -1) == 0.25,
     "zoom steps stay within the supported range");
 Check(Math.Abs(ZoomGeometry.ToDips(ZoomGeometry.ToLayout(120, 1.5, 1.25), 1.5, 1.25) - 120) < 0.0001,
@@ -239,6 +249,18 @@ try
     }
     bookmarks.Remove(other.Id);
     Check(bookmarks.FindUrl(bookmark.Url!) is null && bookmarks.Read().Any(item => item.Id == folder.Id), "deleting a folder removes its descendants only");
+    var reading = new ReadingStore(new ProfileStore(Path.Combine(shellTestDirectory, "reading-profile")));
+    var saved = reading.Add("https://example.test/article", "An article");
+    Check(reading.Add("https://example.test/article", "An article").Id == saved.Id && reading.Read().Count == 1, "reading list deduplicates by URL");
+    Check(!reading.Read().Single().Read, "reading list entries start unread");
+    reading.MarkRead(saved.Id, true);
+    Check(reading.Read().Single().Read, "reading list entries can be marked read");
+    reading.MarkRead(saved.Id, false);
+    reading.Remove(saved.Id);
+    Check(reading.Read().Count == 0, "reading list entries can be removed");
+    try { reading.Add("not a url", "Bad"); throw new Exception("invalid reading URL accepted"); }
+    catch (ArgumentException) { }
+    Check(reading.Read().Count == 0, "invalid reading list URLs leave stored data unchanged");
     var damagedProfile = new ProfileStore(Path.Combine(shellTestDirectory, "damaged"));
     Directory.CreateDirectory(damagedProfile.Root);
     await File.WriteAllTextAsync(damagedProfile.BookmarksPath, "{invalid");

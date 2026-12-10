@@ -73,6 +73,27 @@ internal sealed class TabManager
         if (ReferenceEquals(ActiveTab, tab)) ActiveTab = tabs[Math.Min(index, tabs.Count - 1)];
     }
 
+    /// <summary>Subsequence fuzzy score: higher is better, null when the query is not a subsequence.</summary>
+    public static int? FuzzyScore(string text, string query)
+    {
+        if (string.IsNullOrEmpty(query)) return 0;
+        if (string.IsNullOrEmpty(text)) return null;
+        var lower = text.ToLowerInvariant();
+        var pattern = query.ToLowerInvariant();
+        var score = 0;
+        var index = -1;
+        var previous = -2;
+        foreach (var ch in pattern)
+        {
+            index = lower.IndexOf(ch, index + 1);
+            if (index < 0) return null;
+            score -= index == previous + 1 ? 2 : index;
+            if (index == 0 || lower[index - 1] is '/' or '.' or '-' or '_' or ' ') score += 4;
+            previous = index;
+        }
+        return score;
+    }
+
     public BrowserTab? Reopen()
     {
         if (!closed.TryPop(out var entry)) return null;
