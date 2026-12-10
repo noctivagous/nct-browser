@@ -51,6 +51,43 @@ public sealed class CookieJar
     private readonly Dictionary<(string Name, string Domain, string Path), CookieSameSite> sameSiteByCookie = new();
     private readonly object sameSiteLock = new();
 
+    /// <summary>Expires all cookies currently in the jar, including HttpOnly cookies.</summary>
+    public void ClearAll()
+    {
+        foreach (Cookie cookie in Container.GetAllCookies()) cookie.Expired = true;
+        lock (sameSiteLock) sameSiteByCookie.Clear();
+    }
+
+    /// <summary>Cookies that the host could receive, including cookies on other paths and secure cookies.</summary>
+    private IReadOnlyList<Cookie> CookiesForHost(Uri site)
+    {
+        var matches = new List<Cookie>();
+        foreach (Cookie cookie in Container.GetAllCookies())
+        {
+            try
+            {
+                // Probe the cookie's own path on HTTPS so that path-specific
+                // and Secure cookies are included without guessing whether
+                // a cookie is host-only or domain-scoped.
+                var probe = new UriBuilder(Uri.UriSchemeHttps, site.Host) { Path = cookie.Path }.Uri;
+                if (Container.GetCookies(probe).Cast<Cookie>().Any(candidate => ReferenceEquals(candidate, cookie))) matches.Add(cookie);
+            }
+            catch (Exception ex) when (ex is UriFormatException or CookieException) { }
+        }
+        return matches;
+    }
+
+    public int CountForHost(Uri site) => CookiesForHost(site).Count;
+
+    /// <summary>Expires matching cookies; domain cookies may also be used by related hosts.</summary>
+    public void ClearForHost(Uri site)
+    {
+        var cookies = CookiesForHost(site);
+        foreach (var cookie in cookies) cookie.Expired = true;
+        lock (sameSiteLock)
+            foreach (var cookie in cookies) sameSiteByCookie.Remove((cookie.Name, cookie.Domain, cookie.Path));
+    }
+
     /// <summary>Parses a Set-Cookie value's SameSite attribute.</summary>
     private static CookieSameSite ParseSameSite(string setCookieHeader)
     {

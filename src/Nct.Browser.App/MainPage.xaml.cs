@@ -1,8 +1,8 @@
 ﻿using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
-using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Rendering;
 using SkiaSharp.Views.Maui;
+using Nct.Browser.App.Shell;
 
 namespace Nct.Browser.App;
 
@@ -19,7 +19,27 @@ namespace Nct.Browser.App;
 /// </summary>
 public partial class MainPage : ContentPage
 {
-    private readonly BrowserPageView view;
+    private readonly TabManager tabs;
+    private readonly CommandRegistry commands = new();
+    private readonly SessionStore sessionStore;
+    private readonly HistoryStore historyStore;
+    private readonly BookmarkStore bookmarkStore;
+    private readonly SettingsStore settingsStore;
+    private readonly DownloadManager downloadManager;
+    private readonly HashSet<Guid> announcedDownloads = [];
+    private int infoSerial;
+    private BrowserSettings settings;
+    private readonly Omnibox omnibox;
+    private readonly List<OmniboxRow> omniboxRows = [];
+    private readonly List<Button> omniboxButtons = [];
+    private int selectedSuggestion = -1;
+    private int suggestionSerial;
+    private int newTabSerial;
+    private bool updatingNewTabInput;
+    private bool updatingAddress;
+    private sealed record OmniboxRow(string Text, Uri? Target, bool SuggestSearch, string Input, bool IsRecent = false);
+    private bool sessionDirty;
+    private BrowserPageView view => tabs.ActiveTab.View;
     private double appliedContentHeight = -1;
     private double appliedSurfaceHeight = -1;
 
@@ -50,9 +70,9 @@ public partial class MainPage : ContentPage
                 var right = fragment.BorderBox.X + fragment.BorderBox.Width;
                 if (right > maxRight) maxRight = right;
             }
-            contentWidthDips = maxRight / Density;
+            contentWidthDips = ZoomGeometry.ToDips(maxRight, Density, tabs.ActiveTab.Zoom);
         }
-        var wantV = layout.ContentHeight / Density > Scroller.Height + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
+        var wantV = ZoomGeometry.ToDips(layout.ContentHeight, Density, tabs.ActiveTab.Zoom) > Scroller.Height + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
         var wantH = contentWidthDips > Scroller.Width + 1 ? ScrollBarVisibility.Always : ScrollBarVisibility.Never;
         if (Scroller.VerticalScrollBarVisibility != wantV || Scroller.HorizontalScrollBarVisibility != wantH)
         {
@@ -92,6 +112,8 @@ public partial class MainPage : ContentPage
     private string activityContents = "";
     private readonly HashSet<string> expandedActivityGroups = new(StringComparer.Ordinal);
     private TraceSnapshot? activitySnapshot;
+    private bool restoringTabScroll;
+    private int tabScrollRestoreSerial;
 
     /// <summary>The live shell page, for the debug server's IME-host
     /// endpoint.</summary>
@@ -99,40 +121,74 @@ public partial class MainPage : ContentPage
 
     public MainPage()
     {
+        var profile = new ProfileStore();
+        tabs = new TabManager(profile);
+        sessionStore = new SessionStore(profile.SessionPath);
+        historyStore = new HistoryStore(profile);
+        bookmarkStore = new BookmarkStore(profile);
+        settingsStore = new SettingsStore(profile);
+        settings = settingsStore.Read();
+        omnibox = new Omnibox(settings, KnownHistoryHostAsync);
+        downloadManager = new DownloadManager(new DownloadStore(profile), tabs.Fetcher,
+            () => string.IsNullOrWhiteSpace(settings.DownloadFolder) ? SettingsPage.DefaultDownloadFolder() : settings.DownloadFolder);
+        tabs.Fetcher.NavigationDownload = downloadManager.AcceptNavigation;
         InitializeComponent();
+        ApplySettings(settings);
         if (LaunchOptions.Current.Url is { } initialUrl) UrlEntry.Text = initialUrl.AbsoluteUri;
         Current = this;
-        // Page network access is the product default: pages load
-        // their subresources without a special launch setting. The
-        // environment variable is the explicit opt-out —
-        // NCT_ALLOW_PAGE_NETWORK=0 runs with the capability denied
-        // (the denied-path configuration the checks exercise). See
-        // docs/page-network-access.md.
-        var pageCapabilities = Environment.GetEnvironmentVariable("NCT_ALLOW_PAGE_NETWORK") == "0"
-            ? PageCapabilities.None : new PageCapabilities([PageCapability.Network]);
         // The private-network gate's development override must
         // never be silent: when it is active, every rig transcript
         // and debug log shows it (docs/private-network-access-plan.md).
         if (PrivateNetworkGate.OverrideActive)
             BrowserDebugLog.Log("network", "NCT_ALLOW_PRIVATE_NETWORK=1: the private-network gate's denial is DISABLED for this session (development override)");
-        // localStorage persists next to the debug log; the store is
-        // the fetcher's, replaced here with the file-backed instance
-        // (docs/page-network-access.md, Web Storage section).
-        var appFetcher = new PageFetcher
+        commands.Register("Nav.Back", () => TraverseAsync(-1));
+        commands.Register("Nav.Forward", () => TraverseAsync(1));
+        commands.Register("Nav.Reload", ReloadAsync);
+        commands.Register("View.ZoomIn", () => { SetZoom(ZoomGeometry.Step(tabs.ActiveTab.Zoom, 1)); return Task.CompletedTask; });
+        commands.Register("View.ZoomOut", () => { SetZoom(ZoomGeometry.Step(tabs.ActiveTab.Zoom, -1)); return Task.CompletedTask; });
+        commands.Register("View.ZoomReset", () => { SetZoom(1); return Task.CompletedTask; });
+        commands.Register("View.ZoomMenu", () => { ShowZoomMenu(); return Task.CompletedTask; });
+        commands.Register("Tab.New", () => { NewTab(); return Task.CompletedTask; });
+        commands.Register("Tab.Close", () => { CloseTab(tabs.ActiveTab); return Task.CompletedTask; });
+        commands.Register<BrowserTab>("Tab.CloseTarget", tab => { CloseTab(tab); return Task.CompletedTask; });
+        commands.Register<BrowserTab>("Tab.Select", tab => { SelectTab(tab); return Task.CompletedTask; });
+        commands.Register<BrowserTab>("Tab.TogglePin", tab => { tabs.SetPinned(tab, !tab.IsPinned); sessionDirty = true; RenderTabs(); return Task.CompletedTask; });
+        commands.Register<(BrowserTab Tab, BrowserTab Destination, bool After)>("Tab.Move", move =>
         {
-            Storage = new WebStorage(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "NctBrowser", "storage.json"))
-        };
-        view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), appFetcher), pageCapabilities: pageCapabilities);
+            if (tabs.Move(move.Tab, move.Destination, move.After)) { sessionDirty = true; RenderTabs(); }
+            return Task.CompletedTask;
+        });
+        commands.Register("Tab.ReopenClosed", () => { ReopenTab(); return Task.CompletedTask; });
+        commands.Register("Tab.ShowList", () => { ShowTabList(); return Task.CompletedTask; });
+        commands.Register("Bookmark.Add", OpenBookmarkEditorAsync);
+        commands.Register("Bookmark.Manager", OpenBookmarkManagerAsync);
+        commands.Register("Settings.Open", OpenSettingsAsync);
+        commands.Register("Site.Info", () => { ShowSiteInfo(); return Task.CompletedTask; });
+        commands.Register<Uri>("Site.ClearData", uri => { ClearSiteData(uri); return Task.CompletedTask; });
+        commands.Register<ClearDataSelection>("Data.Clear", ClearBrowsingDataAsync);
+        commands.Register("Downloads.Open", OpenDownloadsAsync);
+        commands.Register<(Uri Uri, string? Name)>("Download.Start", start => StartDownloadAsync(start.Uri, start.Name));
+        commands.Register<Guid>("Download.Cancel", id => { downloadManager.Cancel(id); return Task.CompletedTask; });
+        commands.Register<Guid>("Download.Resume", downloadManager.ResumeAsync);
+        commands.Register<Guid>("Download.Keep", id => { downloadManager.KeepBlocked(id); return Task.CompletedTask; });
+        commands.Register<Guid>("Download.ShowFolder", id => { ShowDownloadFolder(id); return Task.CompletedTask; });
+        commands.Register<BookmarkItem>("Bookmark.Open", OpenBookmarkAsync);
+        commands.Register("Nav.SubmitInput", SubmitOmniboxAsync);
+        commands.Register("NewTab.Search", SubmitNewTabSearchAsync);
+        commands.Register<Uri>("NewTab.Open", uri => NavigateToAsync(uri));
+        commands.Register<int>("Omnibox.AcceptSuggestion", AcceptSuggestionAsync);
+        commands.Register<int>("Omnibox.MoveSelection", delta => { MoveSuggestionSelection(delta); return Task.CompletedTask; });
+        commands.Register("Omnibox.Cancel", () => { CancelOmnibox(); return Task.CompletedTask; });
+        commands.Register("Omnibox.DeleteRecent", DeleteSelectedRecentAsync);
+        commands.Register("Nav.FocusAddress", () => { UrlEntry.Focus(); UrlEntry.CursorPosition = 0; UrlEntry.SelectionLength = UrlEntry.Text?.Length ?? 0; return Task.CompletedTask; });
         // Progressive presentation: the surface repaints when a page
         // publishes and again as its images arrive, rather than only
         // when the whole navigation task settles. The events fire on
         // pipeline/collector threads; marshal to the UI thread.
-        view.PagePublished += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
-        view.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() => Surface.InvalidateSurface());
-        view.HistoryChanged += () => MainThread.BeginInvokeOnMainThread(UpdateHistoryUi);
-        view.NavigationProgress += info => MainThread.BeginInvokeOnMainThread(() => OnNavigationProgress(info));
+        AttachTab(tabs.ActiveTab);
+        downloadManager.Changed += record => MainThread.BeginInvokeOnMainThread(() => OnDownloadChanged(record));
+        RenderTabs();
+        RenderBookmarksBar();
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
         Surface.GestureRecognizers.Add(tap);
@@ -140,8 +196,8 @@ public partial class MainPage : ContentPage
         // :active): the view hit-tests the position and re-runs the
         // cascade when the hovered or pressed element changes.
         var pointer = new PointerGestureRecognizer();
-        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
-        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
+        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(ZoomGeometry.ToLayout(p.X, Density, tabs.ActiveTab.Zoom), ZoomGeometry.ToLayout(p.Y + Scroller.ScrollY, Density, tabs.ActiveTab.Zoom))) Surface.InvalidateSurface(); };
+        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(ZoomGeometry.ToLayout(p.X, Density, tabs.ActiveTab.Zoom), ZoomGeometry.ToLayout(p.Y + Scroller.ScrollY, Density, tabs.ActiveTab.Zoom))) Surface.InvalidateSurface(); };
         pointer.PointerReleased += (_, _) => { if (view.PointerReleased()) Surface.InvalidateSurface(); };
         pointer.PointerExited += (_, _) => { if (view.PointerExited()) Surface.InvalidateSurface(); };
         Surface.GestureRecognizers.Add(pointer);
@@ -153,11 +209,738 @@ public partial class MainPage : ContentPage
         ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, e) => { WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
+        Scroller.Scrolled += (_, e) => { WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; if (!restoringTabScroll) { tabs.ActiveTab.ScrollX = e.ScrollX; tabs.ActiveTab.ScrollY = e.ScrollY; sessionDirty = true; } view.SetScrollOffset(ZoomGeometry.ToLayout(e.ScrollX, Density, tabs.ActiveTab.Zoom), ZoomGeometry.ToLayout(e.ScrollY, Density, tabs.ActiveTab.Zoom)); Surface.InvalidateSurface(); };
         Scroller.SizeChanged += (_, _) => { UpdateScrollBarVisibility(); if (ApplySurfaceHeight("scroller-resize")) Surface.InvalidateSurface(); };
         AttachKeyboardCapture();
+        AttachShellShortcuts();
+        AttachOmniboxKeyboard();
+        UrlEntry.Unfocused += (_, _) => Dispatcher.DispatchDelayed(TimeSpan.FromMilliseconds(200), () =>
+        {
+            if (!UrlEntry.IsFocused) CloseSuggestions();
+        });
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
         WheelTrace.Log("ui thread (main page ctor)");
+    }
+
+    private void AttachTab(BrowserTab tab)
+    {
+        tab.View.PagePublished += () => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            tab.IsNewTab = false;
+            RenderTabs();
+            if (ReferenceEquals(tab, tabs.ActiveTab)) { UpdateNewTabSurface(); Surface.InvalidateSurface(); }
+        });
+        tab.View.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (ReferenceEquals(tab, tabs.ActiveTab)) Surface.InvalidateSurface();
+        });
+        tab.View.HistoryChanged += () =>
+        {
+            var visitedUri = tab.View.CurrentUri;
+            var restoring = tab.PendingHistory is not null;
+            MainThread.BeginInvokeOnMainThread(() =>
+            {
+                sessionDirty = true;
+                if (!restoring && visitedUri is { Scheme: "http" or "https" } && visitedUri.AbsoluteUri != tab.LastRecordedUri)
+                {
+                    tab.LastRecordedUri = visitedUri.AbsoluteUri;
+                    _ = RecordHistoryAsync(visitedUri);
+                }
+                RenderTabs();
+                if (ReferenceEquals(tab, tabs.ActiveTab)) { UpdateHistoryUi(); UpdateBookmarkStar(); UpdateSiteIndicator(); }
+            });
+        };
+        tab.View.NavigationProgress += info => MainThread.BeginInvokeOnMainThread(() =>
+        {
+            if (ReferenceEquals(tab, tabs.ActiveTab)) OnNavigationProgress(info);
+        });
+    }
+
+    private async Task RecordHistoryAsync(Uri uri)
+    {
+        try
+        {
+            await historyStore.RecordAsync(new HistoryVisit(uri.AbsoluteUri, uri.Host, DateTimeOffset.UtcNow));
+            if (tabs.ActiveTab.IsNewTab) _ = RefreshNewTabAsync(tabs.ActiveTab);
+        }
+        catch (Exception ex) { BrowserDebugLog.LogException("history", ex); }
+    }
+
+    private void OnBookmark(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Bookmark.Add");
+
+    private async Task OpenBookmarkEditorAsync()
+    {
+        if (view.CurrentUri is not { Scheme: "http" or "https" } uri) return;
+        try
+        {
+            var existing = bookmarkStore.FindUrl(uri.AbsoluteUri);
+            var editor = new BookmarkEditorPage(bookmarkStore, uri, existing, () =>
+            {
+                RenderBookmarksBar();
+                UpdateBookmarkStar();
+            });
+            await Navigation.PushModalAsync(editor);
+        }
+        catch (Exception ex) { SetStatus($"Bookmarks unavailable: {ex.Message}"); BrowserDebugLog.LogException("bookmarks", ex); }
+    }
+
+    private async Task OpenBookmarkManagerAsync()
+    {
+        try
+        {
+            await Navigation.PushModalAsync(new BookmarkManagerPage(bookmarkStore,
+                bookmark => commands.ExecuteAsync("Bookmark.Open", bookmark), () => { RenderBookmarksBar(); UpdateBookmarkStar(); }));
+        }
+        catch (Exception ex) { SetStatus($"Bookmarks unavailable: {ex.Message}"); BrowserDebugLog.LogException("bookmarks", ex); }
+    }
+
+    private void OnSettings(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Settings.Open");
+
+    private void OnSiteInfo(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Site.Info");
+
+    private void UpdateSiteIndicator()
+    {
+        if (SiteIndicator is null) return;
+        var uri = view.CurrentUri;
+        SiteIndicator.IsEnabled = uri is { Scheme: "http" or "https" };
+        SiteIndicator.Text = uri?.Scheme switch { "https" => "🔒", "http" => "Not secure", _ => "ⓘ" };
+        SemanticProperties.SetDescription(SiteIndicator, uri?.Scheme switch
+        {
+            "https" => "HTTPS connection; open site information",
+            "http" => "Not secure; open site information",
+            _ => "No site information available"
+        });
+    }
+
+    private void ShowSiteInfo()
+    {
+        if (view.CurrentUri is not { Scheme: "http" or "https" } uri || SiteIndicator.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native) return;
+        try
+        {
+            var data = tabs.GetSiteData(uri);
+            var flyout = new Microsoft.UI.Xaml.Controls.Flyout();
+            var panel = new Microsoft.UI.Xaml.Controls.StackPanel { Spacing = 8, MaxWidth = 360 };
+            void AddText(string value) => panel.Children.Add(new Microsoft.UI.Xaml.Controls.TextBlock { Text = value, TextWrapping = Microsoft.UI.Xaml.TextWrapping.Wrap });
+            AddText(uri.GetLeftPart(UriPartial.Authority));
+            AddText(uri.Scheme == "https" ? "HTTPS connection. Certificate details are not available in this view." : "Not secure: this connection uses HTTP.");
+            AddText($"Cookies accessible to this host: {data.Cookies}. Local storage entries for this origin: {data.LocalStorageEntries}. Session storage entries in open or recently closed tabs: {data.SessionStorageEntries}.");
+            AddText("Cookies may be shared with related hosts. Site reputation checks and synthetic-device controls are not yet available.");
+            var clear = new Microsoft.UI.Xaml.Controls.Button { Content = "Clear data for this site" };
+            clear.Click += async (_, _) =>
+            {
+                flyout.Hide();
+                if (!await DisplayAlertAsync("Clear site data", $"Clear cookies accessible to {uri.Host} and this origin's web storage? Shared cookies may also affect related sites.", "Clear", "Cancel")) return;
+                try { await commands.ExecuteAsync("Site.ClearData", uri); }
+                catch (Exception ex) { SetStatus($"Site data could not be fully cleared: {ex.Message}"); BrowserDebugLog.LogException("site-data", ex); }
+            };
+            panel.Children.Add(clear);
+            flyout.Content = panel;
+            flyout.ShowAt(native);
+        }
+        catch (Exception ex) { SetStatus($"Site information unavailable: {ex.Message}"); BrowserDebugLog.LogException("site-data", ex); }
+    }
+
+    private void ClearSiteData(Uri uri)
+    {
+        if (!tabs.ClearSiteData(uri)) throw new IOException("Cookies and in-memory storage were cleared, but local storage could not be saved.");
+        SetStatus($"Site data cleared for {uri.Host}.");
+    }
+
+    private void OnDownloads(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Downloads.Open");
+    private void OnDismissInfo(object? sender, EventArgs e) { infoSerial++; InfoBar.IsVisible = false; }
+
+    private async Task OpenDownloadsAsync()
+    {
+        try { await Navigation.PushModalAsync(new DownloadsPage(downloadManager, (name, id) => commands.ExecuteAsync(name, id))); }
+        catch (Exception ex) { SetStatus($"Downloads unavailable: {ex.Message}"); BrowserDebugLog.LogException("downloads", ex); }
+    }
+
+    private async Task StartDownloadAsync(Uri uri, string? name)
+    {
+        try { await downloadManager.StartAsync(uri, name); }
+        catch (Exception ex) { ShowInfo($"Download failed: {ex.Message}", false); BrowserDebugLog.LogException("downloads", ex); }
+    }
+
+    private void OnDownloadChanged(DownloadRecord record)
+    {
+        if (record.State == DownloadState.Active && announcedDownloads.Add(record.Id))
+            ShowInfo($"Download started: {Path.GetFileName(record.FilePath)}", true);
+        else if (record.State == DownloadState.Blocked)
+            ShowInfo($"Blocked potentially unsafe file: {Path.GetFileName(record.FilePath)}", false);
+        else if (record.State == DownloadState.Failed)
+            ShowInfo($"Download failed: {Path.GetFileName(record.FilePath)}", false);
+    }
+
+    private void ShowInfo(string message, bool temporary)
+    {
+        var serial = ++infoSerial;
+        InfoBarText.Text = message;
+        InfoBar.IsVisible = true;
+        if (temporary) Dispatcher.DispatchDelayed(TimeSpan.FromSeconds(5), () => { if (serial == infoSerial) InfoBar.IsVisible = false; });
+    }
+
+    private void ShowDownloadFolder(Guid id)
+    {
+        var record = downloadManager.Records.FirstOrDefault(item => item.Id == id) ?? throw new InvalidOperationException("Download no longer exists.");
+        var start = new System.Diagnostics.ProcessStartInfo("explorer.exe") { UseShellExecute = true };
+        if (record.State == DownloadState.Completed && File.Exists(record.FilePath))
+        {
+            start.ArgumentList.Add("/select,");
+            start.ArgumentList.Add(record.FilePath);
+        }
+        else start.ArgumentList.Add(Path.GetDirectoryName(record.FilePath)!);
+        System.Diagnostics.Process.Start(start);
+    }
+
+    private async Task OpenSettingsAsync()
+    {
+        try
+        {
+            await Navigation.PushModalAsync(new SettingsPage(settingsStore, settings, ApplySettings,
+                selection => commands.ExecuteAsync("Data.Clear", selection)));
+        }
+        catch (Exception ex) { SetStatus($"Settings unavailable: {ex.Message}"); BrowserDebugLog.LogException("settings", ex); }
+    }
+
+    private void ApplySettings(BrowserSettings value)
+    {
+        settings = value;
+        omnibox.UpdateSettings(value);
+        if (Application.Current is { } app)
+            app.UserAppTheme = value.Appearance switch { "light" => AppTheme.Light, "dark" => AppTheme.Dark, _ => AppTheme.Unspecified };
+    }
+
+    private async Task ClearBrowsingDataAsync(ClearDataSelection selection)
+    {
+        if (selection.History) await historyStore.ClearAsync();
+        if (selection.Omnibox) await historyStore.DeleteOmniboxEntryAsync();
+        if (selection.SiteData && !tabs.ClearSiteData())
+            throw new IOException("Web storage was cleared in memory but could not be written to the profile.");
+        CloseSuggestions();
+    }
+
+    private Task OpenBookmarkAsync(BookmarkItem bookmark)
+    {
+        if (bookmark.Url is null || !Uri.TryCreate(bookmark.Url, UriKind.Absolute, out var uri)) return Task.CompletedTask;
+        return NavigateToAsync(uri);
+    }
+
+    private void UpdateBookmarkStar()
+    {
+        if (BookmarkStar is null) return;
+        var uri = view.CurrentUri;
+        BookmarkStar.IsVisible = uri is { Scheme: "http" or "https" } && !(SuggestionPopup?.IsVisible ?? false);
+        if (!BookmarkStar.IsVisible || uri is null) return;
+        try { BookmarkStar.Text = bookmarkStore.FindUrl(uri.AbsoluteUri) is null ? "☆" : "★"; }
+        catch (Exception ex) { BookmarkStar.IsVisible = false; BrowserDebugLog.LogException("bookmarks", ex); }
+    }
+
+    private void RenderBookmarksBar()
+    {
+        try
+        {
+            var items = bookmarkStore.Read();
+            BookmarksBarItems.Children.Clear();
+            var manager = new Button { Text = "Bookmarks", Padding = new Thickness(8, 2) };
+            manager.Clicked += (_, _) => _ = commands.ExecuteAsync("Bookmark.Manager");
+            BookmarksBarItems.Children.Add(manager);
+            foreach (var item in items.Where(item => item.ParentId is null))
+            {
+                var button = new Button { Text = item.Url is null ? $"📁 {item.Title}" : item.Title, Padding = new Thickness(8, 2) };
+                if (item.Url is null) button.Clicked += (_, _) => ShowBookmarkFolder(button, item, items);
+                else button.Clicked += (_, _) => _ = commands.ExecuteAsync("Bookmark.Open", item);
+                BookmarksBarItems.Children.Add(button);
+            }
+            BookmarksBar.IsVisible = BookmarksBarItems.Children.Count > 0;
+        }
+        catch (Exception ex) { BookmarksBar.IsVisible = false; BrowserDebugLog.LogException("bookmarks", ex); }
+    }
+
+    private void ShowBookmarkFolder(Button button, BookmarkItem folder, IReadOnlyList<BookmarkItem> items)
+    {
+        if (button.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native) return;
+        var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
+        void AddChildren(Guid parent, IList<Microsoft.UI.Xaml.Controls.MenuFlyoutItemBase> destination)
+        {
+            foreach (var child in items.Where(item => item.ParentId == parent))
+            {
+                if (child.Url is null)
+                {
+                    var submenu = new Microsoft.UI.Xaml.Controls.MenuFlyoutSubItem { Text = child.Title };
+                    AddChildren(child.Id, submenu.Items);
+                    destination.Add(submenu);
+                }
+                else
+                {
+                    var link = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = child.Title };
+                    link.Click += (_, _) => _ = commands.ExecuteAsync("Bookmark.Open", child);
+                    destination.Add(link);
+                }
+            }
+        }
+        AddChildren(folder.Id, menu.Items);
+        if (menu.Items.Count == 0) menu.Items.Add(new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "Empty folder", IsEnabled = false });
+        menu.ShowAt(native);
+    }
+
+    private IReadOnlyList<BookmarkItem> SearchBookmarks(string text)
+    {
+        try { return bookmarkStore.Search(text); }
+        catch (Exception ex) { BrowserDebugLog.LogException("bookmarks", ex); return []; }
+    }
+
+    private void RenderTabs()
+    {
+        TabStrip.Children.Clear();
+        foreach (var tab in tabs.Tabs)
+        {
+            var row = new HorizontalStackLayout { Spacing = 0 };
+            var label = tab.View.CurrentUri?.Host;
+            if (string.IsNullOrEmpty(label)) label = tab.View.CurrentUri?.ToString() ?? "New tab";
+            var select = new Button { Text = tab.IsPinned ? $"📌 {label}" : label, MaximumWidthRequest = 200,
+                FontAttributes = ReferenceEquals(tab, tabs.ActiveTab) ? FontAttributes.Bold : FontAttributes.None };
+            select.Clicked += (_, _) => _ = commands.ExecuteAsync("Tab.Select", tab);
+            select.HandlerChanged += (_, _) =>
+            {
+                if (select.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native) return;
+                var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
+                var pin = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = tab.IsPinned ? "Unpin tab" : "Pin tab" };
+                pin.Click += (_, _) => _ = commands.ExecuteAsync("Tab.TogglePin", tab);
+                var closeItem = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "Close tab" };
+                closeItem.Click += (_, _) => _ = commands.ExecuteAsync("Tab.CloseTarget", tab);
+                menu.Items.Add(pin);
+                menu.Items.Add(closeItem);
+                native.ContextFlyout = menu;
+                native.AddHandler(Microsoft.UI.Xaml.UIElement.PointerPressedEvent,
+                    new Microsoft.UI.Xaml.Input.PointerEventHandler((sender, e) =>
+                    {
+                        if (!e.GetCurrentPoint(native).Properties.IsMiddleButtonPressed) return;
+                        e.Handled = true;
+                        _ = commands.ExecuteAsync("Tab.CloseTarget", tab);
+                    }), true);
+            };
+            var drag = new DragGestureRecognizer { CanDrag = true };
+            drag.DragStarting += (_, e) => e.Data.Text = tab.Id.ToString();
+            var drop = new DropGestureRecognizer { AllowDrop = true };
+            drop.Drop += async (_, e) =>
+            {
+                var value = await e.Data.GetTextAsync();
+                if (!Guid.TryParse(value, out var id) || tabs.Tabs.FirstOrDefault(t => t.Id == id) is not { } source) return;
+                var point = e.GetPosition(row);
+                _ = commands.ExecuteAsync("Tab.Move", (source, tab, point is { } p && p.X > row.Width / 2));
+            };
+            row.GestureRecognizers.Add(drag);
+            row.GestureRecognizers.Add(drop);
+            var close = new Button { Text = "×", Padding = new Thickness(8, 0) };
+            SemanticProperties.SetDescription(close, "Close tab");
+            close.Clicked += (_, _) => _ = commands.ExecuteAsync("Tab.CloseTarget", tab);
+            row.Children.Add(select);
+            row.Children.Add(close);
+            TabStrip.Children.Add(row);
+        }
+    }
+
+    private void SelectTab(BrowserTab tab)
+    {
+        if (ReferenceEquals(tab, tabs.ActiveTab)) return;
+        if (!restoringTabScroll) { tabs.ActiveTab.ScrollX = Scroller.ScrollX; tabs.ActiveTab.ScrollY = Scroller.ScrollY; }
+        HideImeHost();
+        tabs.Select(tab);
+        sessionDirty = true;
+        PresentActiveTab();
+    }
+
+    private void PresentActiveTab()
+    {
+        var tab = tabs.ActiveTab;
+        DebugBridge.Current.View = tab.View;
+        EndProgress();
+        if (tab.NavigationCts is not null) BeginProgress(resuming: true);
+        SetAddressText(tab.View.CurrentUri?.ToString() ?? "");
+        SetStatus(tab.Status);
+        UpdateHistoryUi();
+        UpdateBookmarkStar();
+        UpdateSiteIndicator();
+        UpdateNewTabSurface();
+        UpdateZoomIndicator();
+        RenderTabs();
+        paintFailed = false;
+        appliedContentHeight = -1;
+        appliedSurfaceHeight = -1;
+        scrollBarLayoutSeen = null;
+        Surface.InvalidateSurface();
+        RestoreTabScroll(tab);
+    }
+
+    private void RestoreTabScroll(BrowserTab tab)
+    {
+        restoringTabScroll = true;
+        var restoreSerial = ++tabScrollRestoreSerial;
+        void Attempt(int retries)
+        {
+            if (restoreSerial != tabScrollRestoreSerial) return;
+            if (!ReferenceEquals(tab, tabs.ActiveTab)) return;
+            // A restored tab has no layout until its document publishes. Do
+            // not replace its saved scroll offset with the blank viewport's.
+            if (tab.PendingHistory is not null && tab.View.CurrentUri is null) { restoringTabScroll = false; return; }
+            var expectedWidth = lastPaintWidth / tab.Zoom;
+            if (!tab.IsNewTab && retries > 0 && (appliedContentHeight < 0 || tab.View.Layout is null || expectedWidth <= 0 || Math.Abs(tab.View.LastViewportWidth - expectedWidth) > 1))
+            {
+                Dispatcher.DispatchDelayed(TimeSpan.FromMilliseconds(100), () => Attempt(retries - 1));
+                return;
+            }
+            _ = Scroller.ScrollToAsync(tab.ScrollX, tab.ScrollY, false);
+            Dispatcher.DispatchDelayed(TimeSpan.FromMilliseconds(200), () =>
+            {
+                if (restoreSerial == tabScrollRestoreSerial && ReferenceEquals(tab, tabs.ActiveTab))
+                {
+                    tab.ScrollX = Scroller.ScrollX;
+                    tab.ScrollY = Scroller.ScrollY;
+                    view.SetScrollOffset(ZoomGeometry.ToLayout(tab.ScrollX, Density, tab.Zoom), ZoomGeometry.ToLayout(tab.ScrollY, Density, tab.Zoom));
+                    restoringTabScroll = false;
+                }
+            });
+        }
+        Dispatcher.DispatchDelayed(TimeSpan.FromMilliseconds(100), () => Attempt(20));
+    }
+
+    private void NewTab()
+    {
+        var tab = tabs.Create();
+        sessionDirty = true;
+        AttachTab(tab);
+        SelectTab(tab);
+        NewTabSearch.Focus();
+    }
+
+    private void OnNewTab(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Tab.New");
+
+    private void OnZoomMenu(object? sender, EventArgs e) => _ = commands.ExecuteAsync("View.ZoomMenu");
+
+    private void UpdateZoomIndicator() => ZoomIndicator.Text = $"{tabs.ActiveTab.Zoom * 100:0}%";
+
+    private void SetZoom(double value)
+    {
+        if (!ZoomGeometry.Valid(value)) throw new ArgumentOutOfRangeException(nameof(value));
+        var tab = tabs.ActiveTab;
+        var old = tab.Zoom;
+        if (Math.Abs(old - value) < 0.0001) return;
+        var scrollX = restoringTabScroll ? tab.ScrollX : Scroller.ScrollX;
+        var scrollY = restoringTabScroll ? tab.ScrollY : Scroller.ScrollY;
+        tab.Zoom = value;
+        tab.ScrollX = scrollX * value / old;
+        tab.ScrollY = scrollY * value / old;
+        sessionDirty = true;
+        HideImeHost();
+        appliedContentHeight = -1;
+        appliedSurfaceHeight = -1;
+        scrollBarLayoutSeen = null;
+        UpdateZoomIndicator();
+        view.SetScrollOffset(ZoomGeometry.ToLayout(tab.ScrollX, Density, value), ZoomGeometry.ToLayout(tab.ScrollY, Density, value));
+        Surface.InvalidateSurface();
+        RestoreTabScroll(tab);
+    }
+
+    private void ShowZoomMenu()
+    {
+        if (ZoomIndicator.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native) return;
+        var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
+        void Add(string text, string command)
+        {
+            var item = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = text };
+            item.Click += (_, _) => _ = commands.ExecuteAsync(command);
+            menu.Items.Add(item);
+        }
+        Add("Zoom out", "View.ZoomOut");
+        Add($"Reset to 100% (currently {tabs.ActiveTab.Zoom * 100:0}%)", "View.ZoomReset");
+        Add("Zoom in", "View.ZoomIn");
+        menu.ShowAt(native);
+    }
+
+    private void OnTabList(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Tab.ShowList");
+
+    private void ShowTabList()
+    {
+        if (TabListButton.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native) return;
+        var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
+        foreach (var tab in tabs.Tabs)
+        {
+            var title = tab.View.CurrentUri?.ToString() ?? "New tab";
+            var item = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = (tab.IsPinned ? "📌 " : "") + title };
+            item.Click += (_, _) => _ = commands.ExecuteAsync("Tab.Select", tab);
+            menu.Items.Add(item);
+        }
+        menu.ShowAt(native);
+    }
+
+    private void CloseTab(BrowserTab tab)
+    {
+        var active = ReferenceEquals(tab, tabs.ActiveTab);
+        var known = tabs.Tabs.ToHashSet();
+        tabs.Close(tab);
+        sessionDirty = true;
+        foreach (var created in tabs.Tabs.Where(t => !known.Contains(t))) AttachTab(created);
+        if (active) PresentActiveTab();
+        else RenderTabs();
+    }
+
+    private void ReopenTab()
+    {
+        var tab = tabs.Reopen();
+        if (tab is not null)
+        {
+            sessionDirty = true;
+            SelectTab(tab);
+            if (tab.PendingHistory is not null && tab.RestoreTask is null) tab.RestoreTask = RestoreTabAsync(tab);
+        }
+    }
+
+    private void OnNewTabSearch(object? sender, EventArgs e) => _ = commands.ExecuteAsync("NewTab.Search");
+
+    private void OnNewTabSearchChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (!updatingNewTabInput && tabs?.ActiveTab is { } tab) tab.NewTabInput = e.NewTextValue ?? "";
+    }
+
+    private Task SubmitNewTabSearchAsync()
+    {
+        var text = NewTabSearch.Text?.Trim();
+        if (string.IsNullOrEmpty(text)) return Task.CompletedTask;
+        SetAddressText(text);
+        return commands.ExecuteAsync("Nav.SubmitInput");
+    }
+
+    private void UpdateNewTabSurface()
+    {
+        var tab = tabs.ActiveTab;
+        NewTabSurface.IsVisible = tab.IsNewTab;
+        if (tab.IsNewTab)
+        {
+            updatingNewTabInput = true;
+            try { NewTabSearch.Text = tab.NewTabInput; }
+            finally { updatingNewTabInput = false; }
+            _ = RefreshNewTabAsync(tab);
+        }
+        else newTabSerial++;
+    }
+
+    private async Task RefreshNewTabAsync(BrowserTab tab)
+    {
+        var serial = ++newTabSerial;
+        try
+        {
+            var top = await historyStore.TopSitesAsync(8);
+            var recent = await historyStore.SearchAsync("", 12);
+            if (serial != newTabSerial || !ReferenceEquals(tab, tabs.ActiveTab) || !tab.IsNewTab) return;
+            Populate(NewTabTopSites, top);
+            Populate(NewTabRecent, recent.DistinctBy(item => item.Url).Take(8));
+        }
+        catch (Exception ex) { BrowserDebugLog.LogException("new-tab", ex); }
+
+        void Populate(VerticalStackLayout target, IEnumerable<HistoryVisit> visits)
+        {
+            target.Children.Clear();
+            foreach (var visit in visits)
+            {
+                if (!Uri.TryCreate(visit.Url, UriKind.Absolute, out var uri)) continue;
+                var button = new Button { Text = $"{visit.Title}   {visit.Url}", HorizontalOptions = LayoutOptions.Fill };
+                button.Clicked += (_, _) => _ = commands.ExecuteAsync("NewTab.Open", uri);
+                target.Children.Add(button);
+            }
+            if (target.Children.Count == 0) target.Children.Add(new Label { Text = "No sites yet." });
+        }
+    }
+
+    private async Task<bool> KnownHistoryHostAsync(string host)
+    {
+        try { if (await Task.Run(() => bookmarkStore.HasHost(host))) return true; }
+        catch (Exception ex) { BrowserDebugLog.LogException("bookmarks", ex); }
+        try { return await historyStore.HasHostAsync(host); }
+        catch (Exception ex) { BrowserDebugLog.LogException("history", ex); return false; }
+    }
+
+    private void SetAddressText(string text)
+    {
+        CloseSuggestions();
+        updatingAddress = true;
+        try { UrlEntry.Text = text; }
+        finally { updatingAddress = false; }
+    }
+
+    private void OnOmniboxTextChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (updatingAddress || UrlEntry is null || !UrlEntry.IsFocused) return;
+        var text = e.NewTextValue?.Trim() ?? "";
+        if (text.Length == 0) { CloseSuggestions(); return; }
+        BookmarkStar.IsVisible = false;
+        _ = RefreshSuggestionsAsync(text, false);
+    }
+
+    private async Task RefreshSuggestionsAsync(string text, bool includeEmpty)
+    {
+        var serial = ++suggestionSerial;
+        try
+        {
+            await Task.Delay(120);
+            if (serial != suggestionSerial) return;
+            var decision = text.Length == 0 ? null : await omnibox.ClassifyAsync(text);
+            var bookmarks = await Task.Run(() => SearchBookmarks(text));
+            var history = await historyStore.SearchAsync(text, 8);
+            var recent = text.Length == 0 ? await historyStore.GetOmniboxEntriesAsync() : [];
+            if (serial != suggestionSerial || !UrlEntry.IsFocused || (UrlEntry.Text?.Trim() ?? "") != text) return;
+            var oldIndex = selectedSuggestion;
+            var previous = oldIndex >= 0 && oldIndex < omniboxRows.Count ? omniboxRows[oldIndex].Input : null;
+            omniboxRows.Clear();
+            if (decision is not null)
+            {
+                PendingActionLabel.Text = decision.Action == OmniboxAction.Navigate ? "Go to" : "Search";
+                PendingActionLabel.IsVisible = true;
+                omniboxRows.Add(new OmniboxRow($"{PendingActionLabel.Text}: {text}", decision.Target, decision.SuggestSearch, text));
+            }
+            else PendingActionLabel.IsVisible = false;
+            foreach (var entry in recent) omniboxRows.Add(new OmniboxRow($"Recent: {entry}", null, false, entry, true));
+            foreach (var bookmark in bookmarks.Take(8))
+                if (Uri.TryCreate(bookmark.Url, UriKind.Absolute, out var bookmarkedUri))
+                    omniboxRows.Add(new OmniboxRow($"★ {bookmark.Title}   {bookmark.Url}", bookmarkedUri, false, bookmark.Url!));
+            foreach (var visit in history.DistinctBy(h => h.Url))
+                if (!bookmarks.Any(bookmark => bookmark.Url == visit.Url) && Uri.TryCreate(visit.Url, UriKind.Absolute, out var uri))
+                    omniboxRows.Add(new OmniboxRow($"{visit.Title}   {visit.Url}", uri, false, visit.Url));
+            var matching = previous is null ? -1 : omniboxRows.FindIndex(row => row.Input == previous);
+            selectedSuggestion = oldIndex < 0 || omniboxRows.Count == 0 ? -1 : matching >= 0 ? matching : Math.Min(oldIndex, omniboxRows.Count - 1);
+            RenderSuggestions();
+            SuggestionPopup.IsVisible = omniboxRows.Count > 0 && (text.Length > 0 || includeEmpty);
+        }
+        catch (Exception ex) { BrowserDebugLog.LogException("omnibox", ex); }
+    }
+
+    private void RenderSuggestions()
+    {
+        SuggestionRows.Children.Clear();
+        omniboxButtons.Clear();
+        for (var i = 0; i < omniboxRows.Count; i++)
+        {
+            var index = i;
+            var row = new Button { Text = omniboxRows[i].Text, TextColor = Colors.Black,
+                BackgroundColor = Colors.Transparent, HorizontalOptions = LayoutOptions.Fill };
+            row.Clicked += (_, _) => _ = commands.ExecuteAsync("Omnibox.AcceptSuggestion", index);
+            var pointer = new PointerGestureRecognizer();
+            pointer.PointerEntered += (_, _) => { selectedSuggestion = index; UpdateSuggestionSelection(); };
+            row.GestureRecognizers.Add(pointer);
+            omniboxButtons.Add(row);
+            SuggestionRows.Children.Add(row);
+        }
+        UpdateSuggestionSelection();
+    }
+
+    private void UpdateSuggestionSelection()
+    {
+        for (var i = 0; i < omniboxButtons.Count; i++)
+            omniboxButtons[i].BackgroundColor = i == selectedSuggestion ? Color.FromArgb("#D9E8FA") : Colors.Transparent;
+    }
+
+    private void MoveSuggestionSelection(int delta)
+    {
+        if (!SuggestionPopup.IsVisible)
+        {
+            _ = RefreshSuggestionsAsync(UrlEntry.Text?.Trim() ?? "", true);
+            return;
+        }
+        var count = omniboxRows.Count;
+        if (count == 0) return;
+        selectedSuggestion = delta > 0
+            ? (selectedSuggestion + 2) % (count + 1) - 1
+            : (selectedSuggestion + count + 1) % (count + 1) - 1;
+        UpdateSuggestionSelection();
+    }
+
+    private void CloseSuggestions()
+    {
+        suggestionSerial++;
+        if (SuggestionPopup is not null) SuggestionPopup.IsVisible = false;
+        if (PendingActionLabel is not null) PendingActionLabel.IsVisible = false;
+        if (BookmarkStar is not null) UpdateBookmarkStar();
+        selectedSuggestion = -1;
+    }
+
+    private void CancelOmnibox()
+    {
+        if (SuggestionPopup.IsVisible || PendingActionLabel.IsVisible)
+            SetAddressText(view.CurrentUri?.ToString() ?? "");
+        else FocusCanvasForKeys();
+    }
+
+    private async Task AcceptSuggestionAsync(int index)
+    {
+        if (index < 0 || index >= omniboxRows.Count) return;
+        var row = omniboxRows[index];
+        var tab = tabs.ActiveTab;
+        var decision = row.IsRecent ? await omnibox.ClassifyAsync(row.Input) : null;
+        if (!ReferenceEquals(tab, tabs.ActiveTab)) return;
+        var target = decision?.Target ?? row.Target;
+        if (target is null) { SetStatus("Invalid address."); CloseSuggestions(); return; }
+        _ = RecordSubmissionAsync(row.Input);
+        SetAddressText(target.ToString());
+        await NavigateToAsync(target);
+        if ((decision?.SuggestSearch ?? row.SuggestSearch) && ReferenceEquals(tab, tabs.ActiveTab)) SetStatus("Did you mean to search?");
+    }
+
+    private async Task RecordSubmissionAsync(string input)
+    {
+        try { await historyStore.RecordOmniboxEntryAsync(input); }
+        catch (Exception ex) { BrowserDebugLog.LogException("omnibox", ex); }
+    }
+
+    private async Task DeleteSelectedRecentAsync()
+    {
+        if (selectedSuggestion < 0 || selectedSuggestion >= omniboxRows.Count || !omniboxRows[selectedSuggestion].IsRecent) return;
+        try
+        {
+            await historyStore.DeleteOmniboxEntryAsync(omniboxRows[selectedSuggestion].Input);
+            await RefreshSuggestionsAsync(UrlEntry.Text?.Trim() ?? "", true);
+        }
+        catch (Exception ex) { BrowserDebugLog.LogException("omnibox", ex); }
+    }
+
+    private async Task SubmitOmniboxAsync()
+    {
+        if (SuggestionPopup.IsVisible && selectedSuggestion >= 0)
+        {
+            await AcceptSuggestionAsync(selectedSuggestion);
+            return;
+        }
+        var text = UrlEntry.Text?.Trim();
+        if (string.IsNullOrEmpty(text)) return;
+        var tab = tabs.ActiveTab;
+        try
+        {
+            var decision = await omnibox.ClassifyAsync(text);
+            if (!ReferenceEquals(tab, tabs.ActiveTab) || (UrlEntry.Text?.Trim() ?? "") != text) return;
+            if (decision.Target is null) { SetStatus("Invalid address."); CloseSuggestions(); return; }
+            _ = RecordSubmissionAsync(text);
+            SetAddressText(decision.Target.ToString());
+            await NavigateToAsync(decision.Target);
+            if (decision.SuggestSearch && ReferenceEquals(tab, tabs.ActiveTab)) SetStatus("Did you mean to search?");
+        }
+        catch (Exception ex) { SetStatus($"Address error: {ex.Message}"); BrowserDebugLog.LogException("omnibox", ex); }
+    }
+
+    private void AttachOmniboxKeyboard()
+    {
+        UrlEntry.HandlerChanged += (_, _) =>
+        {
+            if (UrlEntry.Handler?.PlatformView is not Microsoft.UI.Xaml.UIElement native) return;
+            native.KeyDown += (sender, e) =>
+            {
+                switch (e.Key)
+                {
+                    case Windows.System.VirtualKey.Down: _ = commands.ExecuteAsync("Omnibox.MoveSelection", 1); e.Handled = true; break;
+                    case Windows.System.VirtualKey.Up: _ = commands.ExecuteAsync("Omnibox.MoveSelection", -1); e.Handled = true; break;
+                    case Windows.System.VirtualKey.Tab when SuggestionPopup.IsVisible: _ = commands.ExecuteAsync("Omnibox.MoveSelection", 1); e.Handled = true; break;
+                    case Windows.System.VirtualKey.Delete when SuggestionPopup.IsVisible && selectedSuggestion >= 0 && selectedSuggestion < omniboxRows.Count && omniboxRows[selectedSuggestion].IsRecent: _ = commands.ExecuteAsync("Omnibox.DeleteRecent"); e.Handled = true; break;
+                    case Windows.System.VirtualKey.Escape: _ = commands.ExecuteAsync("Omnibox.Cancel"); e.Handled = true; break;
+                }
+            };
+        };
     }
 
     // Physical keyboard for form controls: the canvas's native element
@@ -175,6 +958,36 @@ public partial class MainPage : ContentPage
                 element.KeyDown += OnNativeKeyDown;
                 element.CharacterReceived += OnNativeCharacterReceived;
             }
+        };
+    }
+
+    private void AttachShellShortcuts()
+    {
+        HandlerChanged += (_, _) =>
+        {
+            if (Handler?.PlatformView is not Microsoft.UI.Xaml.UIElement element) return;
+            void Bind(Windows.System.VirtualKey key, Windows.System.VirtualKeyModifiers modifiers, string command)
+            {
+                var accelerator = new Microsoft.UI.Xaml.Input.KeyboardAccelerator { Key = key, Modifiers = modifiers };
+                accelerator.Invoked += (sender, args) => { _ = commands.ExecuteAsync(command); args.Handled = true; };
+                element.KeyboardAccelerators.Add(accelerator);
+            }
+            Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control, "Tab.New");
+            Bind(Windows.System.VirtualKey.W, Windows.System.VirtualKeyModifiers.Control, "Tab.Close");
+            Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.ReopenClosed");
+            Bind(Windows.System.VirtualKey.L, Windows.System.VirtualKeyModifiers.Control, "Nav.FocusAddress");
+            Bind(Windows.System.VirtualKey.D, Windows.System.VirtualKeyModifiers.Control, "Bookmark.Add");
+            // Win32 VK_OEM_PLUS / VK_OEM_MINUS are not named in Windows.System.VirtualKey.
+            Bind((Windows.System.VirtualKey)0xBB, Windows.System.VirtualKeyModifiers.Control, "View.ZoomIn");
+            Bind((Windows.System.VirtualKey)0xBB, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "View.ZoomIn");
+            Bind(Windows.System.VirtualKey.Add, Windows.System.VirtualKeyModifiers.Control, "View.ZoomIn");
+            Bind((Windows.System.VirtualKey)0xBD, Windows.System.VirtualKeyModifiers.Control, "View.ZoomOut");
+            Bind(Windows.System.VirtualKey.Subtract, Windows.System.VirtualKeyModifiers.Control, "View.ZoomOut");
+            Bind(Windows.System.VirtualKey.Number0, Windows.System.VirtualKeyModifiers.Control, "View.ZoomReset");
+            Bind(Windows.System.VirtualKey.R, Windows.System.VirtualKeyModifiers.Control, "Nav.Reload");
+            Bind(Windows.System.VirtualKey.F5, Windows.System.VirtualKeyModifiers.None, "Nav.Reload");
+            Bind(Windows.System.VirtualKey.Left, Windows.System.VirtualKeyModifiers.Menu, "Nav.Back");
+            Bind(Windows.System.VirtualKey.Right, Windows.System.VirtualKeyModifiers.Menu, "Nav.Forward");
         };
     }
 
@@ -214,21 +1027,43 @@ public partial class MainPage : ContentPage
     protected override void OnAppearing()
     {
         base.OnAppearing();
+        if (autoLoaded) return;
+        autoLoaded = true;
         // Pump the page's script tasks (timers) while the shell is up; a
         // task that changed the document makes the next paint relayout.
         Dispatcher.StartTimer(TimeSpan.FromMilliseconds(100), () =>
         {
-            try { if ((BrowserPageView.SnapshotPaintEnabled ? view.PumpScriptTasksNonBlocking() : view.PumpScriptTasks()) > 0) Surface.InvalidateSurface(); }
+            try
+            {
+                foreach (var tab in tabs.Tabs)
+                    if ((BrowserPageView.SnapshotPaintEnabled ? tab.View.PumpScriptTasksNonBlocking() : tab.View.PumpScriptTasks()) > 0 && ReferenceEquals(tab, tabs.ActiveTab))
+                        Surface.InvalidateSurface();
+            }
             catch (Exception ex) { BrowserDebugLog.LogException("shell", ex); }
             return true;
         });
-        if (autoLoaded) return;
         Dispatcher.StartTimer(TimeSpan.FromMilliseconds(500), () =>
         {
             if (ActivityDrawer.IsVisible) RefreshActivity();
             return true;
         });
-        autoLoaded = true;
+        Dispatcher.StartTimer(TimeSpan.FromSeconds(2), () =>
+        {
+            if (sessionDirty) { sessionDirty = false; _ = SaveSessionAsync(); }
+            return true;
+        });
+        if (LaunchOptions.Current.Url is null && settings.StartupBehavior == "restore" && sessionStore.Read() is { } saved)
+        {
+            RestoreSession(saved);
+            return;
+        }
+        if (LaunchOptions.Current.Url is null)
+        {
+            SetAddressText("");
+            SetStatus("New tab");
+            UpdateNewTabSurface();
+            return;
+        }
         var text = UrlEntry.Text?.Trim();
         if (!string.IsNullOrEmpty(text) && Uri.TryCreate(text, UriKind.Absolute, out var uri))
         {
@@ -237,8 +1072,91 @@ public partial class MainPage : ContentPage
         }
     }
 
+    private async Task SaveSessionAsync()
+    {
+        SavedTab Capture(BrowserTab tab)
+        {
+            var history = tab.PendingHistory ?? tab.View.CaptureSessionHistory();
+            // Local files must still be explicitly supplied at launch; never
+            // turn a saved session file into authority to read a local file.
+            if (history.Entries.Count == 0 || history.Entries.Any(e =>
+                !Uri.TryCreate(e.Url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))) history = null;
+            return new SavedTab(history, tab.ScrollX, tab.ScrollY, tab.IsPinned, tab.Zoom);
+        }
+        var savedTabs = tabs.Tabs.Select(Capture).ToList();
+        var closedTabs = tabs.ClosedTabs.Take(100).Select(entry => new SavedClosedTab(Capture(entry.Tab), entry.Index)).ToList();
+        var saved = new SavedSession(1, tabs.Tabs.ToList().IndexOf(tabs.ActiveTab), savedTabs, closedTabs);
+        try { await sessionStore.WriteAsync(saved); }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.LogException("session", ex);
+            sessionDirty = true;
+        }
+    }
+
+    private void RestoreSession(SavedSession saved)
+    {
+        var restored = new List<BrowserTab> { tabs.ActiveTab };
+        while (restored.Count < saved.Tabs.Count)
+        {
+            var tab = tabs.Create();
+            AttachTab(tab);
+            restored.Add(tab);
+        }
+        for (var i = 0; i < restored.Count; i++)
+        {
+            var tab = restored[i];
+            var state = saved.Tabs[i];
+            tab.ScrollX = state.ScrollX;
+            tab.ScrollY = state.ScrollY;
+            tab.IsPinned = state.IsPinned;
+            tab.Zoom = state.Zoom;
+            tab.PendingHistory = state.History;
+        }
+        foreach (var closed in (saved.ClosedTabs ?? []).AsEnumerable().Reverse())
+        {
+            var tab = tabs.CreateDetached();
+            AttachTab(tab);
+            tab.ScrollX = closed.Tab.ScrollX;
+            tab.ScrollY = closed.Tab.ScrollY;
+            tab.IsPinned = closed.Tab.IsPinned;
+            tab.Zoom = closed.Tab.Zoom;
+            tab.PendingHistory = closed.Tab.History;
+            tabs.RestoreClosed(tab, closed.Index);
+        }
+        tabs.Select(restored[saved.ActiveTab]);
+        PresentActiveTab();
+        foreach (var tab in restored)
+            if (tab.PendingHistory is not null) tab.RestoreTask = RestoreTabAsync(tab);
+    }
+
+    private async Task RestoreTabAsync(BrowserTab tab)
+    {
+        var history = tab.PendingHistory!;
+        using var cts = new CancellationTokenSource();
+        tab.NavigationCts = cts;
+        tab.Status = "Restoring tab…";
+        if (ReferenceEquals(tab, tabs.ActiveTab)) { SetStatus(tab.Status); BeginProgress(); }
+        try
+        {
+            await Task.Run(() => tab.View.RestoreSessionHistoryAsync(history, cts.Token));
+            tab.PendingHistory = null;
+            tab.LastRecordedUri = tab.View.CurrentUri?.AbsoluteUri;
+            tab.Status = tab.View.CurrentUri?.ToString() ?? "Ready";
+        }
+        catch (OperationCanceledException) { tab.Status = "Restore stopped."; }
+        catch (Exception ex) { tab.Status = $"Restore failed: {ex.Message}"; BrowserDebugLog.LogException("session", ex); }
+        finally
+        {
+            if (ReferenceEquals(tab.NavigationCts, cts)) tab.NavigationCts = null;
+            if (ReferenceEquals(tab, tabs.ActiveTab)) PresentActiveTab();
+            sessionDirty = true;
+        }
+    }
+
     private void SetStatus(string text)
     {
+        tabs.ActiveTab.Status = text;
         StatusLabel.Text = text;
         DebugBridge.Current.StatusText = text;
     }
@@ -252,7 +1170,6 @@ public partial class MainPage : ContentPage
     // no report has arrived for five seconds — the honest state
     // for work that is still running but not reporting.
 
-    private CancellationTokenSource? navigationCts;
     private string progressStage = "";
     private string progressDetail = "";
     private long progressElapsedMs;
@@ -260,9 +1177,9 @@ public partial class MainPage : ContentPage
     private bool progressActive;
     private int minimumProgressGeneration;
 
-    private void BeginProgress()
+    private void BeginProgress(bool resuming = false)
     {
-        minimumProgressGeneration = view.LatestNavigationGeneration + 1;
+        minimumProgressGeneration = view.LatestNavigationGeneration + (resuming ? 0 : 1);
         progressActive = true;
         progressStage = "Connecting";
         progressDetail = "";
@@ -313,7 +1230,7 @@ public partial class MainPage : ContentPage
         // the in-flight fetch and every stage that observes it;
         // beginning a new navigation supersedes it the same way.
         // The displayed page is untouched either way.
-        navigationCts?.Cancel();
+        tabs.ActiveTab.NavigationCts?.Cancel();
     }
 
     private void RefreshActivity()
@@ -414,18 +1331,11 @@ public partial class MainPage : ContentPage
         }
     }
 
-    private void OnGo(object? sender, EventArgs e)
-    {
-        var text = UrlEntry.Text?.Trim();
-        if (string.IsNullOrEmpty(text)) return;
-        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri))
-            uri = new Uri("https://" + text);
-        _ = NavigateToAsync(uri);
-    }
+    private void OnGo(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Nav.SubmitInput");
 
-    private void OnBack(object? sender, EventArgs e) => _ = TraverseAsync(-1);
+    private void OnBack(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Nav.Back");
 
-    private void OnForward(object? sender, EventArgs e) => _ = TraverseAsync(1);
+    private void OnForward(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Nav.Forward");
 
     private async Task TraverseAsync(int delta)
     {
@@ -440,10 +1350,10 @@ public partial class MainPage : ContentPage
     {
         BackButton.IsEnabled = view.SessionHistoryIndex > 0;
         ForwardButton.IsEnabled = view.SessionHistoryIndex < view.SessionHistoryCount - 1;
-        if (view.CurrentUri is { } uri && UrlEntry.Text != uri.ToString()) UrlEntry.Text = uri.ToString();
+        if ((!UrlEntry.IsFocused || !SuggestionPopup.IsVisible) && view.CurrentUri is { } uri && UrlEntry.Text != uri.ToString()) SetAddressText(uri.ToString());
     }
 
-    private void OnReload(object? sender, EventArgs e) => _ = ReloadAsync();
+    private void OnReload(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Nav.Reload");
 
     private async Task ReloadAsync()
     {
@@ -458,6 +1368,26 @@ public partial class MainPage : ContentPage
 
     private async Task NavigateToAsync(Uri uri)
     {
+        var tab = tabs.ActiveTab;
+        if (uri.Scheme.Equals("about", StringComparison.OrdinalIgnoreCase))
+        {
+            SetAddressText(view.CurrentUri?.ToString() ?? "");
+            switch (InternalPageRouter.Resolve(uri))
+            {
+                case InternalPage.Bookmarks: await commands.ExecuteAsync("Bookmark.Manager"); break;
+                case InternalPage.Settings: await commands.ExecuteAsync("Settings.Open"); break;
+                case InternalPage.Downloads: await commands.ExecuteAsync("Downloads.Open"); break;
+                default: SetStatus($"Internal page {uri} is not available yet."); break;
+            }
+            return;
+        }
+        if (tab.RestoreTask is { IsCompleted: false } restore)
+        {
+            tab.NavigationCts?.Cancel();
+            await restore;
+            if (!ReferenceEquals(tab, tabs.ActiveTab)) return;
+        }
+        tab.PendingHistory = null;
         if (uri.IsFile && uri != LaunchOptions.Current.Url)
         {
             SetStatus($"Failed: Local files can only be opened when specified at launch.");
@@ -473,13 +1403,16 @@ public partial class MainPage : ContentPage
 
     private async Task RunPipelineAsync(string status, Func<Rendering.BrowserPageView, CancellationToken, Task<IReadOnlyList<string>>> start, Uri? finalUri)
     {
+        var tab = tabs.ActiveTab;
+        var target = tab.View;
         paintFailed = false;
         HideImeHost();
         SetStatus(status);
-        navigationCts?.Cancel();
+        tab.NavigationCts?.Cancel();
         using var cts = new CancellationTokenSource();
-        navigationCts = cts;
+        tab.NavigationCts = cts;
         BeginProgress();
+        var downloadStarted = false;
         try
         {
             // The pipeline runs OFF the UI thread: fetch, parse,
@@ -490,24 +1423,35 @@ public partial class MainPage : ContentPage
             // built for cross-thread use (its events marshal back
             // here; painting reads published snapshots), so the
             // shell's job is only to start the work and report it.
-            var diagnostics = await Task.Run(async () => await start(view, cts.Token));
-            if (!ReferenceEquals(navigationCts, cts)) return;
-            var scriptDiagnostics = view.ScriptDiagnostics;
-            var notes = diagnostics.Count + view.StyleDiagnostics.Count + view.ImageDiagnostics.Count + scriptDiagnostics.Count;
-            SetStatus(notes > 0 ? $"{view.CurrentUri} — {notes} diagnostic(s)" : $"{view.CurrentUri}");
-            if ((view.CurrentUri ?? finalUri) is { } shownUri)
-                UrlEntry.Text = shownUri.ToString();
+            var diagnostics = await Task.Run(async () => await start(target, cts.Token));
+            if (!ReferenceEquals(tab.NavigationCts, cts)) return;
+            var notes = diagnostics.Count + target.StyleDiagnostics.Count + target.ImageDiagnostics.Count + target.ScriptDiagnostics.Count;
+            tab.Status = notes > 0 ? $"{target.CurrentUri} — {notes} diagnostic(s)" : $"{target.CurrentUri}";
+            if (ReferenceEquals(tab, tabs.ActiveTab))
+            {
+                SetStatus(tab.Status);
+                if ((target.CurrentUri ?? finalUri) is { } shownUri) SetAddressText(shownUri.ToString());
+            }
+        }
+        catch (DownloadStartedException)
+        {
+            if (!ReferenceEquals(tab.NavigationCts, cts)) return;
+            downloadStarted = true;
+            tab.Status = "Download started.";
+            if (ReferenceEquals(tab, tabs.ActiveTab)) { SetStatus(tab.Status); SetAddressText(target.CurrentUri?.ToString() ?? ""); }
         }
         catch (OperationCanceledException)
         {
-            if (!ReferenceEquals(navigationCts, cts)) return;
-            SetStatus("Navigation stopped. The previous page is still shown.");
+            if (!ReferenceEquals(tab.NavigationCts, cts)) return;
+            tab.Status = "Navigation stopped. The previous page is still shown.";
+            if (ReferenceEquals(tab, tabs.ActiveTab)) SetStatus(tab.Status);
             BrowserDebugLog.Log("shell", "navigation cancelled by user or superseded");
         }
         catch (Exception ex)
         {
-            if (!ReferenceEquals(navigationCts, cts)) return;
-            SetStatus($"Failed: {ex.Message}");
+            if (!ReferenceEquals(tab.NavigationCts, cts)) return;
+            tab.Status = $"Failed: {ex.Message}";
+            if (ReferenceEquals(tab, tabs.ActiveTab)) SetStatus(tab.Status);
             BrowserDebugLog.LogException("shell", ex);
         }
         finally
@@ -515,8 +1459,15 @@ public partial class MainPage : ContentPage
             // Only the latest navigation owns the progress row: a
             // superseded navigation settling late must not hide the
             // row its replacement is reporting into.
-            if (ReferenceEquals(navigationCts, cts)) { navigationCts = null; EndProgress(); }
+            if (ReferenceEquals(tab.NavigationCts, cts))
+            {
+                tab.NavigationCts = null;
+                if (ReferenceEquals(tab, tabs.ActiveTab)) EndProgress();
+            }
         }
+        RenderTabs();
+        if (!ReferenceEquals(tab, tabs.ActiveTab)) return;
+        if (downloadStarted) return;
         UpdateHistoryUi();
         appliedContentHeight = -1;
         appliedSurfaceHeight = -1;
@@ -549,10 +1500,13 @@ public partial class MainPage : ContentPage
             // (see the Scrolled handler): paint document coordinates by
             // translating the canvas, and let the painter cull everything
             // outside the band.
-            float scrollYPx = (float)(Scroller.ScrollY * Density);
+            var zoom = tabs.ActiveTab.Zoom;
+            float scrollYPx = (float)ZoomGeometry.ToLayout(Scroller.ScrollY, Density, zoom);
+            e.Surface.Canvas.Scale((float)zoom);
             e.Surface.Canvas.Translate(0, -scrollYPx);
-            var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, e.Info.Width, scrollYPx + e.Info.Height);
-            view.Paint(e.Surface.Canvas, e.Info.Width, visibleRect);
+            var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, (float)(e.Info.Width / zoom), scrollYPx + (float)(e.Info.Height / zoom));
+            var viewportHeight = Scroller.Height > 0 ? ZoomGeometry.ToLayout(Scroller.Height, Density, zoom) : e.Info.Height / zoom;
+            view.Paint(e.Surface.Canvas, e.Info.Width / zoom, visibleRect, viewportHeight);
             paintWatch.Stop();
             if (paintWatch.ElapsedMilliseconds >= 16)
                 BrowserDebugLog.Log("paint", $"paint took {paintWatch.ElapsedMilliseconds}ms surface {e.Info.Width}x{e.Info.Height} clip {clipBounds.Left:F0},{clipBounds.Top:F0}-{clipBounds.Right:F0},{clipBounds.Bottom:F0}");
@@ -566,7 +1520,7 @@ public partial class MainPage : ContentPage
                 if (Scroller.BackgroundColor != mauiBg) Scroller.BackgroundColor = mauiBg;
                 SetStatus($"{view.CurrentUri} — {layout.Fragments.Count} fragments, content height {(int)Math.Ceiling(layout.ContentHeight)}px");
                 BrowserDebugLog.Log("paint", $"surface {e.Info.Width}x{e.Info.Height} dips {Surface.Width:F0}x{Surface.Height:F0} fragments={layout.Fragments.Count} contentHeight={layout.ContentHeight:F1}");
-                var heightDips = Math.Ceiling(layout.ContentHeight / Density);
+                var heightDips = Math.Ceiling(ZoomGeometry.ToDips(layout.ContentHeight, Density, zoom));
                 if (Math.Abs(heightDips - appliedContentHeight) > 1)
                 {
                     BrowserDebugLog.Log("surface", $"host height {appliedContentHeight:F0} -> {heightDips:F0} dips reason=content gen={view.CurrentGeneration} viewport={Scroller.Height:F0}");
@@ -591,7 +1545,8 @@ public partial class MainPage : ContentPage
     {
         var position = e.GetPosition(Surface);
         if (position is null) return;
-        double x = position.Value.X * Density, y = (position.Value.Y + Scroller.ScrollY) * Density;
+        double x = ZoomGeometry.ToLayout(position.Value.X, Density, tabs.ActiveTab.Zoom),
+            y = ZoomGeometry.ToLayout(position.Value.Y + Scroller.ScrollY, Density, tabs.ActiveTab.Zoom);
         if (view.DispatchClick(x, y))
         {
             Surface.InvalidateSurface();
@@ -624,10 +1579,10 @@ public partial class MainPage : ContentPage
             return;
         }
         HideImeHost();
-        if (view.HitTestLink(x, y) is { } link && Uri.TryCreate(link, UriKind.Absolute, out var uri))
+        if (view.HitTestLinkInfo(x, y) is { } link && Uri.TryCreate(link.Url, UriKind.Absolute, out var uri))
         {
-            UrlEntry.Text = link;
-            _ = NavigateToAsync(uri);
+            if (link.Download) _ = commands.ExecuteAsync("Download.Start", (uri, link.SuggestedFileName));
+            else { SetAddressText(link.Url); _ = NavigateToAsync(uri); }
         }
         else Surface.InvalidateSurface();
     }
@@ -650,9 +1605,10 @@ public partial class MainPage : ContentPage
         var control = view.GetControls().FirstOrDefault(c => c.NodeId == id);
         if (control is not { Kind: "TextInput" or "TextArea" } || control.Box is not { } box || control.Disabled) { HideImeHost(); return; }
         imeHostNodeId = id;
-        double x = box.X / Density - Scroller.ScrollX;
-        double y = box.Y / Density - Scroller.ScrollY;
-        double w = Math.Max(40, box.Width / Density), h = Math.Max(24, box.Height / Density);
+        var zoom = tabs.ActiveTab.Zoom;
+        double x = ZoomGeometry.ToDips(box.X, Density, zoom) - Scroller.ScrollX;
+        double y = ZoomGeometry.ToDips(box.Y, Density, zoom) - Scroller.ScrollY;
+        double w = Math.Max(40, ZoomGeometry.ToDips(box.Width, Density, zoom)), h = Math.Max(24, ZoomGeometry.ToDips(box.Height, Density, zoom));
         int caret = control.Caret >= 0 ? control.Caret : control.Value.Length;
         imeSyncing = true;
         if (control.Kind == "TextArea")

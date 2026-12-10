@@ -22,6 +22,11 @@ namespace Nct.Browser.Rendering;
 /// handlers marshal to their own thread and must be cheap.</summary>
 public sealed record NavigationProgressInfo(int Generation, string Stage, string Detail, long ElapsedMs);
 
+/// <summary>Serializable navigation entries for a single browsing context.</summary>
+public sealed record SessionHistoryItem(string Url, string? StateJson);
+public sealed record SessionHistorySnapshot(IReadOnlyList<SessionHistoryItem> Entries, int Index);
+public sealed record LinkHit(string Url, bool Download, string? SuggestedFileName);
+
 /// <summary>
 /// The page-view a shell hosts. It owns the sequence of PageContexts: each
 /// navigation builds its page inside a fresh context (fetch → import →
@@ -49,6 +54,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// localStorage store, by contrast, belongs to the fetcher and
     /// outlives any one view.</summary>
     private readonly WebStorage sessionStorageStore = new();
+
+    /// <summary>Clears this tab's in-memory session storage.</summary>
+    public void ClearSessionStorage() => sessionStorageStore.ClearAll();
+    public void ClearSessionStorage(string origin) => sessionStorageStore.ClearOrigin(origin);
+    public int SessionStorageCount(string origin) => sessionStorageStore.Count(origin);
     private readonly PageCapabilities pageCapabilities;
     private readonly HarfBuzzTextMeasurer measurer = new();
     private readonly IcuBidiResolver? bidiResolver = IcuBidiResolver.IsAvailable ? new IcuBidiResolver() : null;
@@ -121,6 +131,42 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     public int SessionHistoryIndex { get { lock (gate) return sessionIndex; } }
     public int SessionHistoryCount { get { lock (gate) return sessionHistory.Count; } }
+
+    public SessionHistorySnapshot CaptureSessionHistory()
+    {
+        lock (gate)
+            return new SessionHistorySnapshot(sessionHistory.Select(e => new SessionHistoryItem(e.Url.AbsoluteUri, e.StateJson)).ToArray(), sessionIndex);
+    }
+
+    /// <summary>Restores a snapshot into a fresh view and loads its current entry.</summary>
+    public async Task RestoreSessionHistoryAsync(SessionHistorySnapshot snapshot, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (snapshot.Entries is null || snapshot.Entries.Count == 0 || snapshot.Index < 0 || snapshot.Index >= snapshot.Entries.Count)
+            throw new ArgumentException("A session snapshot must have a current entry.", nameof(snapshot));
+        var entries = snapshot.Entries.Select(item => new SessionHistoryEntry
+        {
+            Url = new Uri(item.Url, UriKind.Absolute), StateJson = item.StateJson, Generation = -1
+        }).ToArray();
+        lock (gate)
+        {
+            if (current is not null || building is not null || sessionHistory.Count != 0)
+                throw new InvalidOperationException("Session history can only be restored into a fresh view.");
+            sessionHistory.AddRange(entries);
+            pendingHistoryRestore = snapshot.Index;
+            pendingRestoreSerial = publishSerial + 1;
+        }
+        try { await NavigateAsync(entries[snapshot.Index].Url, cancellationToken); }
+        catch
+        {
+            lock (gate)
+            {
+                if (current is null) { sessionHistory.Clear(); sessionIndex = -1; }
+                pendingHistoryRestore = -1;
+            }
+            throw;
+        }
+    }
 
     /// <summary>The view's work scheduler (page work programme,
     /// pilot: image fetch and decode). One per view, so its total
@@ -556,6 +602,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             Stage(context, "scripts");
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
+        }
+        catch (DownloadStartedException)
+        {
+            lock (context.TraceStages) foreach (var pending in context.TraceStages.Values) context.Trace.End(pending);
+            context.Trace.End(context.TraceRoot);
+            AbandonContext(context);
+            throw;
         }
         catch (Exception ex)
         {
@@ -3301,7 +3354,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var navigation = view.NavigateScriptInitiatedAsync(context, target);
             _ = navigation.ContinueWith(t =>
             {
-                if (t.Exception is { } ex) BrowserDebugLog.Log("location", $"navigation to {target} failed: {ex.GetBaseException().Message}");
+                if (t.Exception is { } ex && ex.GetBaseException() is not DownloadStartedException) BrowserDebugLog.Log("location", $"navigation to {target} failed: {ex.GetBaseException().Message}");
             }, TaskContinuationOptions.OnlyOnFaulted);
         }
     }
@@ -4589,7 +4642,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         SKColor Background,
         IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps);
 
-    public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
+    public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, double viewportHeight = 768)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         // Painting walks the document (transform composition, child
@@ -4602,11 +4655,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (!Monitor.TryEnter(sync, 0))
                 {
                     WheelTrace.Log($"paint dispatch: gate busy at entry, snapshot path (gen={current?.Generation})");
-                    PaintSnapshot(canvas, viewportWidth, visibleRect);
+                    PaintSnapshot(canvas, viewportWidth, visibleRect, viewportHeight);
                     return;
                 }
                 WheelTrace.Log($"paint dispatch: gate acquired at entry (gen={current?.Generation})");
-                try { PaintCore(canvas, viewportWidth, visibleRect); }
+                try { PaintCore(canvas, viewportWidth, visibleRect, viewportHeight: viewportHeight); }
                 finally { Monitor.Exit(sync); }
                 return;
             }
@@ -4617,15 +4670,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var waited = waitWatch.ElapsedMilliseconds;
                     var coreWatch = System.Diagnostics.Stopwatch.StartNew();
-                    PaintCore(canvas, viewportWidth, visibleRect);
+                    PaintCore(canvas, viewportWidth, visibleRect, viewportHeight: viewportHeight);
                     WheelTrace.Log($"paint gateWait={waited}ms core={coreWatch.ElapsedMilliseconds}ms width={viewportWidth:F0}");
                 }
                 return;
             }
-            lock (sync) { PaintCore(canvas, viewportWidth, visibleRect); }
+            lock (sync) { PaintCore(canvas, viewportWidth, visibleRect, viewportHeight: viewportHeight); }
             return;
         }
-        PaintCore(canvas, viewportWidth, visibleRect);
+        PaintCore(canvas, viewportWidth, visibleRect, viewportHeight: viewportHeight);
     }
 
     /// <summary>Gate-free paint of the committed state. Reads only the
@@ -4637,7 +4690,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// selection highlight are skipped for the frame (they walk the
     /// live document); the next gated paint repaints everything and is
     /// the recovery rendering.</summary>
-    private void PaintSnapshot(SKCanvas canvas, double viewportWidth, SKRect? visibleRect)
+    private void PaintSnapshot(SKCanvas canvas, double viewportWidth, SKRect? visibleRect, double viewportHeight)
     {
         var context = current;
         WheelTrace.Log($"snapshot paint attempt gen={context?.Generation} committed={context?.CommittedLayout is not null}");
@@ -4647,7 +4700,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         WheelTrace.Log($"snapshot paint gen={context.Generation}");
         var state = new SnapshotPaintState(context, layout, styles, context.CommittedTransforms,
             context.CommittedBackground, context.CommittedLegendGaps);
-        PaintCore(canvas, viewportWidth, visibleRect, state);
+        PaintCore(canvas, viewportWidth, visibleRect, state, viewportHeight);
     }
 
     private ControlPaintInfo? ControlPaintFor(PageContext context, string nodeId, LayoutResult paintedLayout, SnapshotPaintState? snapshot)
@@ -4666,37 +4719,37 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// (The blocking point is Relayout's gate acquisition, not Paint's
     /// entry: a first paint can enter while the engine does not exist
     /// yet and only meet the gate here.)</summary>
-    private bool TryPaintRelayout(double viewportWidth, out LayoutResult? layout)
+    private bool TryPaintRelayout(double viewportWidth, double viewportHeight, out LayoutResult? layout)
     {
         layout = null;
         if (current?.JsEngine?.SyncRoot is { } sync)
         {
             if (!Monitor.TryEnter(sync, 0)) { WheelTrace.Log("paint relayout: gate busy, snapshot fallback"); return false; }
             WheelTrace.Log("paint relayout: gate acquired");
-            try { layout = RelayoutCore(viewportWidth); }
+            try { layout = RelayoutCore(viewportWidth, viewportHeight); }
             finally { Monitor.Exit(sync); }
             return true;
         }
         WheelTrace.Log("paint relayout: no engine yet, ungated layout");
-        layout = RelayoutCore(viewportWidth, 768, ungated: true);
+        layout = RelayoutCore(viewportWidth, viewportHeight, ungated: true);
         return true;
     }
 
-    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, SnapshotPaintState? snapshot = null)
+    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, SnapshotPaintState? snapshot = null, double viewportHeight = 768)
     {
         if (snapshot is not null && !ReferenceEquals(current, snapshot.Context)) return;
         LayoutResult? laidOut;
         if (snapshot is not null) laidOut = snapshot.Layout;
         else if (SnapshotPaintEnabled)
         {
-            if (!TryPaintRelayout(viewportWidth, out var tryLayout))
+            if (!TryPaintRelayout(viewportWidth, viewportHeight, out var tryLayout))
             {
-                PaintSnapshot(canvas, viewportWidth, visibleRect);
+                PaintSnapshot(canvas, viewportWidth, visibleRect, viewportHeight);
                 return;
             }
             laidOut = tryLayout;
         }
-        else laidOut = Relayout(viewportWidth);
+        else laidOut = Relayout(viewportWidth, viewportHeight);
         if (laidOut is not null && current is { } context && (snapshot?.Styles ?? context.Styles) is { } styles)
         {
             WheelTrace.Log($"paintcore layout ready gen={context.Generation} fragments={laidOut.Fragments.Count}");
@@ -4756,7 +4809,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     /// <summary>If the point hits a fragment whose node is inside an anchor with
     /// an href, returns the absolute target URI; otherwise null.</summary>
-    public string? HitTestLink(double x, double y)
+    public string? HitTestLink(double x, double y) => HitTestLinkInfo(x, y)?.Url;
+
+    public LinkHit? HitTestLinkInfo(double x, double y)
     {
         var context = current;
         if (context?.Layout is not { } layout || context.Document is not { } document) return null;
@@ -4769,7 +4824,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (node2.Kind == BrowserNodeKind.Element
                 && string.Equals(node2.Name, "a", StringComparison.OrdinalIgnoreCase)
                 && node2.GetAttribute("href") is { Length: > 0 } href)
-                return context.Uri is null ? href : new Uri(context.Uri, href).ToString();
+            {
+                var download = node2.GetAttribute("download");
+                return new LinkHit(context.Uri is null ? href : new Uri(context.Uri, href).ToString(), download is not null,
+                    string.IsNullOrWhiteSpace(download) ? null : download);
+            }
         }
         return null;
     }

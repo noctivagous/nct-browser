@@ -8,5 +8,22 @@
   <ItemGroup>
     <ProjectReference Include="..\Nct.Browser.Core\Nct.Browser.Core.csproj" />
     <ProjectReference Include="..\Nct.Browser.Rendering\Nct.Browser.Rendering.csproj" />
+    <Compile Include="..\Nct.Browser.App\Shell\SessionStore.cs" Link="Shell\SessionStore.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\TabManager.cs" Link="Shell\TabManager.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\ZoomGeometry.cs" Link="Shell\ZoomGeometry.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\CommandRegistry.cs" Link="Shell\CommandRegistry.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\ProfileStore.cs" Link="Shell\ProfileStore.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\HistoryStore.cs" Link="Shell\HistoryStore.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\Omnibox.cs" Link="Shell\Omnibox.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\SettingsStore.cs" Link="Shell\SettingsStore.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\BookmarkStore.cs" Link="Shell\BookmarkStore.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\InternalPageRouter.cs" Link="Shell\InternalPageRouter.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\DownloadStore.cs" Link="Shell\DownloadStore.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\DownloadManager.cs" Link="Shell\DownloadManager.cs" />
+    <EmbeddedResource Include="..\Nct.Browser.App\Shell\iana-tlds.txt" LogicalName="Nct.Browser.App.iana-tlds.txt" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.0" />
+    <PackageReference Include="SQLitePCLRaw.bundle_winsqlite3" Version="2.1.11" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.IO.Compression;
 using System.Threading;
 using Nct.Browser.Core.Network;
 using Nct.Browser.Core.Resources;
@@ -29,6 +30,12 @@ public sealed record FetchedPage(Uri FinalUri, int StatusCode, string? ContentTy
 /// filters cross-site hops against the page initiator).</summary>
 public enum ScriptCredentials { Omit, SameOrigin, Include }
 
+/// <summary>The navigation response was handed to the shell's download manager.</summary>
+public sealed class DownloadStartedException(Uri uri) : Exception($"Download started: {uri}")
+{
+    public Uri Uri { get; } = uri;
+}
+
 /// <summary>One script fetch() request for the script transport:
 /// the target, method, author headers (Content-Type travels
 /// separately as the body's), the body bytes, the credentials mode
@@ -43,6 +50,11 @@ public class PageFetcher : IResourceFetcher
     private readonly HttpClient client;
     private readonly HttpClient? checkedClient;
     private readonly HttpClient? checkedNoCookiesClient;
+    private readonly HttpClient downloadClient;
+    private readonly bool rawNavigationTransport;
+
+    /// <summary>When set, receives a successful attachment response and owns it if it returns true.</summary>
+    public Func<Uri, HttpResponseMessage, bool, bool>? NavigationDownload { get; set; }
 
     /// <summary>The session's cookie store. The default constructor wires
     /// it into both HTTP handlers, so stored cookies are sent and
@@ -64,10 +76,18 @@ public class PageFetcher : IResourceFetcher
     /// already presents.</summary>
     public const string UserAgentString = "NctBrowser/0.1";
 
-    public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); checkedNoCookiesClient = CreateCheckedClient(null); }
-    public PageFetcher(HttpClient client) => this.client = client;
+    public PageFetcher() { client = CreateClient(true, Cookies); checkedClient = CreateCheckedClient(Cookies); checkedNoCookiesClient = CreateCheckedClient(null); downloadClient = CreateDownloadClient(Cookies); rawNavigationTransport = true; }
+    public PageFetcher(HttpClient client) { this.client = client; downloadClient = client; }
+    /// <summary>For an injected client, declare raw responses only when it does not auto-decompress.</summary>
+    public PageFetcher(HttpClient client, bool rawResponses) : this(client) => rawNavigationTransport = rawResponses;
     /// <summary>The checked client must use a handler with automatic redirects disabled.</summary>
-    public PageFetcher(HttpClient client, HttpClient checkedClient) { this.client = client; this.checkedClient = checkedClient; }
+    public PageFetcher(HttpClient client, HttpClient checkedClient) { this.client = client; this.checkedClient = checkedClient; downloadClient = client; }
+    private static HttpClient CreateDownloadClient(CookieJar cookies)
+    {
+        var result = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None, AllowAutoRedirect = true, CookieContainer = cookies.Container, UseCookies = true });
+        result.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgentString);
+        return result;
+    }
     private static HttpClient CreateClient(bool allowRedirect, CookieJar cookies)
     {
         var client = new HttpClient(new SocketsHttpHandler { AutomaticDecompression = System.Net.DecompressionMethods.All, AllowAutoRedirect = allowRedirect, CookieContainer = cookies.Container, UseCookies = true });
@@ -216,23 +236,36 @@ public class PageFetcher : IResourceFetcher
                 request.Content = new ByteArrayContent(body);
                 if (contentType is not null) request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(contentType);
             }
-            using var response = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            StoreResponseCookies(current, response);
-            int status = (int)response.StatusCode;
-            if (status is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
+            var response = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            var transferred = false;
+            try
             {
-                if (redirects >= 20) throw new HttpRequestException("Too many redirects.");
-                current = new Uri(current, location);
-                if ((status is 301 or 302 && method.Equals("POST", StringComparison.OrdinalIgnoreCase)) || (status == 303 && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)))
+                StoreResponseCookies(current, response);
+                int status = (int)response.StatusCode;
+                if (status is 301 or 302 or 303 or 307 or 308 && response.Headers.Location is { } location)
                 {
-                    method = "GET";
-                    body = null;
-                    contentType = null;
+                    if (redirects >= 20) throw new HttpRequestException("Too many redirects.");
+                    current = new Uri(current, location);
+                    if ((status is 301 or 302 && method.Equals("POST", StringComparison.OrdinalIgnoreCase)) || (status == 303 && !method.Equals("HEAD", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        method = "GET";
+                        body = null;
+                        contentType = null;
+                    }
+                    continue;
                 }
-                continue;
+                // Only top-level checked navigations can become downloads. Subresources
+                // and script fetches keep their ordinary checked-response semantics.
+                if (cookieKind == CookieJar.RequestKind.TopLevel && response.IsSuccessStatusCode && IsAttachment(response) &&
+                    NavigationDownload is { } handle && handle(current, response, false))
+                {
+                    transferred = true;
+                    throw new DownloadStartedException(current);
+                }
+                var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+                return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
             }
-            var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-            return new(current, status, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
+            finally { if (!transferred) response.Dispose(); }
         }
     }
 
@@ -365,9 +398,73 @@ public class PageFetcher : IResourceFetcher
     public virtual async Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(uri);
-        using var response = await client.GetAsync(uri, HttpCompletionOption.ResponseContentRead, cancellationToken);
-        var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        return new(response.RequestMessage?.RequestUri ?? uri, (int)response.StatusCode, response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = CollectHeaders(response), StatusText = response.ReasonPhrase ?? "" };
+        // With a download handler, retain the encoded representation until the
+        // response is classified. Identity requests make byte-range resume safe.
+        var raw = NavigationDownload is not null && rawNavigationTransport;
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        if (raw) request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
+        var response = await (raw ? downloadClient : client).SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        var transferred = false;
+        try
+        {
+            var finalUri = response.RequestMessage?.RequestUri ?? uri;
+            var mediaType = response.Content.Headers.ContentType?.MediaType;
+            if (response.IsSuccessStatusCode && IsAttachment(response) && NavigationDownload is { } handle && handle(finalUri, response, raw))
+            {
+                transferred = true;
+                throw new DownloadStartedException(finalUri);
+            }
+            var (bytes, decoded) = raw ? await ReadDecodedContentAsync(response, cancellationToken) : (await response.Content.ReadAsByteArrayAsync(cancellationToken), false);
+            var headers = CollectHeaders(response);
+            if (decoded) headers = headers.Where(h => !h.Key.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase) && !h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)).ToArray();
+            return new(finalUri, (int)response.StatusCode, mediaType, response.Content.Headers.ContentType?.CharSet, bytes) { Headers = headers, StatusText = response.ReasonPhrase ?? "" };
+        }
+        finally { if (!transferred) response.Dispose(); }
+    }
+
+    private static bool IsAttachment(HttpResponseMessage response) =>
+        string.Equals(response.Content.Headers.ContentDisposition?.DispositionType, "attachment", StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(response.Content.Headers.ContentType?.MediaType, "application/octet-stream", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task<(byte[] Bytes, bool Decoded)> ReadDecodedContentAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        var encodings = response.Content.Headers.ContentEncoding.Where(e => !e.Equals("identity", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (encodings.Length == 0 || encodings.Any(e => !IsSupportedContentEncoding(e)))
+            return (await response.Content.ReadAsByteArrayAsync(cancellationToken), false);
+        await using var raw = await response.Content.ReadAsStreamAsync(cancellationToken);
+        Stream decoded = raw;
+        foreach (var encoding in encodings.Reverse()) decoded = WrapContentDecoder(decoded, encoding);
+        await using (decoded)
+        {
+            using var buffer = new MemoryStream();
+            await decoded.CopyToAsync(buffer, cancellationToken);
+            return (buffer.ToArray(), true);
+        }
+    }
+
+    public static bool IsSupportedContentEncoding(string encoding) => encoding.Equals("gzip", StringComparison.OrdinalIgnoreCase) ||
+        encoding.Equals("deflate", StringComparison.OrdinalIgnoreCase) || encoding.Equals("br", StringComparison.OrdinalIgnoreCase);
+
+    public static Stream WrapContentDecoder(Stream source, string encoding) => encoding.ToLowerInvariant() switch
+    {
+        "gzip" => new GZipStream(source, CompressionMode.Decompress),
+        "deflate" => new ZLibStream(source, CompressionMode.Decompress),
+        "br" => new BrotliStream(source, CompressionMode.Decompress),
+        _ => throw new NotSupportedException($"Unsupported content encoding: {encoding}")
+    };
+
+    /// <summary>Opens a user-initiated download response. Caller owns the response.</summary>
+    public virtual async Task<HttpResponseMessage> OpenDownloadAsync(Uri uri, long? offset = null, string? validator = null, CancellationToken cancellationToken = default)
+    {
+        if (uri.Scheme is not ("http" or "https")) throw new NotSupportedException("Downloads require HTTP or HTTPS.");
+        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+        request.Headers.TryAddWithoutValidation("Accept-Encoding", "identity");
+        if (offset is > 0)
+        {
+            request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, null);
+            if (!string.IsNullOrEmpty(validator)) request.Headers.TryAddWithoutValidation("If-Range", validator);
+        }
+        return await downloadClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
     }
 
     /// <summary>Fetches with an explicit method and body — form

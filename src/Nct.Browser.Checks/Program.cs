@@ -13,6 +13,7 @@ using Nct.Browser.Core.Network;
 using Nct.Browser.Core.Scheduling;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
+using Nct.Browser.App.Shell;
 
 // Deterministic overlapping-navigation checks for the PageContext boundary.
 // A fake fetcher with TaskCompletionSource gates holds individual stages
@@ -42,10 +43,306 @@ static async Task<bool> ThrowsAsync<TException>(Task task) where TException : Ex
     catch (TException) { return true; }
 }
 
+static async Task<DownloadRecord> WaitForDownloadAsync(DownloadManager manager, Guid id, DownloadState state)
+{
+    var completion = new TaskCompletionSource<DownloadRecord>(TaskCreationOptions.RunContinuationsAsynchronously);
+    void Observe(DownloadRecord record) { if (record.Id == id && record.State == state) completion.TrySetResult(record); }
+    manager.Changed += Observe;
+    try
+    {
+        var current = manager.Records.FirstOrDefault(record => record.Id == id);
+        if (current is not null) Observe(current);
+        return await completion.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+    finally { manager.Changed -= Observe; }
+}
+
 static string PageText(BrowserPageView view) =>
     view.Document is { } document
         ? string.Concat(document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Text).Select(n => n.Text))
         : "";
+
+var shellCommands = new CommandRegistry();
+var invoked = false;
+shellCommands.Register("test", () => { invoked = true; return Task.CompletedTask; });
+await shellCommands.ExecuteAsync("test");
+Check(invoked, "shell command registry dispatches named commands");
+var receivedCommandValue = 0;
+shellCommands.Register<int>("test.argument", value => { receivedCommandValue = value; return Task.CompletedTask; });
+await shellCommands.ExecuteAsync("test.argument", 42);
+Check(receivedCommandValue == 42, "shell command registry passes typed action context");
+Check(ZoomGeometry.Step(1, 1) == 1.1 && ZoomGeometry.Step(1, -1) == 0.9 && ZoomGeometry.Step(5, 1) == 5 && ZoomGeometry.Step(0.25, -1) == 0.25,
+    "zoom steps stay within the supported range");
+Check(Math.Abs(ZoomGeometry.ToDips(ZoomGeometry.ToLayout(120, 1.5, 1.25), 1.5, 1.25) - 120) < 0.0001,
+    "zoom converts screen and renderer coordinates consistently");
+Check(InternalPageRouter.Resolve(new Uri("about:bookmarks")) == InternalPage.Bookmarks && InternalPageRouter.Resolve(new Uri("https://example.test/about:bookmarks")) is null,
+    "internal page router recognizes shell pages without intercepting web URLs");
+var shellTabs = new TabManager();
+var firstShellTab = shellTabs.ActiveTab;
+var secondShellTab = shellTabs.Create();
+shellTabs.Select(secondShellTab);
+shellTabs.Close(secondShellTab);
+Check(ReferenceEquals(shellTabs.ActiveTab, firstShellTab) && shellTabs.Tabs.Count == 1, "closing active tab selects a surviving tab");
+Check(ReferenceEquals(shellTabs.Reopen(), secondShellTab) && shellTabs.Tabs.Count == 2, "reopening restores the closed tab");
+var thirdShellTab = shellTabs.Create();
+shellTabs.SetPinned(secondShellTab, true);
+Check(ReferenceEquals(shellTabs.Tabs[0], secondShellTab) && secondShellTab.IsPinned, "pinning moves the tab to the pinned partition");
+Check(!shellTabs.Move(firstShellTab, secondShellTab, false), "reordering cannot cross the pinned partition");
+Check(shellTabs.Move(thirdShellTab, firstShellTab, false) && ReferenceEquals(shellTabs.Tabs[1], thirdShellTab), "tabs can be reordered within a partition");
+shellTabs.Close(secondShellTab);
+Check(ReferenceEquals(shellTabs.Reopen(), secondShellTab) && ReferenceEquals(shellTabs.Tabs[0], secondShellTab), "reopening preserves the pinned partition");
+firstShellTab.View.Dispose();
+secondShellTab.View.Dispose();
+thirdShellTab.View.Dispose();
+
+var shellTestDirectory = Path.Combine(Path.GetTempPath(), "nct-session-check-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(shellTestDirectory);
+try
+{
+    var sessionPath = Path.Combine(shellTestDirectory, "session.json");
+    var shellStore = new SessionStore(sessionPath);
+    var savedHistory = new SessionHistorySnapshot([new SessionHistoryItem("https://example.test/", null)], 0);
+    await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 10, 20, true, 1.5)], [new SavedClosedTab(new SavedTab(savedHistory, 0, 0), 0)]));
+    var loadedSession = shellStore.Read();
+    Check(loadedSession?.Tabs[0].ScrollY == 20 && loadedSession.Tabs[0].IsPinned && loadedSession.Tabs[0].Zoom == 1.5 && loadedSession.ClosedTabs?.Count == 1, "session store round-trips tabs, pins, zoom, scroll and closed stack");
+    await File.WriteAllTextAsync(sessionPath, "{\"Version\":1,\"ActiveTab\":0,\"Tabs\":[{\"History\":null,\"ScrollX\":0,\"ScrollY\":0}]}");
+    Check(shellStore.Read()?.Tabs[0].Zoom == 1, "older sessions default to 100 percent zoom");
+    await File.WriteAllTextAsync(sessionPath, "{\"Version\":1,\"ActiveTab\":0,\"Tabs\":[{\"History\":null,\"ScrollX\":0,\"ScrollY\":0,\"Zoom\":0}]}");
+    Check(shellStore.Read() is null, "invalid persisted zoom is rejected before coordinate conversion");
+    await File.WriteAllTextAsync(sessionPath, "{broken");
+    Check(shellStore.Read() is null, "session store ignores corrupted JSON");
+    await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(new SessionHistorySnapshot([new SessionHistoryItem("file:///secret", null)], 0), 0, 0)]));
+    Check(shellStore.Read() is null, "session restore cannot authorize local file access");
+    var history = new HistoryStore(new ProfileStore(Path.Combine(shellTestDirectory, "profile")));
+    var before = DateTimeOffset.UtcNow.AddSeconds(-1);
+    await history.RecordAsync(new HistoryVisit("https://example.test/one", "First page", before));
+    await history.RecordAsync(new HistoryVisit("https://example.test/two", "Second page", before.AddMilliseconds(100)));
+    await history.RecordAsync(new HistoryVisit("https://intranet/", "Intranet", before.AddMilliseconds(200)));
+    await history.RecordAsync(new HistoryVisit("file:///secret", "Local", before));
+    var matches = await history.SearchAsync("PAGE");
+    Check(matches.Count == 2 && matches[0].Title == "Second page", "SQLite history searches case-insensitively in visit order");
+    var topSites = await history.TopSitesAsync();
+    Check(topSites.Count == 2 && topSites[0].Url == "https://example.test/two", "top sites rank hosts by visit count and retain the latest page");
+    Check((await history.SearchAsync("%_")).Count == 0, "SQLite history treats search punctuation literally");
+    Check(await history.HasHostAsync("INTRANET") && !await history.HasHostAsync("tranet"), "history host lookup requires an exact host");
+    var settings = new SettingsStore(new ProfileStore(Path.Combine(shellTestDirectory, "profile")));
+    await File.WriteAllTextAsync(new ProfileStore(Path.Combine(shellTestDirectory, "profile")).SettingsPath, "{\"SearchUrlTemplate\":\"https://search.example/?q={query}\"}");
+    Check(settings.Read().StartupBehavior == "restore" && settings.Read().Appearance == "system", "older settings files receive new defaults");
+    settings.Write(new BrowserSettings("https://search.example/?q={query}"));
+    var omnibox = new Omnibox(settings.Read(), history.HasHostAsync);
+    var searchDecision = await omnibox.ClassifyAsync("hello world");
+    Check(searchDecision.Action == OmniboxAction.Search && searchDecision.Target?.Query == "?q=hello%20world", "omnibox searches spaced input with the configured search engine");
+    Check((await omnibox.ClassifyAsync("example.com/path")).Action == OmniboxAction.Navigate, "omnibox navigates known IANA TLD hosts");
+    Check((await omnibox.ClassifyAsync("localhost:5173")).Target?.Port == 5173, "omnibox navigates localhost with a port");
+    Check((await omnibox.ClassifyAsync("127.0.0.1:8000")).Target?.Port == 8000, "omnibox navigates IP addresses");
+    var historyDecision = await omnibox.ClassifyAsync("intranet");
+    Check(historyDecision.Action == OmniboxAction.Navigate && historyDecision.SuggestSearch, "omnibox recognizes an exact single-word history host");
+    Check((await omnibox.ClassifyAsync("unseenword")).Action == OmniboxAction.Search, "omnibox searches an unknown single word");
+    Check((await omnibox.ClassifyAsync("site: example.com")).Action == OmniboxAction.Search, "omnibox treats reserved prefixes as searches");
+    Check((await omnibox.ClassifyAsync("https://example.test/")).Action == OmniboxAction.Navigate, "omnibox navigates explicit schemes");
+    var configured = new BrowserSettings("https://other.example/?q={query}", "new-tab", "dark", shellTestDirectory);
+    settings.Write(configured);
+    Check(settings.Read() == configured, "settings persist search, startup, appearance and download folder");
+    omnibox.UpdateSettings(configured);
+    Check((await omnibox.ClassifyAsync("search text")).Target?.Host == "other.example", "changing settings updates the search destination");
+    try { settings.Write(configured with { Appearance = "unknown" }); throw new Exception("invalid settings accepted"); }
+    catch (ArgumentException) { }
+    Check(settings.Read() == configured, "invalid settings leave the existing file unchanged");
+    var storagePath = Path.Combine(shellTestDirectory, "storage", "storage.json");
+    var clearStorage = new WebStorage(storagePath);
+    clearStorage.SetItem("https://first.test", "x", "1");
+    clearStorage.SetItem("https://second.test", "y", "2");
+    var mutations = 0;
+    clearStorage.Mutated += _ => mutations++;
+    Check(clearStorage.ClearAll() && mutations == 2 && new WebStorage(storagePath).Count("https://first.test") == 0 &&
+        new WebStorage(storagePath).Count("https://second.test") == 0, "clearing web storage persists all origins and notifies documents");
+    var clearJar = new CookieJar();
+    var cookieUri = new Uri("https://example.test/");
+    clearJar.SetCookies(cookieUri, "secret=1; HttpOnly; Path=/");
+    clearJar.SetCookies(cookieUri, "visible=2; Path=/");
+    clearJar.ClearAll();
+    Check(clearJar.GetCookieHeader(cookieUri) == "", "clearing cookies removes HttpOnly and ordinary cookies");
+    var siteJar = new CookieJar();
+    var parentSite = new Uri("https://example.test/");
+    var childSite = new Uri("https://sub.example.test/");
+    var unrelatedSite = new Uri("https://unrelated.test/");
+    siteJar.SetCookies(parentSite, "parentonly=1; Path=/");
+    siteJar.SetCookies(parentSite, "shared=1; Domain=example.test; Path=/");
+    siteJar.SetCookies(childSite, "child=1; Path=/private; Secure; HttpOnly");
+    siteJar.SetCookies(unrelatedSite, "unrelated=1; Path=/");
+    Check(siteJar.CountForHost(childSite) == 2, "site cookie count includes domain and path-specific cookies without parent host-only cookies");
+    siteJar.ClearForHost(childSite);
+    Check(siteJar.GetCookieHeader(parentSite).Contains("parentonly=1") && !siteJar.GetCookieHeader(parentSite).Contains("shared=1") &&
+        siteJar.GetCookieHeader(new Uri("https://sub.example.test/private")).Length == 0 && siteJar.GetCookieHeader(unrelatedSite).Contains("unrelated=1"),
+        "clearing a site's cookies preserves unrelated and parent host-only cookies");
+    clearStorage.SetItem("https://first.test", "x", "1");
+    clearStorage.SetItem("https://second.test", "y", "2");
+    Check(clearStorage.ClearOrigin("https://first.test") && new WebStorage(storagePath).Count("https://first.test") == 0 &&
+        new WebStorage(storagePath).Count("https://second.test") == 1, "per-origin web storage clearing persists without clearing other origins");
+    await history.RecordOmniboxEntryAsync("first search");
+    await history.RecordOmniboxEntryAsync("second search");
+    await history.RecordOmniboxEntryAsync("first search");
+    Check((await history.GetOmniboxEntriesAsync()).SequenceEqual(["first search", "second search"]), "omnibox entries are deduplicated and ordered by last submission");
+    await history.ClearAsync();
+    Check((await history.SearchAsync("")).Count == 0, "SQLite history clearing removes recorded visits");
+    Check((await history.GetOmniboxEntriesAsync()).Count == 2, "clearing history preserves omnibox entries");
+    await history.DeleteOmniboxEntryAsync("first search");
+    Check((await history.GetOmniboxEntriesAsync()).SequenceEqual(["second search"]), "an omnibox entry can be deleted independently");
+    await history.DeleteOmniboxEntryAsync();
+    Check((await history.GetOmniboxEntriesAsync()).Count == 0, "omnibox entries can be cleared independently");
+    var bookmarkProfile = new ProfileStore(Path.Combine(shellTestDirectory, "bookmarks"));
+    var bookmarks = new BookmarkStore(bookmarkProfile);
+    var folder = bookmarks.Add(null, "Research & work", null);
+    var bookmark = bookmarks.Add(folder.Id, "Page <one>", "https://example.test/?a=1&b=2");
+    Check(bookmarks.HasHost("EXAMPLE.TEST") && bookmarks.Search("<one>").Single().Id == bookmark.Id, "bookmarks search titles and match exact hosts");
+    var other = bookmarks.Add(null, "Other", null);
+    bookmarks.Update(bookmark.Id, other.Id, "Moved", bookmark.Url);
+    Check(bookmarks.Read().Single(item => item.Id == bookmark.Id).ParentId == other.Id, "bookmarks can move between folders");
+    try { bookmarks.Update(other.Id, other.Id, other.Title, null); throw new Exception("bookmark cycle accepted"); }
+    catch (InvalidDataException) { }
+    Check(bookmarks.Read().Single(item => item.Id == other.Id).ParentId is null, "invalid bookmark cycles do not change stored data");
+    if (LexborHtmlParser.IsAvailable)
+    {
+        var imported = new BookmarkStore(new ProfileStore(Path.Combine(shellTestDirectory, "imported")));
+        Check(imported.ImportHtml(Encoding.UTF8.GetBytes(bookmarks.ExportHtml())) == bookmarks.Read().Count, "bookmark HTML import and export preserve entries");
+        var moved = imported.Search("Moved").Single();
+        Check(imported.Read().Single(item => item.Id == moved.ParentId).Title == "Other" && moved.Url == bookmark.Url,
+            "bookmark HTML round-trip preserves folder placement and escaped URLs");
+    }
+    bookmarks.Remove(other.Id);
+    Check(bookmarks.FindUrl(bookmark.Url!) is null && bookmarks.Read().Any(item => item.Id == folder.Id), "deleting a folder removes its descendants only");
+    var damagedProfile = new ProfileStore(Path.Combine(shellTestDirectory, "damaged"));
+    Directory.CreateDirectory(damagedProfile.Root);
+    await File.WriteAllTextAsync(damagedProfile.BookmarksPath, "{invalid");
+    try { new BookmarkStore(damagedProfile).Add(null, "New", "https://example.test/"); throw new Exception("damaged bookmarks accepted"); }
+    catch (InvalidDataException) { }
+    Check(await File.ReadAllTextAsync(damagedProfile.BookmarksPath) == "{invalid", "damaged bookmark data is not silently overwritten");
+    using (var viewportView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher())))
+    using (var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(300, 200)))
+    {
+        await viewportView.NavigateAsync(new Uri("https://b.test/"));
+        viewportView.Paint(surface.Canvas, 300, new SkiaSharp.SKRect(0, 0, 300, 200), viewportHeight: 200);
+        Check(viewportView.LastViewportWidth == 300 && viewportView.LastViewportHeight == 200, "paint uses the supplied zoom-adjusted viewport dimensions");
+    }
+    var downloadHandler = new DownloadCheckHandler();
+    var downloadFetcher = new PageFetcher(new HttpClient(downloadHandler));
+    var downloadDirectory = Path.Combine(shellTestDirectory, "downloads");
+    Directory.CreateDirectory(downloadDirectory);
+    await File.WriteAllTextAsync(Path.Combine(downloadDirectory, "report.txt"), "existing");
+    var downloadStore = new DownloadStore(new ProfileStore(Path.Combine(shellTestDirectory, "download-profile")));
+    var downloads = new DownloadManager(downloadStore, downloadFetcher, () => downloadDirectory);
+    await downloads.StartAsync(new Uri("https://download.test/slow"), "report.txt");
+    var slowDownload = downloads.Records.Single();
+    await downloadHandler.SecondRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    downloads.Cancel(slowDownload.Id);
+    var canceledDownload = await WaitForDownloadAsync(downloads, slowDownload.Id, DownloadState.Canceled);
+    Check(canceledDownload.Received > 0 && canceledDownload.CanResume, "cancel keeps a resumable partial download");
+    await downloads.ResumeAsync(slowDownload.Id);
+    var completedDownload = await WaitForDownloadAsync(downloads, slowDownload.Id, DownloadState.Completed);
+    Check((await File.ReadAllBytesAsync(completedDownload.FilePath)).SequenceEqual(downloadHandler.Payload) && downloadHandler.SawValidRange &&
+        await File.ReadAllTextAsync(Path.Combine(downloadDirectory, "report.txt")) == "existing",
+        "resume uses a validator and range without corrupting the downloaded file");
+    await downloads.StartAsync(new Uri("https://download.test/setup.exe"), "../../setup.exe");
+    var blockedId = downloads.Records.First(item => item.SourceUrl.EndsWith("setup.exe", StringComparison.Ordinal)).Id;
+    var blocked = await WaitForDownloadAsync(downloads, blockedId, DownloadState.Blocked);
+    Check(File.Exists(blocked.TemporaryPath) && !File.Exists(blocked.FilePath) && Path.GetFileName(blocked.FilePath) == "setup.exe",
+        "risky downloads stay in an inert partial file with a sanitized filename");
+    downloads.KeepBlocked(blockedId);
+    Check(downloads.Records.Single(item => item.Id == blockedId).State == DownloadState.Completed && File.Exists(blocked.FilePath), "keeping a blocked file moves it into place");
+    downloadFetcher.NavigationDownload = downloads.AcceptNavigation;
+    Check(await ThrowsAsync<DownloadStartedException>(downloadFetcher.FetchAsync(new Uri("https://download.test/attachment"))), "attachment navigation hands the response to downloads");
+    var attachmentId = downloads.Records.First(item => item.SourceUrl.EndsWith("attachment", StringComparison.Ordinal)).Id;
+    var attachment = await WaitForDownloadAsync(downloads, attachmentId, DownloadState.Completed);
+    Check((await File.ReadAllBytesAsync(attachment.FilePath)).SequenceEqual(downloadHandler.Payload) && downloadStore.Read().Count == 3 && downloadHandler.AttachmentRequests == 1,
+        "attachment bytes and download records persist without a second fetch");
+    using (var attachmentView = new BrowserPageView(new BrowserSession(new FakeParser(), downloadFetcher)))
+    {
+        await attachmentView.NavigateAsync(new Uri("https://download.test/html"));
+        Check(await ThrowsAsync<DownloadStartedException>(attachmentView.NavigateAsync(new Uri("https://download.test/attachment"))) &&
+            attachmentView.CurrentUri?.AbsolutePath == "/html" && attachmentView.LastNavigationError is null,
+            "attachment navigation preserves the current document without recording a navigation failure");
+        var nextAttachment = downloads.Records.First(item => item.SourceUrl.EndsWith("attachment", StringComparison.Ordinal) && item.Id != attachmentId);
+        await WaitForDownloadAsync(downloads, nextAttachment.Id, DownloadState.Completed);
+    }
+    var refusingHandler = new DownloadCheckHandler { RejectRange = true };
+    var refusingFetcher = new PageFetcher(new HttpClient(refusingHandler));
+    var refusing = new DownloadManager(new DownloadStore(new ProfileStore(Path.Combine(shellTestDirectory, "refusing-profile"))), refusingFetcher,
+        () => Path.Combine(shellTestDirectory, "refusing-downloads"));
+    await refusing.StartAsync(new Uri("https://download.test/slow"), "partial.txt");
+    var refusingId = refusing.Records.Single().Id;
+    await refusingHandler.SecondRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    refusing.Cancel(refusingId);
+    var beforeResume = await WaitForDownloadAsync(refusing, refusingId, DownloadState.Canceled);
+    var partialBytes = await File.ReadAllBytesAsync(beforeResume.TemporaryPath);
+    await refusing.ResumeAsync(refusingId);
+    var refused = await WaitForDownloadAsync(refusing, refusingId, DownloadState.Failed);
+    Check((await File.ReadAllBytesAsync(refused.TemporaryPath)).SequenceEqual(partialBytes) && !File.Exists(refused.FilePath),
+        "a server that ignores range cannot corrupt or publish the partial file");
+    var rawHandler = new DownloadCheckHandler();
+    var rawFetcher = new PageFetcher(new HttpClient(rawHandler), rawResponses: true);
+    var rawDownloads = new DownloadManager(new DownloadStore(new ProfileStore(Path.Combine(shellTestDirectory, "raw-profile"))), rawFetcher,
+        () => Path.Combine(shellTestDirectory, "raw-downloads"));
+    rawFetcher.NavigationDownload = rawDownloads.AcceptNavigation;
+    var decodedPage = await rawFetcher.FetchAsync(new Uri("https://download.test/gzip-page"));
+    Check(decodedPage.Bytes.SequenceEqual(rawHandler.Payload) && !decodedPage.Headers.Any(h => h.Key.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase)),
+        "raw navigation transport decodes compressed pages before parsing");
+    Check(await ThrowsAsync<DownloadStartedException>(rawFetcher.FetchAsync(new Uri("https://download.test/attachment-slow"))), "ordinary attachment navigation transfers a raw response");
+    var rawId = rawDownloads.Records.Single().Id;
+    await rawHandler.SecondRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    rawDownloads.Cancel(rawId);
+    Check((await WaitForDownloadAsync(rawDownloads, rawId, DownloadState.Canceled)).CanResume, "ordinary identity attachment navigation is resumable");
+    await rawDownloads.ResumeAsync(rawId);
+    var resumedNavigation = await WaitForDownloadAsync(rawDownloads, rawId, DownloadState.Completed);
+    Check((await File.ReadAllBytesAsync(resumedNavigation.FilePath)).SequenceEqual(rawHandler.Payload), "ordinary attachment navigation resumes without changing bytes");
+    Check(await ThrowsAsync<DownloadStartedException>(rawFetcher.FetchAsync(new Uri("https://download.test/gzip-attachment"))), "encoded attachments are handed off");
+    var encodedId = rawDownloads.Records.First(item => item.SourceUrl.EndsWith("gzip-attachment", StringComparison.Ordinal)).Id;
+    var encoded = await WaitForDownloadAsync(rawDownloads, encodedId, DownloadState.Completed);
+    Check(!encoded.CanResume && (await File.ReadAllBytesAsync(encoded.FilePath)).SequenceEqual(rawHandler.Payload), "encoded attachments are decoded and not resumed against mismatched bytes");
+    var checkedHandler = new DownloadCheckHandler();
+    var checkedClientForDownloads = new HttpClient(checkedHandler);
+    var checkedDownloadFetcher = new PageFetcher(checkedClientForDownloads, checkedClientForDownloads);
+    var checkedDownloads = new DownloadManager(new DownloadStore(new ProfileStore(Path.Combine(shellTestDirectory, "checked-profile"))), checkedDownloadFetcher,
+        () => Path.Combine(shellTestDirectory, "checked-downloads"));
+    checkedDownloadFetcher.NavigationDownload = checkedDownloads.AcceptNavigation;
+    var policyChecks = 0;
+    Check(await ThrowsAsync<DownloadStartedException>(checkedDownloadFetcher.FetchCheckedAsync(new Uri("https://download.test/attachment"), _ => policyChecks++, cookieKind: CookieJar.RequestKind.TopLevel)) && policyChecks == 1,
+        "checked top-level navigation hands off attachments only after the network policy check");
+    var checkedId = checkedDownloads.Records.Single().Id;
+    Check(!(await WaitForDownloadAsync(checkedDownloads, checkedId, DownloadState.Completed)).CanResume, "checked navigation does not bypass its policy on resume");
+    var beforeSubresource = checkedDownloads.Records.Count;
+    await checkedDownloadFetcher.FetchCheckedAsync(new Uri("https://download.test/attachment"), _ => { }, cookieKind: CookieJar.RequestKind.Subresource);
+    Check(checkedDownloads.Records.Count == beforeSubresource, "attachment headers on subresources do not start downloads");
+    var beforeDenied = checkedHandler.AttachmentRequests;
+    Check(await ThrowsAsync<UnauthorizedAccessException>(checkedDownloadFetcher.FetchCheckedAsync(new Uri("https://download.test/attachment"), _ => throw new UnauthorizedAccessException(), cookieKind: CookieJar.RequestKind.TopLevel)) &&
+        checkedHandler.AttachmentRequests == beforeDenied, "denied checked navigation does not send or start a download");
+    var redirectDownloadHandler = new DownloadRedirectCheckHandler();
+    var redirectDownloadClient = new HttpClient(redirectDownloadHandler);
+    var redirectDownloadFetcher = new PageFetcher(redirectDownloadClient, redirectDownloadClient);
+    var redirectedDownloadStarted = false;
+    redirectDownloadFetcher.NavigationDownload = (_, _, _) => { redirectedDownloadStarted = true; return true; };
+    using (PageFetcher.BeginAddressGate((uri, _) => uri.Host == "denied.test"
+        ? Task.FromException<IPAddress[]>(new UnauthorizedAccessException("address gate denied redirect"))
+        : Task.FromResult(new[] { IPAddress.Loopback })))
+    {
+        Check(await ThrowsAsync<UnauthorizedAccessException>(redirectDownloadFetcher.FetchCheckedAsync(new Uri("https://allowed.test/start"), _ => { }, cookieKind: CookieJar.RequestKind.TopLevel)) &&
+            redirectDownloadHandler.Requests == 1 && !redirectedDownloadStarted,
+            "checked download redirects reapply the address gate before the next hop");
+    }
+    using (var rawNavigationServer = new MiniHttpServer(path => path == "/set"
+        ? (200, "Content-Type: text/html\r\nSet-Cookie: session=abc; Path=/", "first")
+        : (200, "Content-Type: text/html", "second")))
+    {
+        var realRawFetcher = new PageFetcher { NavigationDownload = (_, _, _) => false };
+        await realRawFetcher.FetchAsync(new Uri($"http://127.0.0.1:{rawNavigationServer.Port}/set"));
+        var secondPage = await realRawFetcher.FetchAsync(new Uri($"http://127.0.0.1:{rawNavigationServer.Port}/read"));
+        var requests = rawNavigationServer.Requests;
+        Check(Encoding.UTF8.GetString(secondPage.Bytes) == "second" && requests.Count == 2 && requests[1].Cookie?.Contains("session=abc") == true &&
+            requests[1].Headers.TryGetValue("Accept-Encoding", out var encoding) && encoding == "identity",
+            "raw navigation uses identity encoding and retains the shared cookie session");
+    }
+}
+finally { Directory.Delete(shellTestDirectory, true); }
+if (args.Contains("--shell-only")) { Console.WriteLine("Shell checks passed"); return; }
 
 // Cancellation remains effective after timer promotion, including between
 // tasks in the same pump. These checks need no JavaScriptCore installation.
@@ -138,6 +435,24 @@ using (var mixedView = new BrowserPageView(new BrowserSession(new FakeParser(), 
 {
     await mixedView.NavigateAsync(new Uri("https://mixed.test/"));
     Check(mixedView.StyleDiagnostics.Any(d => d.Contains("Insecure page network request blocked")), "HTTPS page blocks an HTTP stylesheet request");
+}
+
+// Session restore preserves both sides of the current history entry.
+using (var restoredView = new BrowserPageView(new BrowserSession(new FakeParser(), new FakeFetcher()), pageCapabilities: networkGrant))
+{
+    var snapshot = new SessionHistorySnapshot([
+        new SessionHistoryItem("https://b.test/", null),
+        new SessionHistoryItem("https://d.test/", "{\"answer\":42}")], 1);
+    await restoredView.RestoreSessionHistoryAsync(snapshot);
+    Check(restoredView.CurrentUri?.Host == "d.test" && restoredView.SessionHistoryCount == 2 && restoredView.SessionHistoryIndex == 1,
+        "session restore loads the selected entry without adding a history entry");
+    Check(restoredView.CaptureSessionHistory().Entries[1].StateJson == "{\"answer\":42}", "session restore preserves history state");
+    await restoredView.TraverseHistoryAsync(-1);
+    Check(restoredView.CurrentUri?.Host == "b.test" && restoredView.SessionHistoryIndex == 0 && restoredView.SessionHistoryCount == 2,
+        "restored back navigation preserves forward history");
+    await restoredView.TraverseHistoryAsync(1);
+    Check(restoredView.CurrentUri?.Host == "d.test" && restoredView.SessionHistoryIndex == 1, "restored forward navigation works");
+    Check(await ThrowsAsync<InvalidOperationException>(restoredView.RestoreSessionHistoryAsync(snapshot)), "restore rejects a populated view");
 }
 
 // ---- 1. Document stage: slow A, fast B. B publishes; A unwinds cancelled.
@@ -8367,6 +8682,87 @@ sealed class PostRedirectHandler(int status) : HttpMessageHandler
     }
 }
 
+sealed class DownloadRedirectCheckHandler : HttpMessageHandler
+{
+    public int Requests { get; private set; }
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Requests++;
+        var response = new HttpResponseMessage(HttpStatusCode.Redirect);
+        response.Headers.Location = new Uri("https://denied.test/attachment");
+        return Task.FromResult(response);
+    }
+}
+
+sealed class DownloadCheckHandler : HttpMessageHandler
+{
+    public byte[] Payload { get; } = Encoding.UTF8.GetBytes("download-payload-for-resume");
+    public TaskCompletionSource SecondRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public bool SawValidRange { get; private set; }
+    public bool RejectRange { get; set; }
+    public int AttachmentRequests { get; private set; }
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var range = request.Headers.Range?.Ranges.FirstOrDefault();
+        var response = new HttpResponseMessage(range is null || RejectRange ? HttpStatusCode.OK : HttpStatusCode.PartialContent);
+        response.Headers.ETag = new System.Net.Http.Headers.EntityTagHeaderValue("\"download-v1\"");
+        if (range?.From is { } offset && !RejectRange)
+        {
+            SawValidRange = offset > 0 && request.Headers.IfRange?.EntityTag?.Tag == "\"download-v1\"";
+            response.Content = new ByteArrayContent(Payload[(int)offset..]);
+            response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(offset, Payload.Length - 1, Payload.Length);
+        }
+        else if (range is null && request.RequestUri?.AbsolutePath is "/slow" or "/attachment-slow")
+        {
+            response.Content = new StreamContent(new DownloadCheckStream(Payload, SecondRead));
+            response.Content.Headers.ContentLength = Payload.Length;
+        }
+        else if (request.RequestUri?.AbsolutePath is "/gzip-page" or "/gzip-attachment")
+        {
+            using var compressed = new MemoryStream();
+            using (var gzip = new System.IO.Compression.GZipStream(compressed, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true)) gzip.Write(Payload);
+            response.Content = new ByteArrayContent(compressed.ToArray());
+            response.Content.Headers.ContentEncoding.Add("gzip");
+        }
+        else response.Content = new ByteArrayContent(Payload);
+        if (request.RequestUri?.AbsolutePath is "/attachment" or "/attachment-slow" or "/gzip-attachment")
+        {
+            AttachmentRequests++;
+            response.Content.Headers.ContentDisposition = new System.Net.Http.Headers.ContentDispositionHeaderValue("attachment") { FileName = "nav.txt" };
+        }
+        return Task.FromResult(response);
+    }
+}
+
+sealed class DownloadCheckStream(byte[] data, TaskCompletionSource secondRead) : Stream
+{
+    private bool first = true;
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+    public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (first)
+        {
+            first = false;
+            var count = Math.Min(8, Math.Min(buffer.Length, data.Length));
+            data.AsMemory(0, count).CopyTo(buffer);
+            return count;
+        }
+        secondRead.TrySetResult();
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return 0;
+    }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+}
+
 sealed class FakeFetcher : PageFetcher
 {
     public TaskCompletionSource ImageCancelled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -8375,23 +8771,23 @@ sealed class FakeFetcher : PageFetcher
         check(uri);
         return FetchAsync(uri, cancellationToken);
     }
-    private readonly Dictionary<string, TaskCompletionSource> gates = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, TaskCompletionSource> arrivals = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> gates = new(StringComparer.Ordinal);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TaskCompletionSource> arrivals = new(StringComparer.Ordinal);
 
     private static readonly byte[] Png = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=");
 
     private TaskCompletionSource Gate(string url) =>
-        gates.TryGetValue(url, out var gate) ? gate : gates[url] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        gates.GetOrAdd(url, _ => new(TaskCreationOptions.RunContinuationsAsynchronously));
 
     public Task Arrived(string url) =>
-        (arrivals.TryGetValue(url, out var arrival) ? arrival : arrivals[url] = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        arrivals.GetOrAdd(url, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
 
     public void Release(string url) => Gate(url).TrySetResult();
 
     private async Task<FetchedPage> Gated(string url, string body, CancellationToken cancellationToken)
     {
-        (arrivals.TryGetValue(url, out var arrival) ? arrival : arrivals[url] = new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+        arrivals.GetOrAdd(url, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
         await Gate(url).Task.WaitAsync(cancellationToken);
         return new(new Uri(url), 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes(body));
     }
@@ -8399,7 +8795,7 @@ sealed class FakeFetcher : PageFetcher
     public override async Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
     {
         var url = uri.ToString();
-        (arrivals.TryGetValue(url, out var arrival) ? arrival : arrivals[url] = new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+        arrivals.GetOrAdd(url, _ => new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
         switch (url)
         {
             case "https://a.test/": return await Gated(url, "text:page A", cancellationToken);

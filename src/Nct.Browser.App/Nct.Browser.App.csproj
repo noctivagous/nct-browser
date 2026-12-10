@@ -18,10 +18,13 @@
          headless Chrome by the chrome-layout / layout-compare
          flags so both browsers report layout in the same format. -->
     <EmbeddedResource Include="LayoutCapture.js" LogicalName="Nct.Browser.App.LayoutCapture.js" />
+    <EmbeddedResource Include="Shell\iana-tlds.txt" LogicalName="Nct.Browser.App.iana-tlds.txt" />
     <None Remove="LayoutCapture.js" />
     <Content Remove="LayoutCapture.js" />
   </ItemGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.0" />
+    <PackageReference Include="SQLitePCLRaw.bundle_winsqlite3" Version="2.1.11" />
     <ProjectReference Include="..\Nct.Browser.Core\Nct.Browser.Core.csproj" />
     <ProjectReference Include="..\Nct.Browser.Rendering\Nct.Browser.Rendering.csproj" />
     <PackageReference Include="Microsoft.Maui.Controls" Version="10.0.0" />
