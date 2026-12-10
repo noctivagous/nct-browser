@@ -193,5 +193,7 @@ gitlink untouched at cc44153.
 - Commit: Program.cs (one-line constant literal) and fix-report-5c.md
   (named files only; raw gate files untracked, never staged).
 - `git push agent HEAD:candidate/web-animations` -- pushed
-  `d988b49..NEW`; verified with
-  `git ls-remote agent candidate/web-animations` = `NEW`.
+  `d988b49..6827e7b`; verified with
+  `git ls-remote agent candidate/web-animations` =
+  `6827e7b593a8d877873a6dcf4579ab106bdca843`.
+- Record commit (this file only): verified with the same ls-remote value.
