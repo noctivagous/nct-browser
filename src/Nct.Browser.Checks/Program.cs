@@ -20912,7 +20912,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
             "/async-sw.js" => (200, "Content-Type: application/javascript",
                 "onfetch = function (e) { if (e.request.url.indexOf('/async/1') >= 0) e.respondWith(fetch('/async/upstream.txt').then(function (r) { return r.text().then(function (t) { return new Response('async:' + t); }); })); else if (e.request.url.indexOf('/async/upstream.txt') >= 0) e.respondWith(new Response('unexpected-interception')); };"),
             "/notfound-sw.js" => (200, "Content-Type: application/javascript",
-                "onfetch = function (e) { if (e.request.url.indexOf('/nf-') >= 0) e.respondWith(fetch('/missing-404')); };"),
+                "onfetch = function (e) { if (e.request.url.indexOf('/nf/') >= 0) e.respondWith(fetch('/missing-404')); };"),
             "/json-sw.js" => (200, "Content-Type: application/javascript",
                 "onfetch = function (e) { if (e.request.url.indexOf('/json/1') >= 0) e.respondWith(fetch('/json/upstream.json').then(function (r) { return r.json().then(function (j) { return new Response('json:' + j.a); }); })); else if (e.request.url.indexOf('/json/2') >= 0) e.respondWith(fetch('/json/bad.json').then(function (r) { return r.json().then(function () { return new Response('bad:parsed'); }, function (err) { return new Response('bad:' + err.name); }); })); };"),
             "/json/upstream.json" => (200, "Content-Type: application/json", "{\"a\":1}"),
