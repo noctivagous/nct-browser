@@ -404,13 +404,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// properties can pair a mutating document with a layout from
     /// a different version (the owner architecture mutates the
     /// document on its own thread).</summary>
-    public (BrowserDocument Document, PageContext.CommittedState Committed, long LayoutDocumentVersion)? LayoutCaptureSnapshot
+    public (BrowserDocument Document, PageContext.CommittedState Committed, long LayoutDocumentVersion, long LayoutEpoch)? LayoutCaptureSnapshot
     {
         get
         {
             var context = current;
             if (context?.Document is not { } document || context.Committed is not { } committed) return null;
-            return (document, committed, context.LaidOutVersion);
+            return (document, committed, context.LaidOutVersion, context.LaidOutLayoutEpoch);
         }
     }
     /// <summary>Runs `work` while holding the current context's
@@ -6366,7 +6366,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // even though the document itself is untouched.
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
-        bool parentCurrent = context.Layout is not null && context.LaidOutVersion == document.Version
+        bool parentCurrent = context.Layout is not null && context.LaidOutLayoutEpoch == document.LayoutEpoch
             && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision
             && context.LaidOutAnimationRevision == context.AnimationRevision
             && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5
@@ -6391,7 +6391,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var reasons = new List<string>();
             if (context.Layout is null) reasons.Add("no-layout");
-            if (context.LaidOutVersion != document.Version) reasons.Add("document-version");
+            if (context.LaidOutLayoutEpoch != document.LayoutEpoch) reasons.Add("layout-epoch");
             if (context.LaidOutStyleRevision != context.StyleRevision) reasons.Add("style-revision");
             if (context.LaidOutImageRevision != context.ImageRevision) reasons.Add("image-revision");
             if (context.LaidOutFrameRevision != context.FrameRevision) reasons.Add("frame-revision");
@@ -6414,6 +6414,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // the boxes below never saw it, and recording the newer
         // revision would pin this stale geometry as current.
         var laidVersion = document.Version;
+        var laidLayoutEpoch = document.LayoutEpoch;
         var laidStyleRevision = context.StyleRevision;
         var laidImageRevision = context.ImageRevision;
         var laidFrameRevision = context.FrameRevision;
@@ -6538,6 +6539,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.Styles = styles;
         context.Layout = layout;
         context.LaidOutVersion = laidVersion;
+        context.LaidOutLayoutEpoch = laidLayoutEpoch;
         context.LaidOutStyleRevision = laidStyleRevision;
         context.LaidOutImageRevision = laidImageRevision;
         context.LaidOutFrameRevision = laidFrameRevision;

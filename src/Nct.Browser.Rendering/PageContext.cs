@@ -573,6 +573,7 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     internal IReadOnlyDictionary<string, ComputedStyle>? Styles { get; set; }
     internal LayoutResult? Layout { get; set; }
     internal long LaidOutVersion { get; set; } = -1;
+    internal long LaidOutLayoutEpoch { get; set; } = -1;
     internal double LaidOutWidth { get; set; }
     internal double LaidOutHeight { get; set; }
 

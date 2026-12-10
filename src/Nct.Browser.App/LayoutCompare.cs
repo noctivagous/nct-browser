@@ -132,13 +132,13 @@ public static class LayoutCompare
         // with the document version it was computed from.
         var snapshot = view.LayoutCaptureSnapshot
             ?? throw new InvalidOperationException("No page was laid out.");
-        var (document, committed, layoutVersion) = snapshot;
+        var (document, committed, layoutVersion, layoutEpoch) = snapshot;
         var layout = committed.Layout;
         var transforms = committed.Transforms;
         long versionBefore = document.Version;
-        if (versionBefore != layoutVersion)
+        if (document.LayoutEpoch != layoutEpoch)
             throw new IncoherentCaptureException(
-                $"the document is at version {versionBefore} but the committed layout was computed from version {layoutVersion}; the capture would pair two generations");
+                $"the document is at layout epoch {document.LayoutEpoch} but the committed layout was computed from epoch {layoutEpoch} (document version {layoutVersion}); the capture would pair two generations");
 
         var layoutBoxes = new Dictionary<string, (double Left, double Top, double Right, double Bottom)>(StringComparer.Ordinal);
         var clientBoxes = new Dictionary<string, (double Left, double Top, double Right, double Bottom)>(StringComparer.Ordinal);
