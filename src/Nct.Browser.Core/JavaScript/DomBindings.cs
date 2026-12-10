@@ -8898,8 +8898,14 @@ internal sealed class DomBindings : IDisposable
             timing, js.Rate, 0, scriptId);
         js.BridgeId = bindings.animations.CreateScriptAnimation(data);
         bindings.RegisterBridgeJs(js);
+        // Q2 (Batch 5b part 2): create the timing observer at
+        // animate(), by the same construction the lazy path uses,
+        // so getComputedTiming() reads the live record from the
+        // start without any prior ready/finished/on-handler read.
+        var wrapper = bindings.MakeScriptAnimationWrapper(js);
+        bindings.EnsureObserver(new AnimationTarget(bindings, js.BridgeId ?? "", -1, js), wrapper);
         bindings.SettleAllScriptAnimations();
-        return bindings.MakeScriptAnimationWrapper(js);
+        return wrapper;
     }
 
     /// <summary>Reads the animate()/KeyframeEffect keyframes argument:
