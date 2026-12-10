@@ -214,7 +214,8 @@ deterministic stop.
 
 - Part-2 commit: DomBindings.cs and fix-report-5b.md (named files only;
   raw gate files and scratch probes untracked, never staged).
-- `git push agent HEAD:candidate/web-animations` -- result:
-  (filled in after the push below; verified with
-  `git ls-remote agent candidate/web-animations`).
+- `git push agent HEAD:candidate/web-animations` -- pushed
+  `8f25c23..d2e4f24` (both part-1 and part-2 commits), verified with
+  `git ls-remote agent candidate/web-animations` =
+  `d2e4f24dba6fdf2976c29760bdcc06e1f6effda7`.
 
