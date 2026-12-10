@@ -9,8 +9,8 @@ Worktree: `C:\dev\nct-fix-wa`, detached.
   `faaca2db9b486f4f0b657d1a6336aebf01b58cd2`
 - Tracked tree at dispatch was clean (only pre-existing untracked raw gate
   files from earlier batches; staging directories untracked, never committed).
-- This session's commit (six pin rephrases + this report): recorded in the
-  push record below.
+- This session's fix commit (six pin rephrases + this report):
+  `116b55f3d5c3b0aa745838cdefdd3a46ca3568df`
 - A record commit follows with the push verification, on the Batch 5b/5c/5d
   precedent (fix commit, then record commit).
 
@@ -186,5 +186,8 @@ this batch remedies nothing past the six pins.
 
 - Fix commit: Program.cs (six WB-arm rephrases only) and fix-report-5e.md
   (named files only; raw gate files untracked, never staged).
-- `git push agent HEAD:candidate/web-animations` -- pushed range and
-  ls-remote value recorded in the record commit.
+- `git push agent HEAD:candidate/web-animations` -- pushed
+  `faaca2d..116b55f`; verified with
+  `git ls-remote agent candidate/web-animations` =
+  `116b55f3d5c3b0aa745838cdefdd3a46ca3568df`.
+- Record commit (this file only): verified with the same ls-remote value.
