@@ -3,7 +3,7 @@ using Nct.Browser.Rendering;
 
 namespace Nct.Browser.App.Shell;
 
-internal sealed record SavedTab(SessionHistorySnapshot? History, double ScrollX, double ScrollY, bool IsPinned = false, double Zoom = 1);
+internal sealed record SavedTab(SessionHistorySnapshot? History, double ScrollX, double ScrollY, bool IsPinned = false, double Zoom = 1, bool IsMuted = false);
 internal sealed record SavedClosedTab(SavedTab Tab, int Index);
 internal sealed record SavedSession(int Version, int ActiveTab, List<SavedTab> Tabs, List<SavedClosedTab>? ClosedTabs = null);
 

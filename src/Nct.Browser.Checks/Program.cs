@@ -105,6 +105,11 @@ try
     await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 10, 20, true, 1.5)], [new SavedClosedTab(new SavedTab(savedHistory, 0, 0), 0)]));
     var loadedSession = shellStore.Read();
     Check(loadedSession?.Tabs[0].ScrollY == 20 && loadedSession.Tabs[0].IsPinned && loadedSession.Tabs[0].Zoom == 1.5 && loadedSession.ClosedTabs?.Count == 1, "session store round-trips tabs, pins, zoom, scroll and closed stack");
+    shellTabs.ActiveTab.IsMuted = true;
+    Check(shellTabs.ActiveTab.IsMuted, "tabs carry a mute flag independent of pin state");
+    await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 0, 0, false, 1, true)]));
+    Check(shellStore.Read()?.Tabs[0].IsMuted == true, "session store round-trips tab mute");
+    await shellStore.WriteAsync(new SavedSession(1, 0, [new SavedTab(savedHistory, 10, 20, true, 1.5)], [new SavedClosedTab(new SavedTab(savedHistory, 0, 0), 0)]));
     await File.WriteAllTextAsync(sessionPath, "{\"Version\":1,\"ActiveTab\":0,\"Tabs\":[{\"History\":null,\"ScrollX\":0,\"ScrollY\":0}]}");
     Check(shellStore.Read()?.Tabs[0].Zoom == 1, "older sessions default to 100 percent zoom");
     await File.WriteAllTextAsync(sessionPath, "{\"Version\":1,\"ActiveTab\":0,\"Tabs\":[{\"History\":null,\"ScrollX\":0,\"ScrollY\":0,\"Zoom\":0}]}");

@@ -153,6 +153,9 @@ public partial class MainPage : ContentPage
         commands.Register<BrowserTab>("Tab.CloseTarget", tab => { CloseTab(tab); return Task.CompletedTask; });
         commands.Register<BrowserTab>("Tab.Select", tab => { SelectTab(tab); return Task.CompletedTask; });
         commands.Register<BrowserTab>("Tab.TogglePin", tab => { tabs.SetPinned(tab, !tab.IsPinned); sessionDirty = true; RenderTabs(); return Task.CompletedTask; });
+        commands.Register<BrowserTab>("Tab.ToggleMute", tab => { tab.IsMuted = !tab.IsMuted; sessionDirty = true; RenderTabs(); return Task.CompletedTask; });
+        commands.Register("Tab.ToggleMuteActive", () => commands.ExecuteAsync("Tab.ToggleMute", tabs.ActiveTab));
+        commands.Register("Debug.Open", () => { OnDebug(this, EventArgs.Empty); return Task.CompletedTask; });
         commands.Register<(BrowserTab Tab, BrowserTab Destination, bool After)>("Tab.Move", move =>
         {
             if (tabs.Move(move.Tab, move.Destination, move.After)) { sessionDirty = true; RenderTabs(); }
@@ -497,7 +500,7 @@ public partial class MainPage : ContentPage
             var row = new HorizontalStackLayout { Spacing = 0 };
             var label = tab.View.CurrentUri?.Host;
             if (string.IsNullOrEmpty(label)) label = tab.View.CurrentUri?.ToString() ?? "New tab";
-            var select = new Button { Text = tab.IsPinned ? $"📌 {label}" : label, MaximumWidthRequest = 200,
+            var select = new Button { Text = (tab.IsPinned ? "📌 " : "") + (tab.IsMuted ? "🔇 " : "") + label, MaximumWidthRequest = 200,
                 FontAttributes = ReferenceEquals(tab, tabs.ActiveTab) ? FontAttributes.Bold : FontAttributes.None };
             select.Clicked += (_, _) => _ = commands.ExecuteAsync("Tab.Select", tab);
             select.HandlerChanged += (_, _) =>
@@ -506,9 +509,12 @@ public partial class MainPage : ContentPage
                 var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
                 var pin = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = tab.IsPinned ? "Unpin tab" : "Pin tab" };
                 pin.Click += (_, _) => _ = commands.ExecuteAsync("Tab.TogglePin", tab);
+                var mute = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = tab.IsMuted ? "Unmute tab" : "Mute tab" };
+                mute.Click += (_, _) => _ = commands.ExecuteAsync("Tab.ToggleMute", tab);
                 var closeItem = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = "Close tab" };
                 closeItem.Click += (_, _) => _ = commands.ExecuteAsync("Tab.CloseTarget", tab);
                 menu.Items.Add(pin);
+                menu.Items.Add(mute);
                 menu.Items.Add(closeItem);
                 native.ContextFlyout = menu;
                 native.AddHandler(Microsoft.UI.Xaml.UIElement.PointerPressedEvent,
@@ -974,6 +980,7 @@ public partial class MainPage : ContentPage
             }
             Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control, "Tab.New");
             Bind(Windows.System.VirtualKey.W, Windows.System.VirtualKeyModifiers.Control, "Tab.Close");
+            Bind(Windows.System.VirtualKey.M, Windows.System.VirtualKeyModifiers.Control, "Tab.ToggleMuteActive");
             Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.ReopenClosed");
             Bind(Windows.System.VirtualKey.L, Windows.System.VirtualKeyModifiers.Control, "Nav.FocusAddress");
             Bind(Windows.System.VirtualKey.D, Windows.System.VirtualKeyModifiers.Control, "Bookmark.Add");
@@ -1081,7 +1088,7 @@ public partial class MainPage : ContentPage
             // turn a saved session file into authority to read a local file.
             if (history.Entries.Count == 0 || history.Entries.Any(e =>
                 !Uri.TryCreate(e.Url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))) history = null;
-            return new SavedTab(history, tab.ScrollX, tab.ScrollY, tab.IsPinned, tab.Zoom);
+            return new SavedTab(history, tab.ScrollX, tab.ScrollY, tab.IsPinned, tab.Zoom, tab.IsMuted);
         }
         var savedTabs = tabs.Tabs.Select(Capture).ToList();
         var closedTabs = tabs.ClosedTabs.Take(100).Select(entry => new SavedClosedTab(Capture(entry.Tab), entry.Index)).ToList();
@@ -1111,6 +1118,7 @@ public partial class MainPage : ContentPage
             tab.ScrollY = state.ScrollY;
             tab.IsPinned = state.IsPinned;
             tab.Zoom = state.Zoom;
+            tab.IsMuted = state.IsMuted;
             tab.PendingHistory = state.History;
         }
         foreach (var closed in (saved.ClosedTabs ?? []).AsEnumerable().Reverse())
@@ -1121,6 +1129,7 @@ public partial class MainPage : ContentPage
             tab.ScrollY = closed.Tab.ScrollY;
             tab.IsPinned = closed.Tab.IsPinned;
             tab.Zoom = closed.Tab.Zoom;
+            tab.IsMuted = closed.Tab.IsMuted;
             tab.PendingHistory = closed.Tab.History;
             tabs.RestoreClosed(tab, closed.Index);
         }
@@ -1377,6 +1386,10 @@ public partial class MainPage : ContentPage
                 case InternalPage.Bookmarks: await commands.ExecuteAsync("Bookmark.Manager"); break;
                 case InternalPage.Settings: await commands.ExecuteAsync("Settings.Open"); break;
                 case InternalPage.Downloads: await commands.ExecuteAsync("Downloads.Open"); break;
+                case InternalPage.Diagnostics: await commands.ExecuteAsync("Debug.Open"); break;
+                case InternalPage.History:
+                case InternalPage.Projects:
+                    SetStatus($"Internal page {uri} is not available yet."); break;
                 default: SetStatus($"Internal page {uri} is not available yet."); break;
             }
             return;

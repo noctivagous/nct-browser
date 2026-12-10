@@ -119,6 +119,7 @@ internal sealed class BrowserTab(BrowserPageView view)
     public SessionHistorySnapshot? PendingHistory { get; set; }
     public Task? RestoreTask { get; set; }
     public bool IsPinned { get; set; }
+    public bool IsMuted { get; set; }
     public Guid Id { get; } = Guid.NewGuid();
     public string? LastRecordedUri { get; set; }
     public bool IsNewTab { get; set; } = true;
