@@ -20684,9 +20684,9 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: getKeyframes serialises offsets, defaults and stringified values (Chrome 158)");
     Check(WNum("waEl.animate([{opacity: '0.5'}], {duration: 300}).effect.getKeyframes()[0].computedOffset") == 1,
         "283: a lone keyframe computes offset 1 (Chrome 158)");
-    Check(WB("var cssA = document.getElementById('c').getAnimations()[0]; cssA.pending") == "true",
+    Check(WEv("var cssA = document.getElementById('c').getAnimations()[0]; String(cssA.pending)") == "true",
         "283: a fresh CSS animation reports pending until the next frame (Chrome 158)");
-    Check(WB("var waP0 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP0.pause(); waP0.pending") == "true"
+    Check(WEv("var waP0 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP0.pause(); String(waP0.pending)") == "true"
         && WEv("waP0.playState") == "paused", "283: pause() applies synchronously and pends (Chrome 158)");
     waView.Relayout(400, 300);
     Check(WB("waP0.pending") == "false" && WEv("waP0.playState") == "paused",
@@ -20695,13 +20695,13 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: play() applies synchronously and pends (Chrome 158)");
     waView.Relayout(400, 300);
     Check(WB("waP0.pending") == "false", "283: the frame update resolves the play task");
-    Check(WB("var waP1 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP1.pause(); waP1.play(); waP1.pending") == "true"
+    Check(WEv("var waP1 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP1.pause(); waP1.play(); String(waP1.pending)") == "true"
         && WEv("waP1.playState") == "running", "283: pause-then-play pends with running state (Chrome 158)");
     Check(WB("waP1.play(); waP1.pause(); waP1.pending") == "true" && WEv("waP1.playState") == "paused",
         "283: play-then-pause pends with paused state (Chrome 158)");
     Check(WB("waP1.cancel(); waP1.pending") == "false" && WEv("waP1.playState") == "idle",
         "283: cancel() clears pending (Chrome 158)");
-    Check(WB("var waP2 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP2.finish(); waP2.pending") == "false",
+    Check(WEv("var waP2 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP2.finish(); String(waP2.pending)") == "false",
         "283: finish() clears pending (Chrome 158)");
     Check(WB("cssA.pending") == "false" && WEv("cssA.playState") == "running",
         "283: the frame resolves the CSS pending task");
@@ -20823,14 +20823,14 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(WB("waEl.getAnimations().some(a => a.transitionProperty === 'width')") == "true"
         && WEv("waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0].playState") == "running",
         "283: the width transition lists running");
-    Check(WB("var waTr = waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0]; waTr.finish(); waTr.playState") == "idle"
+    Check(WEv("var waTr = waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0]; waTr.finish(); String(waTr.playState)") == "idle"
         && WB("waEl.getAnimations().some(a => a.transitionProperty === 'width')") == "false",
         "283: finish() completes a transition (drops like a natural end)");
     Check(WEv("waEl.style.width = '100px'; 'staged'") == "staged", "283: second transition stages");
     waView.Relayout(400, 300);
     waClock.Advance(TimeSpan.FromMilliseconds(1000));
     waView.Relayout(400, 300);
-    Check(WB("var waTr2 = waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0]; waTr2.commitStyles(); String(waEl.getAttribute('style')).includes('width: 150px')") == "true",
+    Check(WEv("var waTr2 = waEl.getAnimations().filter(a => a.transitionProperty === 'width')[0]; waTr2.commitStyles(); String(String(waEl.getAttribute('style')).includes('width: 150px'))") == "true",
         "283: commitStyles() writes the running transition value inline");
     Check(WEv("document.getElementById('d').setAttribute('style', 'animation: waKf2 4s linear'); 'staged'") == "staged",
         "283: keyframe-easing fixture stages");
@@ -20838,7 +20838,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(WEv("var kfEff = document.getElementById('d').getAnimations()[0].effect; kfEff.getKeyframes()[1].easing") == "ease-in"
         && WEv("kfEff.getKeyframes()[1].opacity") == "0.5" && WNum("kfEff.getKeyframes()[1].offset") == 0.5,
         "283: per-keyframe animation-timing-function synthesises onto its stop (Chrome 158)");
-    Check(WB("var cssEff = cssA.effect; cssEff instanceof KeyframeEffect") == "true",
+    Check(WEv("var cssEff = cssA.effect; String(cssEff instanceof KeyframeEffect)") == "true",
         "283: a CSS animation synthesises a KeyframeEffect");
     Check(WNum("cssEff.getTiming().duration") == 2000 && WEv("cssEff.getTiming().easing") == "linear"
         && WEv("cssEff.getTiming().fill") == "none" && WEv("cssEff.getTiming().direction") == "normal"
@@ -20860,7 +20860,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: updateTiming writes through to the CSS record");
     Check(WEv("cssEff.setKeyframes([{opacity: '0.1'}, {opacity: '0.9'}]); cssA.effect.getKeyframes()[1].opacity") == "0.9"
         && WNum("cssA.effect.getKeyframes().length") == 2, "283: setKeyframes replaces the CSS record's frames");
-    Check(WB("var cssDonor = waEl.animate([{opacity: 0.3}, {opacity: 0.7}], {duration: 300}); cssA.effect = cssDonor.effect; cssA.effect === cssDonor.effect") == "true"
+    Check(WEv("var cssDonor = waEl.animate([{opacity: 0.3}, {opacity: 0.7}], {duration: 300}); cssA.effect = cssDonor.effect; String(cssA.effect === cssDonor.effect)") == "true"
         && WEv("cssA.effect.getKeyframes()[0].opacity") == "0.3",
         "283: effect assignment adopts the frames onto the CSS record");
     Check(WEv("cssA.effect = null; cssA.effect.getKeyframes()[1].opacity") == "1",
@@ -20901,7 +20901,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: control -- with no animation the transition starts");
     Check(WB("typeof GroupEffect") == "function" && WB("typeof SequenceEffect") == "function",
         "283: GroupEffect and SequenceEffect constructors exist (spec text; Chrome 158 ships neither)");
-    Check(WB("var gEmpty = new GroupEffect(); gEmpty instanceof GroupEffect") == "true"
+    Check(WEv("var gEmpty = new GroupEffect(); String(gEmpty instanceof GroupEffect)") == "true"
         && WNum("gEmpty.children.length") == 0 && WB("gEmpty.firstChild === null") == "true",
         "283: empty groups construct with no children");
     Check(WNum("var gk1 = new KeyframeEffect(waEl, [{opacity: 0}, {opacity: 1}], {duration: 1000}); var gk2 = new KeyframeEffect(waEl, [{opacity: 1}, {opacity: 0}], {duration: 2000}); var gg = new GroupEffect([gk1, gk2]); gg.children.length") == 2
@@ -20932,7 +20932,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Check(WNum("getComputedStyle(waGrp).opacity") == 0.25, "283: sequence offsets children by summed ends");
     Check(WEv("var gCss = '?'; try { cssA.effect = gg; } catch (e) { gCss = e.constructor.name; } gCss") == "TypeError",
         "283: CSS animations require a KeyframeEffect (named gap)");
-    Check(WB("var gA2 = new Animation(gk1); gA2.effect = gg; gA2.effect === gg") == "true",
+    Check(WEv("var gA2 = new Animation(gk1); gA2.effect = gg; String(gA2.effect === gg)") == "true",
         "283: effect assignment takes a group");
     // Batch-5 constructor matrix: each WAAPI global is a real
     // constructor function (Web Animations IDL name and length;
