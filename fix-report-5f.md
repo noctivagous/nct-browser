@@ -249,5 +249,5 @@ clamping it stays out of scope.
   `e19a5e8..76f4dfb`, verified with
   `git ls-remote agent candidate/web-animations` =
   `76f4dfb984eaecb206cd67d895d0c9372bf8e16c`.
-- Record commit (this file only): verified with the same ls-remote value
-  after its own push (see below).
+- Record commit (this file only): its own push likewise verified with
+  `git ls-remote agent candidate/web-animations`.
