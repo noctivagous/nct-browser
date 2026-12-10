@@ -26,9 +26,10 @@ internal sealed class TabManager
 
     public static string NextGroupColor(string current)
     {
-        var index = 0;
-        while (index < GroupColors.Count && !GroupColors[index].Equals(current, StringComparison.Ordinal)) index++;
-        return GroupColors[(index + 1) % GroupColors.Count];
+        for (var index = 0; index < GroupColors.Count; index++)
+            if (GroupColors[index].Equals(current, StringComparison.Ordinal))
+                return GroupColors[(index + 1) % GroupColors.Count];
+        return GroupColors[0];
     }
 
     public TabGroup CreateGroup(string name)
