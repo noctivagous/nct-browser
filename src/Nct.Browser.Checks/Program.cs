@@ -20922,6 +20922,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
             "/a/sync" => (200, "Content-Type: text/plain", "network-a-sync"),
             "/fallthrough.txt" => (200, "Content-Type: text/plain", "network-fallthrough"),
             "/async/upstream.txt" => (200, "Content-Type: text/plain", "upstream-body"),
+            "/missing-404" => (404, "Content-Type: text/plain", "nope"),
             "/a/post" => (200, "Content-Type: text/plain", "post:POST"),
             "/v/data" => (200, "Content-Type: text/plain", "network-v-data"),
             "/nav/synth" => (200, "Content-Type: text/html", "<title>real-navsynth</title><p>real</p>"),
