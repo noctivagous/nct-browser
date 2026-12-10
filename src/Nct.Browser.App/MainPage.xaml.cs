@@ -137,6 +137,7 @@ public partial class MainPage : ContentPage
         InitializeComponent();
         ApplySettings(settings);
         if (LaunchOptions.Current.Url is { } initialUrl) UrlEntry.Text = initialUrl.AbsoluteUri;
+        UpdateUrlDisplay();
         Current = this;
         // The private-network gate's development override must
         // never be silent: when it is active, every rig transcript
@@ -1187,7 +1188,53 @@ public partial class MainPage : ContentPage
         updatingAddress = true;
         try { UrlEntry.Text = text; }
         finally { updatingAddress = false; }
+        UpdateUrlDisplay();
     }
+
+    /// <summary>Display mode shows the address with the registrable
+    /// domain at full strength; focusing swaps in the editable entry.</summary>
+    private void UpdateUrlDisplay()
+    {
+        if (UrlEntry.IsFocused)
+        {
+            UrlEntry.IsVisible = true;
+            UrlDisplay.IsVisible = false;
+            return;
+        }
+        UrlEntry.IsVisible = false;
+        UrlDisplay.IsVisible = true;
+        var text = UrlEntry.Text?.Trim() ?? "";
+        UrlDisplay.FormattedText = null;
+        UrlDisplay.Text = null;
+        if (text.Length == 0)
+        {
+            UrlDisplay.Text = "Search or enter address";
+            UrlDisplay.TextColor = Colors.Grey;
+            return;
+        }
+        var parts = Omnibox.SplitDisplayDomain(text);
+        if (parts.Domain.Length == 0 || (parts.Prefix.Length == 0 && parts.Suffix.Length == 0))
+        {
+            UrlDisplay.Text = text;
+            UrlDisplay.TextColor = Colors.Black;
+            return;
+        }
+        UrlDisplay.FormattedText = new FormattedString
+        {
+            Spans =
+            {
+                new Span { Text = parts.Prefix, TextColor = Colors.Grey },
+                new Span { Text = parts.Domain, TextColor = Colors.Black, FontAttributes = FontAttributes.Bold },
+                new Span { Text = parts.Suffix, TextColor = Colors.Grey },
+            }
+        };
+    }
+
+    private void OnUrlFocused(object? sender, FocusEventArgs e) => UpdateUrlDisplay();
+
+    private void OnUrlUnfocused(object? sender, FocusEventArgs e) => UpdateUrlDisplay();
+
+    private void OnUrlDisplayTapped(object? sender, TappedEventArgs e) => UrlEntry.Focus();
 
     private void OnOmniboxTextChanged(object? sender, TextChangedEventArgs e)
     {

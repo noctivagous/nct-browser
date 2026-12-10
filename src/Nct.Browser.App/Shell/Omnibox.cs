@@ -5,6 +5,10 @@ namespace Nct.Browser.App.Shell;
 
 internal enum OmniboxAction { Navigate, Search }
 internal enum OmniboxScope { Web, Bookmarks, Site }
+
+/// <summary>Address display parts: the registrable domain renders at
+/// full strength, everything else is dimmed.</summary>
+internal sealed record OmniboxUrlParts(string Prefix, string Domain, string Suffix);
 internal sealed record OmniboxPrefix(OmniboxScope Scope, string? Host, string Query);
 internal sealed record OmniboxDecision(OmniboxAction Action, Uri? Target, bool SuggestSearch = false, OmniboxScope Scope = OmniboxScope.Web, string? ScopeHost = null);
 
@@ -39,6 +43,33 @@ internal sealed class Omnibox
         while (reader.ReadLine() is { } line)
             if (line.Length > 0 && line[0] != '#') result.Add(line.Trim());
         return result;
+    }
+
+    /// <summary>Splits an address into dimmed prefix, full-strength
+    /// registrable domain, and dimmed suffix. Non-URL input renders
+    /// whole. The registrable domain is the last two host labels,
+    /// or three when the middle label looks like a second-level
+    /// suffix (co.uk, com.au); without a public-suffix list this is
+    /// a heuristic, and it errs toward a longer domain.</summary>
+    public static OmniboxUrlParts SplitDisplayDomain(string input)
+    {
+        var text = (input ?? "").Trim();
+        if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || string.IsNullOrEmpty(uri.Host))
+            return new("", text, "");
+        var host = uri.IdnHost.TrimEnd('.');
+        var labels = host.Split('.');
+        var domainLabels = 2;
+        if (labels.Length > 2 && labels[^2].Length <= 3) domainLabels = 3;
+        domainLabels = Math.Min(domainLabels, labels.Length);
+        var sub = labels.Length > domainLabels ? string.Join('.', labels[..^domainLabels]) + "." : "";
+        var hostAt = text.IndexOf(host, StringComparison.OrdinalIgnoreCase);
+        if (hostAt < 0 || hostAt + host.Length > text.Length) return new("", text, "");
+        var hostText = text.Substring(hostAt, host.Length);
+        var textLabels = hostText.Split('.');
+        var domain = textLabels.Length >= domainLabels ? string.Join('.', textLabels[^domainLabels..]) : hostText;
+        var prefix = text[..hostAt] + sub;
+        var suffix = text[(prefix.Length + domain.Length)..];
+        return new(prefix, domain, suffix);
     }
 
     /// <summary>Splits a leading bm: or site: prefix from the typed input.</summary>

@@ -19,7 +19,13 @@
             <Grid Grid.Column="3" ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="4">
                 <Button x:Name="SiteIndicator" Grid.Column="0" Text="ⓘ" Clicked="OnSiteInfo" SemanticProperties.Description="Site information" IsEnabled="False" />
                 <Entry x:Name="UrlEntry" Grid.Column="1" Placeholder="Search or enter address"
-                       Text="https://example.com" Completed="OnGo" TextChanged="OnOmniboxTextChanged" />
+                       Text="https://example.com" Completed="OnGo" TextChanged="OnOmniboxTextChanged"
+                       Focused="OnUrlFocused" Unfocused="OnUrlUnfocused" IsVisible="False" />
+                <Label x:Name="UrlDisplay" Grid.Column="1" VerticalOptions="Center" LineBreakMode="TailTruncation">
+                    <Label.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnUrlDisplayTapped" />
+                    </Label.GestureRecognizers>
+                </Label>
                 <Label x:Name="PendingActionLabel" Grid.Column="2" VerticalOptions="Center" IsVisible="False" />
                 <Button x:Name="ZoomIndicator" Grid.Column="3" Text="100%" Clicked="OnZoomMenu" SemanticProperties.Description="Page zoom" />
                 <Button x:Name="BookmarkStar" Grid.Column="4" Text="☆" Clicked="OnBookmark" SemanticProperties.Description="Bookmark this page" IsVisible="False" />

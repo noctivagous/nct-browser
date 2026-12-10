@@ -204,6 +204,14 @@ try
     Check(Omnibox.ParsePrefix("SITE:example.test cake") is { Scope: OmniboxScope.Site, Host: "example.test", Query: "cake" }, "omnibox parses the site prefix case-insensitively");
     Check(Omnibox.ParsePrefix("site:") is { Scope: OmniboxScope.Site, Host: null }, "omnibox accepts a bare site prefix");
     Check(Omnibox.ParsePrefix("plain input") is { Scope: OmniboxScope.Web, Query: "plain input" }, "omnibox leaves unprefixed input alone");
+    Check(Omnibox.SplitDisplayDomain("https://www.example.com:8080/a?b=c") is { Prefix: "https://www.", Domain: "example.com", Suffix: ":8080/a?b=c" },
+        "omnibox display dims subdomains and paths around the registrable domain");
+    Check(Omnibox.SplitDisplayDomain("https://www.example.co.uk/") is { Prefix: "https://www.", Domain: "example.co.uk", Suffix: "/" },
+        "omnibox display treats short middle labels as second-level suffixes");
+    Check(Omnibox.SplitDisplayDomain("http://localhost:5173/app") is { Prefix: "http://", Domain: "localhost", Suffix: ":5173/app" },
+        "omnibox display keeps single-label hosts whole");
+    Check(Omnibox.SplitDisplayDomain("not a url") is { Prefix: "", Domain: "not a url", Suffix: "" },
+        "omnibox display renders non-URLs whole");
     var bookmarkDecision = await omnibox.ClassifyAsync("bm: second");
     Check(bookmarkDecision is { Action: OmniboxAction.Search, Scope: OmniboxScope.Bookmarks } && bookmarkDecision.Target?.Query.Contains("second") == true,
         "omnibox searches the remainder for the bookmarks prefix");
