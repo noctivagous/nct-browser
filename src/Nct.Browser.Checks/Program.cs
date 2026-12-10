@@ -21298,10 +21298,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         }
         return null;
     }
-    Check(await SW288("fetch('/w/shape').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "shape:function:function:function:function",
-        "288: the worker realm exposes skipWaiting/clients.claim/matchAll/get (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
     Check(await SW288("window.__cc288 = 'none'; navigator.serviceWorker.oncontrollerchange = function () { window.__cc288 = 'fired'; }; navigator.serviceWorker.register('/w-sw.js', { scope: '/w/' }).then(function (r) { window.__sw288 = r.scope + '|' + r.active.state + '|' + (r.waiting === null ? 'wait-null' : 'wait-some'); });") == WBase() + "/w/|activated|wait-null",
         "288: fresh register resolves activated with no waiting worker (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/shape').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "shape:function:function:function:function",
+        "288: the worker realm exposes skipWaiting/clients.claim/matchAll/get (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
     Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
         "288: the first version intercepts with its own state");
     var wId = await SW288("fetch('/w/clients').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });");
@@ -21322,7 +21322,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "288: the no-op skip leaves the active version in place");
     Check(await SW288("fetch('/w-flip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "flipped",
         "288: the stub script changes bytes (flip control)");
-    var wUpdate = await SW288("window.__uf288 = 'none'; navigator.serviceWorker.getRegistration('/w/').then(function (r) { r.onupdatefound = function () { window.__uf288 = 'fired'; }; return r.update().then(function (u) { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some:' + u.waiting.state) + '|' + u.active.state + '|' + window.__uf288; }); });");
+    var wUpdate = await SW288("window.__uf288 = 'none'; navigator.serviceWorker.getRegistration('/w/').then(function (r) { if (r === null || r === undefined) { window.__sw288 = 'diag:no-reg'; return; } r.onupdatefound = function () { window.__uf288 = 'fired'; }; return r.update().then(function (u) { try { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some:' + u.waiting.state) + '|' + u.active.state + '|' + window.__uf288; } catch (err) { window.__sw288 = 'diag:shape-threw:' + (err && err.message); } }, function (err) { window.__sw288 = 'diag:update-rejected:' + (err && err.name) + ':' + (err && err.message); }); }, function (err) { window.__sw288 = 'diag:getreg-rejected:' + (err && err.name); });");
     Check(wUpdate == "wait-some:installed|activated|fired",
         "288: update with changed bytes installs a waiting worker (installed) while active stays activated, firing updatefound (saw: " + (wUpdate ?? "none") + ")");
     Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",

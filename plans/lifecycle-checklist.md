@@ -340,3 +340,21 @@ This commit preserves the session's implementation + pins UNVERIFIED;
 a fix session is commissioned under the standing rule to diagnose the
 first-pin failure by execution, complete the section's first
 execution, run the final gate, and write stop-report-lifecycle.md.
+
+## Coordinator completion note 2 (2026-12-10, Kavi)
+
+Fix session 1 (1d5239d2) diagnosed the first-pin failure as PIN-SIDE
+(the shape fetch ran before the section's registration existed) and
+corrected the sequencing. Its full-suite run (lifecycle-fix-checks.log)
+executed section 288 for the first time: 11 pins GREEN (register,
+shape, first-version interception, matchAll x3, get, claim, skip-noop
+x2, flip control), then pin 12 - the update-with-changed-bytes waiting
+pin (Program.cs:21327) - failed as found: "(saw: none)", the update()
+promise chain never delivered a value inside the pin's budget;
+3,959 ok lines, suite killed. The session then ended abnormally (run
+closed with a background process still running; no stop-report),
+leaving diagnostic instrumentation on the update pin (diag:* branches)
+uncommitted. This WIP-2 commit preserves that state; fix session 2 is
+commissioned under the standing rule to diagnose the update frontier,
+execute pins 13-25, run the final gate, and write
+stop-report-lifecycle.md.
