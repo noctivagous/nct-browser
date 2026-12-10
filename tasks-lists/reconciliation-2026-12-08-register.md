@@ -165,7 +165,7 @@ Entries: 17 -- DONE 9 / PARTIAL 5 / OPEN 2 / SUPERSEDED 1 / DECISION OWED 0 / UN
 | ID | Item | Disposition | Kind | Supporting record | Queue |
 |---|---|---|---|---|---|
 | T3-01 | Slice A built: hsl/rgb modern, lab/lch/oklab/oklch, color-mix, 4-digit hex | DONE | implementation | On main as sec117, 12/12; ParityChecks exit 0 | - |
-| T3-02 | Slice A not built: color(), relative colour, hwb(), gamut mapping, named-colour set | PARTIAL | implementation | Tier 3 Slice A not-built set in recon residue | 12.7 |
+| T3-02 | Slice A remainder: color(), relative colour, hwb(), gamut mapping (named-colour set built, section 285) | PARTIAL | implementation | Named-colour set closed at section 285: the full CSS Color 4 table (148 keywords) and the HTML legacy colour rules land in CssColor (engine 653892b), the bgcolor hint routed through the legacy rules; the remainder stands as the Tier 3 Slice A not-built set in recon residue | 12.7 |
 | T3-03 | Slice B built: customElements, upgrade, lifecycle, attachShadow, scoped cascade | DONE | implementation | On main as sec118, 40/40 | - |
 | T3-04 | Slice B not built: slot distribution and shadow-DOM breadth remainders | OPEN | implementation | assignedNodes/::slotted/:host design only; breadth unbuilt. Form settled by the 2026-12-09 Stage 3 ruling (adopt selectively -- census/spec children + verifier, single pen; see LED-121): this block dispatches in that form when its turn comes, behind the rendering push. | 8.3 |
 | T3-05 | Slice C built: FontFaceSet, document.fonts, FontFace load/check/ready | DONE | implementation | On main as sec119, 26/26 | - |
