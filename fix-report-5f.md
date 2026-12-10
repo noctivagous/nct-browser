@@ -12,7 +12,9 @@ Worktree: `C:\dev\nct-fix-wa`, detached.
   untracked, never committed).
 - This session's fix commit (product code only, listed below, plus this
   report):
-  `18144ce1b2f2e947ddb9477a2aa4a1ff7ff8af7`
+  `76f4dfb984eaecb206cd67d895d0c9372bf8e16c`
+  (first committed as 18144ce, then amended once, unpushed, to record the
+  hash in the report itself).
 - A record commit follows with the push verification, on the Batch
   5b/5c/5d/5e precedent (fix commit, then record commit).
 
@@ -243,6 +245,9 @@ clamping it stays out of scope.
   BrowserPageView.cs, PageAnimations.cs) and fix-report-5f.md (named files
   only; raw gate files, probe directory and probe output untracked, never
   staged).
-- `git push agent HEAD:candidate/web-animations` -- pushed `<range>` verified
-  with `git ls-remote agent candidate/web-animations` = `<ls-remote>`.
-- Record commit (this file only): verified with the same ls-remote value.
+- `git push agent HEAD:candidate/web-animations` -- pushed
+  `e19a5e8..76f4dfb`, verified with
+  `git ls-remote agent candidate/web-animations` =
+  `76f4dfb984eaecb206cd67d895d0c9372bf8e16c`.
+- Record commit (this file only): verified with the same ls-remote value
+  after its own push (see below).
