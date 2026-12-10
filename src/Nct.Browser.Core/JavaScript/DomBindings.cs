@@ -894,6 +894,8 @@ internal sealed class DomBindings : IDisposable
     private static readonly GetPropertyCallback getDocumentElement = GetDocumentElement;
     private static readonly GetPropertyCallback getBody = GetBody;
     private static readonly GetPropertyCallback getHead = GetHead;
+    private static readonly GetPropertyCallback getTitle = GetTitle;
+    private static readonly SetPropertyCallback setTitle = SetTitle;
     private static readonly CallAsFunctionCallback callGetElementById = CallGetElementById;
     private static readonly CallAsFunctionCallback callCreateElement = CallCreateElement;
     private static readonly CallAsFunctionCallback callCreateElementNS = CallCreateElementNS;
@@ -9075,6 +9077,7 @@ internal sealed class DomBindings : IDisposable
         ("documentElement", getDocumentElement, null, 2),
         ("body", getBody, null, 2),
         ("head", getHead, null, 2),
+        ("title", getTitle, setTitle, 0),
         // A3.3: activeElement left this table -- registered on
         // Document.prototype (InstallMigratedMembers).
         ("scripts", getDocumentScripts, null, 2),
@@ -9284,6 +9287,56 @@ internal sealed class DomBindings : IDisposable
         var head = target.Bindings.document.Descendants(target.Bindings.document.DocumentNode)
             .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "head", StringComparison.OrdinalIgnoreCase));
         return head is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(head);
+    }
+
+    // Live-document document.title, mirroring the detached
+    // implementation's semantics on the live document state:
+    // the getter returns the text of the first title element
+    // under head ("" when there is none); the setter replaces
+    // that text, creating and inserting a title element under
+    // head when absent. With no head element the setter is a
+    // no-op success, per spec.
+    private static BrowserDocument.Node? LiveTitleElement(BrowserDocument document)
+    {
+        var head = document.Descendants(document.DocumentNode)
+            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "head", StringComparison.OrdinalIgnoreCase));
+        return head?.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "title", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static IntPtr GetTitle(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return MakeString(ctx, "");
+        var title = LiveTitleElement(target.Bindings.document);
+        if (title is null) return MakeString(ctx, "");
+        var builder = new StringBuilder();
+        foreach (var descendant in target.Bindings.document.Descendants(title))
+            if (descendant.Kind == BrowserNodeKind.Text) builder.Append(descendant.Text);
+        return MakeString(ctx, builder.ToString());
+    }
+
+    private static bool SetTitle(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.document;
+            var head = document.Descendants(document.DocumentNode)
+                .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "head", StringComparison.OrdinalIgnoreCase));
+            if (head is null) return;
+            var title = head.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "title", StringComparison.OrdinalIgnoreCase));
+            if (title is null)
+            {
+                title = document.CreateElement("title");
+                document.Insert(head, title);
+            }
+            foreach (var child in title.Children) document.Remove(title, child);
+            var text = ToManagedString(ctx, value);
+            if (text.Length > 0) document.Insert(title, document.CreateText(text));
+        });
     }
 
     private static IntPtr CallGetElementById(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)

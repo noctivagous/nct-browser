@@ -480,8 +480,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     // ---- Navigation ----
 
+    /// <summary>User-initiated navigation (the shell path): the one
+    /// navigation pipeline, but its fetch first consults the
+    /// service-worker registry, with the current page's URL as the
+    /// client URL -- the same consult the script-initiated path
+    /// performs. With no current page (the initial navigation)
+    /// there is no client URL and no consult happens. A handler
+    /// that responds supplies the synthesised page; otherwise the
+    /// navigation falls through to the PLAIN transport, keeping
+    /// the user navigation's capability exemption by design.</summary>
     public Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
-        => NavigateCoreAsync(uri, token => fetcher.FetchAsync(uri, token), cancellationToken);
+    {
+        PageContext? client;
+        lock (gate) client = current;
+        return NavigateCoreAsync(uri, token => FetchUserNavigationAsync(client, uri, token), cancellationToken);
+    }
 
     /// <summary>Reloads the current page through the one navigation
     /// pipeline (the shell's reload: the plain, capability-exempt
@@ -495,10 +508,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public Task<IReadOnlyList<string>> ReloadAsync(CancellationToken cancellationToken = default)
     {
         Uri? target;
+        PageContext? client;
         lock (gate)
         {
             if (current is null) return Task.FromResult<IReadOnlyList<string>>([]);
             target = current.Uri;
+            client = current;
             pendingReloadReplace = sessionIndex;
             pendingReloadSerial = publishSerial + 1;
         }
@@ -507,7 +522,35 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             lock (gate) pendingReloadReplace = -1;
             return Task.FromResult<IReadOnlyList<string>>([]);
         }
-        return NavigateCoreAsync(target, token => fetcher.FetchAsync(target, token), cancellationToken);
+        return NavigateCoreAsync(target, token => FetchUserNavigationAsync(client, target, token), cancellationToken);
+    }
+
+    /// <summary>The user navigation's fetch stage: the registry
+    /// consult shared with the script-initiated path (the current
+    /// page's URL is the client URL), with fall-through to the
+    /// PLAIN transport -- never the checked transport, so the
+    /// user navigation keeps its capability exemption by design.
+    /// On reload the current page's URL is both the client URL
+    /// and the target.</summary>
+    private async Task<FetchedPage> FetchUserNavigationAsync(PageContext? client, Uri target, CancellationToken cancellationToken)
+    {
+        if (client is not null && client.Uri is not null && target.Scheme is ("http" or "https")
+            && serviceWorkerRegistry.TryGetHandler(client.Uri, target, out var swNavigation))
+        {
+            var (swResult, swFailure) = await serviceWorkerRegistry.InterceptAsync(client, swNavigation, target, [], cancellationToken).ConfigureAwait(false);
+            if (swFailure is not null)
+                throw new InvalidOperationException(swFailure);
+            if (swResult is not null)
+            {
+                return new FetchedPage(
+                    target,
+                    swResult.Status,
+                    swResult.ContentType,
+                    swResult.CharacterSet,
+                    swResult.Bytes);
+            }
+        }
+        return await fetcher.FetchAsync(target, cancellationToken);
     }
 
     /// <summary>Script-initiated navigation (the location bridge):
