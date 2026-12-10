@@ -14,7 +14,7 @@ OWED, UNVERIFIED. Kinds: implementation, investigation,
 verification-debt, decision-owed, standing-obligation.
 
 Counts regenerate from this register. The register holds
-541 rows against Leg 1's 530 entries: the Leg 2 pass split
+542 rows against Leg 1's 530 entries: the Leg 2 pass split
 several grouped Leg 1 entries into their named items (the
 section 155 INCOMPLETE verdicts; the ledger inventory group
 -- UA policy, TTC, Canvas 2D, MSE, ARIA, video/audio) and
@@ -160,7 +160,7 @@ Entries: 9 -- DONE 1 / PARTIAL 2 / OPEN 0 / SUPERSEDED 0 / DECISION OWED 6 / UNV
 
 ## tier3-priority-slices.md
 
-Entries: 17 -- DONE 9 / PARTIAL 5 / OPEN 2 / SUPERSEDED 1 / DECISION OWED 0 / UNVERIFIED 0.
+Entries: 18 -- DONE 10 / PARTIAL 5 / OPEN 2 / SUPERSEDED 1 / DECISION OWED 0 / UNVERIFIED 0.
 
 | ID | Item | Disposition | Kind | Supporting record | Queue |
 |---|---|---|---|---|---|
@@ -181,6 +181,7 @@ Entries: 17 -- DONE 9 / PARTIAL 5 / OPEN 2 / SUPERSEDED 1 / DECISION OWED 0 / UN
 | T3-15 | Integration verdict: WAAPI surface runs (animations slice, sec116) | PARTIAL | implementation | Overstates: Element.animate absent; FORM DRIFT 5 | 12.7 |
 | T3-16 | Full integrated gates: Checks 1818/0, ParityChecks exit 0, layout-compare re-run | DONE | verification-debt | Integration record 2026-12-04, f9aaef6 landing | - |
 | T3-17 | HTML named character references: full-table expansion verification (HTML Standard section 13.5; entities.json) | DONE | verification-debt | Section 286 landing 2026-12-09: 2,757 pins over all 2,231 entries -- document text exhaustive; attributes exhaustive for the semicolon-less legacy and multi-codepoint classes; fragments exhaustive over the legacy + multi-codepoint subset; not separately pinned: unquoted attribute values, attribute values in fragments, plaintext/foreign-content text | - |
+| T3-18 | IDL reflection sweep: 302 reflected attributes census (34 correct / 3 wrong / 265 missing), all implemented or fixed | DONE | implementation | Section 288 landing 2026-12-09: generic Reflect factories plus prose-step customs on main (browser ec59409), 614 pins; named gaps stand: the on* handler family (attribute-text compilation), autocomplete processed value, img natural-size IDL, canvas bitmap reset, base href not honoured by URL reflections | - |
 
 ## major-browser-feature-programmes.md
 
@@ -208,7 +209,7 @@ Entries: 34 -- DONE 9 / PARTIAL 18 / OPEN 6 / SUPERSEDED 0 / DECISION OWED 0 / U
 | MBF-18 | Audit DOM tree, bindings, custom-element hooks, style matching, accessibility | DONE | investigation | WPA sec8 audit outcome recorded 2026-12-02 | - |
 | MBF-19 | Stage custom elements and Shadow DOM: registration, upgrade, shadow, slots, style | PARTIAL | implementation | Core built sec109/118; slots unbuilt; adoptedStyleSheets BUILT at Checks section 275 (queue 8.2, landed 2026-12-09; new row LED-136; ledger section 275 entry). The slots remainder of this row stays at 8.3, behind the rendering push (form per the 2026-12-09 Stage 3 ruling -- census/spec children + verifier, single pen; see LED-121). | 8.3 |
 | MBF-20 | Reproduce external SVG as img failure; policy, dimensions, scaling, lifecycle | PARTIAL | investigation | Inline SVG built; image-semantics breadth remains | 12.7 |
-| MBF-21 | Design and build Canvas 2D slice: backing store, drawing, image, resize, readback | PARTIAL | implementation | Breadth built at sec273 on the neutral ICanvasBridge (candidate/canvas-bridge integrated); remainder: canvas width/height IDL reflection with bitmap-resize semantics (the width setter does not reflect to the attribute) | 12.7 |
+| MBF-21 | Design and build Canvas 2D slice: backing store, drawing, image, resize, readback | PARTIAL | implementation | Breadth built at sec273 on the neutral ICanvasBridge (candidate/canvas-bridge integrated); the width/height IDL reflection itself landed at section 288 (plain unsigned-long reflection); remainder: the bitmap-resize semantics -- setting width/height does not resize or reset the backing store | 12.7 |
 | MBF-22 | Audit host/native media capabilities, codecs, lifecycle, surface ownership | DONE | investigation | Media audited; no pipeline exists, G12.3 record | 12.3 |
 | MBF-23 | Test local synthetic media: poster, play/pause, seek, errors, controls, teardown | PARTIAL | implementation | Section 287: synthetic behaviours exercised against the scripted/null backends in the section pins; real local media playback untested -- no backend exists | 12.3 |
 | MBF-24 | Define dedicated worker realm, origin model, messaging, queues, termination, limits | DONE | decision-owed | Worker definition stands per WPA sec8 record | 12.1 |
