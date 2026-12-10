@@ -20684,7 +20684,11 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "283: getKeyframes serialises offsets, defaults and stringified values (Chrome 158)");
     Check(WNum("waEl.animate([{opacity: '0.5'}], {duration: 300}).effect.getKeyframes()[0].computedOffset") == 1,
         "283: a lone keyframe computes offset 1 (Chrome 158)");
-    Check(WEv("var cssA = document.getElementById('c').getAnimations()[0]; String(cssA.pending)") == "true",
+    WEv("var cssA = document.getElementById('c').getAnimations()[0]; var waCssFreshEl = document.createElement('div'); waCssFreshEl.style.animation = 'waCss 2s linear'; document.body.appendChild(waCssFreshEl); 'x'");
+    waView.Relayout(400, 300);
+    var waCssFreshPending = WEv("String(waCssFreshEl.getAnimations()[0].pending)");
+    WEv("document.body.removeChild(waCssFreshEl); 'x'");
+    Check(waCssFreshPending == "true",
         "283: a fresh CSS animation reports pending until the next frame (Chrome 158)");
     Check(WEv("var waP0 = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); waP0.pause(); String(waP0.pending)") == "true"
         && WEv("waP0.playState") == "paused", "283: pause() applies synchronously and pends (Chrome 158)");
