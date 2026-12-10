@@ -25,6 +25,10 @@ public partial class MainPage : ContentPage
     private readonly HistoryStore historyStore;
     private readonly ReadingStore readingStore;
     private readonly BookmarkStore bookmarkStore;
+    private readonly FileRendererStore fileRendererStore;
+    private readonly SecondaryLayerRegistry secondaryRegistry = new();
+    private readonly SecondaryLayerHost secondaryHost;
+    private SettingsOverlay? settingsOverlay;
     private readonly SettingsStore settingsStore;
     private readonly DownloadManager downloadManager;
     private readonly HashSet<Guid> announcedDownloads = [];
@@ -128,11 +132,24 @@ public partial class MainPage : ContentPage
         historyStore = new HistoryStore(profile);
         readingStore = new ReadingStore(profile);
         bookmarkStore = new BookmarkStore(profile);
+        fileRendererStore = new FileRendererStore(profile);
+        secondaryHost = new SecondaryLayerHost(SecondaryLayerContainer);
+        secondaryRegistry.Register("Settings", SecondaryBoundsMode.ViewportBound, () =>
+        {
+            settingsOverlay = new SettingsOverlay(settingsStore, fileRendererStore, settings, ApplySettings,
+                selection => commands.ExecuteAsync("Data.Clear", selection),
+                () => commands.ExecuteAsync("Debug.Open"),
+                () => _ = commands.ExecuteAsync("Settings.Close"),
+                $"NCT Browser {Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString} ({Microsoft.Maui.ApplicationModel.AppInfo.Current.BuildString})",
+                Nct.Browser.Core.JavaScript.JavaScriptCoreEngine.IsAvailable);
+            return settingsOverlay;
+        });
         settingsStore = new SettingsStore(profile);
         settings = settingsStore.Read();
         omnibox = new Omnibox(settings, KnownHistoryHostAsync);
         downloadManager = new DownloadManager(new DownloadStore(profile), tabs.Fetcher,
-            () => string.IsNullOrWhiteSpace(settings.DownloadFolder) ? SettingsPage.DefaultDownloadFolder() : settings.DownloadFolder);
+            () => string.IsNullOrWhiteSpace(settings.DownloadFolder) ? SettingsOverlay.DefaultDownloadFolder() : settings.DownloadFolder,
+            () => settings.RiskyFileBehavior);
         tabs.Fetcher.NavigationDownload = downloadManager.AcceptNavigation;
         InitializeComponent();
         ApplySettings(settings);
@@ -204,7 +221,9 @@ public partial class MainPage : ContentPage
         commands.Register("Find.Next", () => { StepFind(1); return Task.CompletedTask; });
         commands.Register("Find.Prev", () => { StepFind(-1); return Task.CompletedTask; });
         commands.Register("Find.Close", () => { CloseFind(); return Task.CompletedTask; });
-        commands.Register("Settings.Open", OpenSettingsAsync);
+        commands.Register("Settings.Open", OpenSettingsAsync, "Open Settings on the Secondary Layer");
+        commands.Register("Settings.Close", CloseSettingsAsync);
+        commands.Register("Info.About", () => { ToggleAbout(); return Task.CompletedTask; }, "Show build information");
         commands.Register("Site.Info", () => { ShowSiteInfo(); return Task.CompletedTask; });
         commands.Register<Uri>("Site.ClearData", uri => { ClearSiteData(uri); return Task.CompletedTask; });
         commands.Register<ClearDataSelection>("Data.Clear", ClearBrowsingDataAsync);
@@ -496,7 +515,7 @@ public partial class MainPage : ContentPage
     }
 
     private string SaveFolder() => string.IsNullOrWhiteSpace(settings.DownloadFolder)
-        ? SettingsPage.DefaultDownloadFolder() : settings.DownloadFolder;
+        ? SettingsOverlay.DefaultDownloadFolder() : settings.DownloadFolder;
 
     private static string AvailableSavePath(string directory, string name)
     {
@@ -660,6 +679,28 @@ public partial class MainPage : ContentPage
 
     private void OnSettings(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Settings.Open");
 
+    private void OnAppMenu(object? sender, EventArgs e)
+    {
+        if (sender is not Button button || button.Handler?.PlatformView is not Microsoft.UI.Xaml.FrameworkElement native) return;
+        var menu = new Microsoft.UI.Xaml.Controls.MenuFlyout();
+        void Add(string text, string command)
+        {
+            var item = new Microsoft.UI.Xaml.Controls.MenuFlyoutItem { Text = text };
+            item.Click += (_, _) => _ = commands.ExecuteAsync(command);
+            menu.Items.Add(item);
+        }
+        Add("New tab", "Tab.New");
+        Add("History", "History.OpenPage");
+        Add("Downloads", "Downloads.Open");
+        Add("Reading list", "Reading.OpenPage");
+        Add("Bookmarks", "Bookmark.Manager");
+        Add("Find in page", "Find.Open");
+        Add("Save page", "Page.Save");
+        Add("Settings", "Settings.Open");
+        Add("About", "Info.About");
+        menu.ShowAt(native);
+    }
+
     private void OnSiteInfo(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Site.Info");
 
     private void UpdateSiteIndicator()
@@ -756,14 +797,23 @@ public partial class MainPage : ContentPage
         System.Diagnostics.Process.Start(start);
     }
 
-    private async Task OpenSettingsAsync()
+    private Task OpenSettingsAsync()
     {
         try
         {
-            await Navigation.PushModalAsync(new SettingsPage(settingsStore, settings, ApplySettings,
-                selection => commands.ExecuteAsync("Data.Clear", selection)));
+            if (settingsOverlay is null || !secondaryHost.IsShowing) secondaryHost.Show(secondaryRegistry.Get("Settings"));
+            settingsOverlay?.Refresh(settings);
         }
         catch (Exception ex) { SetStatus($"Settings unavailable: {ex.Message}"); BrowserDebugLog.LogException("settings", ex); }
+        return Task.CompletedTask;
+    }
+
+    private Task CloseSettingsAsync()
+    {
+        secondaryHost.Hide();
+        settingsOverlay = null;
+        FocusCanvasForKeys();
+        return Task.CompletedTask;
     }
 
     private void ApplySettings(BrowserSettings value)
@@ -772,6 +822,9 @@ public partial class MainPage : ContentPage
         omnibox.UpdateSettings(value);
         if (Application.Current is { } app)
             app.UserAppTheme = value.Appearance switch { "light" => AppTheme.Light, "dark" => AppTheme.Dark, _ => AppTheme.Unspecified };
+        Toolbar.Padding = value.ToolbarDensity == "compact" ? new Thickness(8, 2) : new Thickness(8);
+        Toolbar.ColumnSpacing = value.ToolbarDensity == "compact" ? 4 : 8;
+        RenderBookmarksBar();
     }
 
     private async Task ClearBrowsingDataAsync(ClearDataSelection selection)
@@ -815,7 +868,7 @@ public partial class MainPage : ContentPage
                 else button.Clicked += (_, _) => _ = commands.ExecuteAsync("Bookmark.Open", item);
                 BookmarksBarItems.Children.Add(button);
             }
-            BookmarksBar.IsVisible = BookmarksBarItems.Children.Count > 0;
+            BookmarksBar.IsVisible = settings.BookmarksBarVisible && BookmarksBarItems.Children.Count > 0;
         }
         catch (Exception ex) { BookmarksBar.IsVisible = false; BrowserDebugLog.LogException("bookmarks", ex); }
     }
@@ -1036,6 +1089,12 @@ public partial class MainPage : ContentPage
         sessionDirty = true;
         AttachTab(tab);
         SelectTab(tab);
+        if (Uri.TryCreate(settings.Homepage, UriKind.Absolute, out var home) &&
+            (home.Scheme == Uri.UriSchemeHttp || home.Scheme == Uri.UriSchemeHttps))
+        {
+            _ = NavigateToAsync(home);
+            return;
+        }
         NewTabSearch.Focus();
     }
 
@@ -1812,7 +1871,9 @@ public partial class MainPage : ContentPage
     /// baked-in provenance (DebugInfo.BuildText) and its own path,
     /// so what is running is identifiable from the app itself —
     /// see docs/builds-and-shortcuts.md.</summary>
-    private void OnAbout(object? sender, EventArgs e)
+    private void OnAbout(object? sender, EventArgs e) => ToggleAbout();
+
+    private void ToggleAbout()
     {
         AboutPanel.IsVisible = !AboutPanel.IsVisible;
         if (AboutPanel.IsVisible)

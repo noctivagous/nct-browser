@@ -12,7 +12,7 @@
             <Button Grid.Column="1" Text="+" Clicked="OnNewTab" SemanticProperties.Description="New tab" />
             <Button x:Name="TabListButton" Grid.Column="2" Text="▾" Clicked="OnTabList" SemanticProperties.Description="List tabs" />
         </Grid>
-        <Grid Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto,Auto" Padding="8" ColumnSpacing="8">
+        <Grid x:Name="Toolbar" Grid.Row="1" ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto,Auto,Auto" Padding="8" ColumnSpacing="8">
             <Button x:Name="BackButton" Grid.Column="0" Text="&#x2190;" Clicked="OnBack" IsEnabled="False" SemanticProperties.Description="Back" />
             <Button x:Name="ForwardButton" Grid.Column="1" Text="&#x2192;" Clicked="OnForward" IsEnabled="False" SemanticProperties.Description="Forward" />
             <Button x:Name="ReloadButton" Grid.Column="2" Text="&#x21BB;" Clicked="OnReload" SemanticProperties.Description="Reload" />
@@ -36,6 +36,7 @@
             <Button Grid.Column="7" Text="About" Clicked="OnAbout" />
             <Button Grid.Column="8" Text="Settings" Clicked="OnSettings" />
             <Button Grid.Column="9" Text="Downloads" Clicked="OnDownloads" />
+            <Button Grid.Column="10" Text="&#x2630;" Clicked="OnAppMenu" SemanticProperties.Description="App menu" />
         </Grid>
         <ScrollView x:Name="BookmarksBar" Grid.Row="2" Orientation="Horizontal" HorizontalScrollBarVisibility="Never" IsVisible="False">
             <HorizontalStackLayout x:Name="BookmarksBarItems" Padding="8,0" Spacing="4" />
@@ -119,5 +120,10 @@
                 Stroke="#8C929C" StrokeThickness="1" IsVisible="False">
             <VerticalStackLayout x:Name="SuggestionRows" />
         </Border>
+        <!-- Secondary Layer host (§2.6): an overlay container above the
+             page view. Viewport-Bound elements (Settings) render here,
+             inset 10pt on every side, over the live page. -->
+        <Grid x:Name="SecondaryLayerContainer" Grid.RowSpan="6" ZIndex="20"
+              Padding="10" IsVisible="False" BackgroundColor="#80000000" />
     </Grid>
 </ContentPage>

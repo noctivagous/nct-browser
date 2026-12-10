@@ -14,15 +14,17 @@ internal sealed class DownloadManager
     private readonly DownloadStore store;
     private readonly PageFetcher fetcher;
     private readonly Func<string> downloadFolder;
+    private readonly Func<string>? riskyFileBehavior;
     private readonly ConcurrentDictionary<Guid, DownloadRecord> records = new();
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> operations = new();
     public event Action<DownloadRecord>? Changed;
 
-    public DownloadManager(DownloadStore store, PageFetcher fetcher, Func<string> downloadFolder)
+    public DownloadManager(DownloadStore store, PageFetcher fetcher, Func<string> downloadFolder, Func<string>? riskyFileBehavior = null)
     {
         this.store = store;
         this.fetcher = fetcher;
         this.downloadFolder = downloadFolder;
+        this.riskyFileBehavior = riskyFileBehavior;
         IReadOnlyList<DownloadRecord> savedRecords;
         try { savedRecords = store.Read(); }
         catch (Exception ex) { BrowserDebugLog.LogException("downloads", ex); savedRecords = []; }
@@ -178,7 +180,7 @@ internal sealed class DownloadManager
         {
             if (finished)
             {
-                if (RiskyExtensions.Contains(Path.GetExtension(record.FilePath)))
+                if (RiskyExtensions.Contains(Path.GetExtension(record.FilePath)) && riskyFileBehavior?.Invoke() != "allow")
                     record = record with { State = DownloadState.Blocked, Error = "This file type can run software. Keep it only if you trust its source." };
                 else record = record with { FilePath = MoveToAvailablePath(record.TemporaryPath, record.FilePath), State = DownloadState.Completed };
             }

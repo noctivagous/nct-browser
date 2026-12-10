@@ -220,12 +220,65 @@ try
         "omnibox keeps the site scope in the search destination");
     var configured = new BrowserSettings("https://other.example/?q={query}", "new-tab", "dark", shellTestDirectory);
     settings.Write(configured);
-    Check(settings.Read() == configured, "settings persist search, startup, appearance and download folder");
+    Check(settings.Read() == configured with { SearchEngines = [.. SettingsStore.DefaultEngines()] }, "settings persist search, startup, appearance and download folder");
+    var extended = new BrowserSettings("https://other.example/?q={query}", "new-tab", "dark", shellTestDirectory,
+        "vertical", "vertical", "horizontal", "horizontal", "compact", false,
+        [new SearchEngineEntry("Custom", "https://custom.example/?q={query}")],
+        "https://home.example/", "allow");
+    settings.Write(extended);
+    var loaded = settings.Read();
+    Check(loaded == extended && loaded.SearchEngines is [{ Name: "Custom" }] && loaded.Homepage == "https://home.example/" &&
+        loaded.MenuBarLayout == "vertical" && loaded.ToolbarDensity == "compact" && !loaded.BookmarksBarVisible &&
+        loaded.RiskyFileBehavior == "allow",
+        "settings round-trip menu, tabs, density, bookmarks bar, engines, homepage, and download behaviour");
+    try { settings.Write(extended with { MenuBarLayout = "diagonal" }); Check(false, "settings reject unknown menu layouts"); }
+    catch (ArgumentException) { Check(settings.Read().MenuBarLayout == "vertical", "settings reject unknown menu layouts"); }
+    try { settings.Write(extended with { SearchUrlTemplate = "https://no-query.example/" }); Check(false, "settings reject search templates without a query slot"); }
+    catch (ArgumentException) { Check(settings.Read().SearchUrlTemplate == extended.SearchUrlTemplate, "settings reject search templates without a query slot"); }
+    Check(InternalPageRouter.Resolve(new Uri("about:settings")) == InternalPage.Settings && InternalPageRouter.IsOverlay(InternalPage.Settings) &&
+        !InternalPageRouter.IsOverlay(InternalPage.History) && !InternalPageRouter.IsOverlay(InternalPage.Downloads),
+        "about:settings resolves and is the router's only overlay exception");
+    Check(SettingsCatalog.Sections.Count == 10 && SettingsCatalog.Sections.All(section => section.Id.Length > 0 && section.Title.Length > 0),
+        "settings catalog lists ten top-level sections");
+    Check(SettingsCatalog.Sections.Count(section => section.IsPlaceholder) == 2 &&
+        SettingsCatalog.Find("ai") is { IsPlaceholder: true } &&
+        SettingsCatalog.Find("bimodal") is { IsPlaceholder: true, Children: [{ Id: "keypilot" }, { Id: "overlaygrid" }] } &&
+        SettingsCatalog.Find("file-rendering") is { IsPlaceholder: false } &&
+        SettingsCatalog.Find("fingerprint") is { IsPlaceholder: true } &&
+        SettingsCatalog.Find("location") is { IsPlaceholder: true } &&
+        SettingsCatalog.Find("pinned") is { IsPlaceholder: true } &&
+        SettingsCatalog.Find("recent-access") is { IsPlaceholder: true } &&
+        SettingsCatalog.Find("runners") is { IsPlaceholder: false } &&
+        SettingsCatalog.Find("python") is { IsPlaceholder: true } &&
+        SettingsCatalog.Find("lua") is { IsPlaceholder: true },
+        "placeholder sections are present and marked, live sections are not");
+    var renderers = new FileRendererStore(new ProfileStore(Path.Combine(shellTestDirectory, "renderers-profile")));
+    var viewer = renderers.Add("text", "Viewer", "TextView", "textview.exe");
+    var editor = renderers.Add("text", "Editor", "TextEdit", "textedit.exe");
+    renderers.SetDefaultViewer("text", viewer.Id);
+    Check(renderers.Read().First(entry => entry.Id == viewer.Id).DefaultViewer &&
+        !renderers.Read().First(entry => entry.Id == editor.Id).DefaultViewer,
+        "file renderer registry tracks one default viewer per category");
+    renderers.Remove(viewer.Id);
+    renderers.Remove(editor.Id);
+    Check(renderers.Read().Count == 0, "file renderer entries can be removed");
+    try { renderers.Add("audio", "Viewer", "X", "x.exe"); } catch (ArgumentException) { }
+    Check(renderers.Read().Count == 0, "file renderer registry rejects unknown categories");
+    var layer = new SecondaryLayerRegistry();
+    layer.Register("Settings", SecondaryBoundsMode.ViewportBound, () => new object());
+    layer.Register("Bookmarks", SecondaryBoundsMode.PageOverlay, () => new object());
+    layer.Register("Inline", SecondaryBoundsMode.PageIntegrated, () => new object());
+    Check(layer.Get("Settings").Mode == SecondaryBoundsMode.ViewportBound &&
+        layer.Get("Bookmarks").Mode == SecondaryBoundsMode.PageOverlay &&
+        layer.Get("Inline").Mode == SecondaryBoundsMode.PageIntegrated &&
+        layer.List().Count == 3,
+        "secondary layer elements register with their bounds mode");
+    settings.Write(configured);
     omnibox.UpdateSettings(configured);
     Check((await omnibox.ClassifyAsync("search text")).Target?.Host == "other.example", "changing settings updates the search destination");
     try { settings.Write(configured with { Appearance = "unknown" }); throw new Exception("invalid settings accepted"); }
     catch (ArgumentException) { }
-    Check(settings.Read() == configured, "invalid settings leave the existing file unchanged");
+    Check(settings.Read() == configured with { SearchEngines = [.. SettingsStore.DefaultEngines()] }, "invalid settings leave the existing file unchanged");
     var storagePath = Path.Combine(shellTestDirectory, "storage", "storage.json");
     var clearStorage = new WebStorage(storagePath);
     clearStorage.SetItem("https://first.test", "x", "1");
