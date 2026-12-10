@@ -6104,7 +6104,7 @@ internal sealed partial class DomBindings : IDisposable
     // registration is the receiver gate (S2); these factories do
     // no tag gating of their own. Typed rules below implement
     // the "Reflecting content attributes in IDL attributes"
-    // algorithms (§2.6.1): string (missing -> ""), boolean
+    // algorithms (section 2.6.1): string (missing -> ""), boolean
     // (presence), URL (resolve, missing/failure -> ""), long
     // (int32 range, default, -1 for non-negative without
     // default), unsigned long (minimum, positive, clamped

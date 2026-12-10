@@ -2205,7 +2205,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (state.Kind == ControlKind.Progress && node is not null)
             {
                 // The snapshot reports the progress POSITION (value / max),
-                // matching the pinned §40 semantics and the paint path's
+                // matching the pinned section 40 semantics and the paint path's
                 // barFraction below -- not the raw clamped value. The
                 // IDL reflection sweep's ReflectPositive no-op for
                 // progress max leaves max="100" in place (spec-correct),
