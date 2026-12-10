@@ -20992,7 +20992,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     var swJson = await SW286("navigator.serviceWorker.register('/json-sw.js', { scope: '/json/' }).then(function (reg) { return fetch('/json/1').then(function (r) { return r.text(); }).then(function (t) { return fetch('/json/2').then(function (r2) { return r2.text(); }).then(function (t2) { return reg.unregister().then(function () { window.__sw286 = t + '|' + t2; }); }); }); }, function (e) { window.__sw286 = 'rejected:' + (e && e.name); });");
     Check(swJson == "json:1|bad:SyntaxError",
         "286: the worker json() reader resolves parsed bodies and rejects invalid JSON with SyntaxError (saw: " + (swJson ?? "pending") + ")");
-    Check(await SW286("navigator.serviceWorker.register('/notfound-sw.js', { scope: '/nf/' }).then(function () { return fetch('/nf/1'); }).then(function (r) { window.__sw286 = r.status + ':' + r.ok; }, function (e) { window.__sw286 = 'threw:' + e.name; });") == "404:False",
+    Check(await SW286("navigator.serviceWorker.register('/notfound-sw.js', { scope: '/nf/' }).then(function () { return fetch('/nf/1'); }).then(function (r) { window.__sw286 = r.status + ':' + r.ok; }, function (e) { window.__sw286 = 'threw:' + e.name; });") == "404:false",
         "286: a worker fetch the transport refuses (404) propagates the refusal to the page (saw: " + (swView.Evaluate("window.__sw286") as string ?? "none") + ")");
     Check(await SW286("navigator.serviceWorker.register('/nav-sw.js', { scope: '/nav/' }).then(function () { window.__sw286 = 'nav-reg-ok'; });") == "nav-reg-ok",
         "286: a navigation-scope registration installs");
