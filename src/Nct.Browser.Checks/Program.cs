@@ -20790,7 +20790,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         ("s147", "mask-border-outset", "0"),
         ("s148", "mask-border-slice", ""),
         ("s149", "mask-border-source", "none"),
-        ("s150", "mask-border-width", "1"),
+        ("s150", "mask-border-width", "auto"),
         ("s151", "mask-box", ""),
         ("s152", "mask-box-image", ""),
         ("s153", "mask-box-image-outset", ""),
@@ -20990,7 +20990,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         ("s347", "scroll-snap-padding-right", "auto"),
         ("s348", "scroll-snap-padding-top", "auto"),
         ("s349", "scroll-snap-type", "none"),
-        ("s350", "scroll-initial-target", "nearest"),
+        ("s350", "scroll-initial-target", "none"),
         ("s351", "scroll-snap-coordinate", "none"),
         ("s352", "scroll-snap-destination", "0px 0px"),
         ("s353", "scroll-snap-points-x", "none"),
@@ -21031,8 +21031,13 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         + "#h-wc { will-change: transform } #h-thick { text-decoration-thickness: 2px } "
         + "#h-thickbad { text-decoration-thickness: banana } #h-osb { overscroll-behavior-block: contain } "
         + "#h-sm { scroll-margin: 1px 2px } #h-mt { mask-type: alpha } "
-        + "#h-pv { position-visibility: anchors-valid } #h-vtn { view-transition-name: foo } "
-        + "#par284 { ruby-align: space-between; z-index: 5 }";
+        + "#h-pv { position-visibility: anchor-visible } #h-vtn { view-transition-name: foo } "
+        + "#par284 { ruby-align: space-between; z-index: 5 }"
+        + "#h-ciw { contain-intrinsic-width: none } #h-mis { min-intrinsic-sizing: zero-if-scroll } "
+        + "#h-pav { position-visibility: anchor-valid } #h-pan { position-anchor: match-parent } "
+        + "#h-sor { slider-orientation: top-to-bottom } #h-fsc { field-sizing: content } "
+        + "#h-mbw { mask-border-width: 2px } #h-sit { scroll-initial-target: nearest } "
+        + "#par2 { orphans: 5; tab-size: 4; text-decoration-skip-ink: none; accent-color: red; caret-shape: bar; interpolate-size: allow-keywords }";
     var tailPage284 = "<html><head><style>"
         + string.Join("", tailRows284.Select(r => $"#{r.Id} {{{r.Prop}: tail-probe}}"))
         + tailHandCss284 + "</style></head><body>"
@@ -21046,6 +21051,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         + "<div id=\"h-wc\"></div><div id=\"h-thick\"></div><div id=\"h-thickbad\"></div>"
         + "<div id=\"h-osb\"></div><div id=\"h-sm\"></div><div id=\"h-mt\"></div>"
         + "<div id=\"h-pv\"></div><div id=\"h-vtn\"></div>"
+        + "<div id=\"h-ciw\"></div><div id=\"h-mis\"></div><div id=\"h-pav\"></div>"
+        + "<div id=\"h-pan\"></div><div id=\"h-sor\"></div><div id=\"h-fsc\"></div>"
+        + "<div id=\"h-mbw\"></div><div id=\"h-sit\"></div>"
+        + "<div id=\"par2\"><div id=\"kid2\"></div></div>"
         + "</body></html>";
     var tailFetch284 = new StorageFetcher();
     using var tailView284 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), tailFetch284), tailFetch284, networkGrant);
@@ -21073,11 +21082,18 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(C284("h-cont", "container-name") == "myapp" && C284("h-cont", "container-type") == "size", "284: container splits name and type");
     Check(C284("h-anim", "animation") == "spin 2s" && C284("h-trans", "transition") == "opacity 1s", "284: animation and transition store the shorthand with no expansion");
     Check(C284("h-wc", "will-change") == "transform", "284: will-change carries the value");
-    Check(C284("plain284", "z-index") == "auto" && C284("plain284", "ruby-align") == "start", "284: unset z-index and ruby-align read their initials");
+    Check(C284("plain284", "z-index") == "auto" && C284("plain284", "ruby-align") == "space-around", "284: unset z-index and ruby-align read their initials");
     Check(C284("h-thick", "text-decoration-thickness") == "2px" && C284("h-thickbad", "text-decoration-thickness") == "auto", "284: text-decoration-thickness validates lengths");
     Check(C284("h-osb", "overscroll-behavior-y") == "contain", "284: overscroll-behavior-block maps to y");
     Check(C284("h-sm", "scroll-margin-top") == "1px" && C284("h-sm", "scroll-margin-right") == "2px", "284: scroll-margin fans out");
-    Check(C284("h-mt", "mask-type") == "alpha" && C284("h-pv", "position-visibility") == "anchors-valid" && C284("h-vtn", "view-transition-name") == "foo", "284: tail keywords and names read back");
+    Check(C284("h-mt", "mask-type") == "alpha" && C284("h-pv", "position-visibility") == "anchor-visible" && C284("h-vtn", "view-transition-name") == "foo", "284: tail keywords and names read back");
+    Check(C284("plain284", "contain-intrinsic-width") == "none" && C284("plain284", "contain-intrinsic-height") == "none" && C284("plain284", "contain-intrinsic-block-size") == "none" && C284("plain284", "contain-intrinsic-inline-size") == "none", "284: unset contain-intrinsic-* read none (css-sizing-4; Chrome 158)");
+    Check(C284("plain284", "min-intrinsic-sizing") == "legacy" && C284("plain284", "field-sizing") == "fixed" && C284("plain284", "mask-border-width") == "auto", "284: unset sizing tail reads spec initials (css-sizing-4, css-forms-1, webref css-masking-1; Chrome 158 for field-sizing)");
+    Check(C284("plain284", "position-visibility") == "anchor-visible" && C284("plain284", "scroll-initial-target") == "none" && C284("plain284", "position-anchor") == "normal" && C284("plain284", "slider-orientation") == "auto", "284: unset anchor and snap tail reads spec initials (webref; Chrome 158 where exposed)");
+    Check(C284("h-ciw", "contain-intrinsic-width") == "none" && C284("h-mis", "min-intrinsic-sizing") == "zero-if-scroll" && C284("h-fsc", "field-sizing") == "content" && C284("h-mbw", "mask-border-width") == "2px" && C284("h-sit", "scroll-initial-target") == "nearest", "284: corrected tail values validate and read back");
+    Check(C284("h-pav", "position-visibility") == "anchor-valid" && C284("h-pan", "position-anchor") == "match-parent" && C284("h-sor", "slider-orientation") == "top-to-bottom", "284: current-spec keyword forms validate and read back");
+    Check(C284("kid2", "orphans") == "5" && C284("kid2", "tab-size") == "4" && C284("kid2", "text-decoration-skip-ink") == "none", "284: orphans, tab-size and skip-ink inherit to the child (spec; Chrome 158)");
+    Check(C284("kid2", "accent-color") == "red" && C284("kid2", "caret-shape") == "bar" && C284("kid2", "interpolate-size") == "allow-keywords", "284: accent-color, caret-shape and interpolate-size inherit to the child (spec; Chrome 158)");
     Console.WriteLine("Browser property-tail checks passed");
 }
 else Console.WriteLine("284: skipped (no Lexbor/JSC)");
