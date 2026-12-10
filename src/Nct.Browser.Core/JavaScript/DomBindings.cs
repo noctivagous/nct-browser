@@ -7546,6 +7546,9 @@ internal sealed class DomBindings : IDisposable
         var target = AnimationTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
         target.Bindings.SettleAllScriptAnimations();
+        if (target.Js?.BridgeId is { } stateBridgeId
+            && target.Bindings.animations?.GetScriptAnimationState(stateBridgeId) is { } state)
+            return MakeString(ctx, state.PlayState);
         return MakeString(ctx, target.Bindings.LookupAnimation(target)?.PlayState ?? "idle");
     }
 
@@ -7555,6 +7558,9 @@ internal sealed class DomBindings : IDisposable
         var target = AnimationTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
         target.Bindings.SettleAllScriptAnimations();
+        if (target.Js?.BridgeId is { } timeBridgeId
+            && target.Bindings.animations?.GetScriptAnimationState(timeBridgeId) is { } record)
+            return JSValueMakeNumber(ctx, record.CurrentTimeMs);
         var snapshot = target.Bindings.LookupAnimation(target);
         return snapshot is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, snapshot.CurrentTimeMs);
     }

@@ -72,6 +72,13 @@ public interface IAnimationBridge
     bool SetScriptStartTime(string animationId, double startTimeMs);
     double? GetScriptStartTime(string animationId);
 
+    /// <summary>One script record's own play state and current
+    /// time (null when the record is gone): the record-direct
+    /// read behind the Animation playState/currentTime getters,
+    /// sampled on the host clock, so a finished non-filling
+    /// record reads its own state although the listing omits it.</summary>
+    AnimationSnapshot? GetScriptAnimationState(string animationId);
+
     /// <summary>Moves a script record to another target (effect
     /// target assignment) or marks its effect null.</summary>
     bool SetScriptTarget(string animationId, string? nodeId, bool hasEffect);

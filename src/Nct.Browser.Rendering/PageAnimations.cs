@@ -410,6 +410,20 @@ internal sealed class PageAnimationState
             ? record.StartMs((now - record.TimelineOrigin).TotalMilliseconds)
             : null;
 
+    /// <summary>One script record's own play state and current
+    /// time at the page clock (the record-direct read behind the
+    /// Animation playState/currentTime getters): the same values
+    /// the listing row carries for a listed record, without the
+    /// finished non-filling skip, so an unlisted finished record
+    /// still reads its own state (null when the record is gone).</summary>
+    public AnimationSnapshot? GetScriptAnimationState(string id, TimeSpan now)
+    {
+        if (!scripts.TryGetValue(id, out var record)) return null;
+        double tl = (now - record.TimelineOrigin).TotalMilliseconds;
+        return new(record.Id, "Animation", "", record.PlayState(tl), record.LocalMs(tl),
+            record.StartMs(tl), record.Generation, record.ScriptId);
+    }
+
     public bool SetScriptTarget(string id, string? nodeId, bool hasEffect) =>
         WithScript(id, record =>
         {

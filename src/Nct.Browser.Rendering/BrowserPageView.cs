@@ -316,6 +316,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal double? GetScriptPageStartTime(string id) =>
         current is not null ? current.Animations.GetScriptStartTime(id, AnimationNow) : null;
 
+    internal AnimationSnapshot? GetScriptPageAnimationState(string id) =>
+        current is not null ? current.Animations.GetScriptAnimationState(id, AnimationNow) : null;
+
     internal bool SetScriptPageTarget(string id, string? nodeId, bool hasEffect) =>
         current is not null && current.Animations.SetScriptTarget(id, nodeId, hasEffect);
 
@@ -5475,6 +5478,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             view.SetScriptPageStartTime(animationId, startTimeMs);
 
         public double? GetScriptStartTime(string animationId) => view.GetScriptPageStartTime(animationId);
+
+        public AnimationSnapshot? GetScriptAnimationState(string animationId) =>
+            view.GetScriptPageAnimationState(animationId);
 
         public bool SetScriptTarget(string animationId, string? nodeId, bool hasEffect) =>
             view.SetScriptPageTarget(animationId, nodeId, hasEffect);
