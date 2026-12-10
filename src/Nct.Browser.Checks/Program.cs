@@ -20903,6 +20903,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         {
             "/a-sw.js" => (200, "Content-Type: application/javascript",
                 "var events = []; addEventListener('install', function (e) { events.push('install'); }); addEventListener('activate', function (e) { events.push('activate'); }); onfetch = function (e) { if (e.request.url.indexOf('/a/') >= 0) e.respondWith(new Response(events.join(','))); };"),
+            "/a/sw.js" => (200, "Content-Type: application/javascript",
+                "var events = []; addEventListener('install', function (e) { events.push('install'); }); addEventListener('activate', function (e) { events.push('activate'); }); onfetch = function (e) { if (e.request.url.indexOf('/a/') >= 0) e.respondWith(new Response(events.join(','))); };"),
             "/nav-sw.js" => (200, "Content-Type: application/javascript",
                 "onfetch = function (e) { if (e.request.url.indexOf('/nav/synth') >= 0) e.respondWith(new Response('<title>sw-nav</title><p>synth</p>', { headers: { 'content-type': 'text/html' } })); };"),
             "/wait-sw.js" => (200, "Content-Type: application/javascript",
@@ -21010,8 +21012,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     var swPlain = await SW286("navigator.serviceWorker.register('/plain-sw.js', { scope: '/plain/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name + ':' + e.message; });");
     Check(swPlain is not null && swPlain.StartsWith("TypeError:", StringComparison.Ordinal) && swPlain.Contains("MIME"),
         "286: a worker script refused by the MIME gate rejects registration and never executes (saw: " + (swPlain ?? "none") + ")");
-    Check(await SW286("navigator.serviceWorker.register('/a-sw.js', { scope: '/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });") == "SecurityError",
-        "286: a scope wider than the script directory rejects without a Service-Worker-Allowed header");
+    var swScope = await SW286("navigator.serviceWorker.register('/a/sw.js', { scope: '/' }).then(function () { window.__sw286 = 'no-throw'; }, function (e) { window.__sw286 = e.name; });");
+    Check(swScope == "SecurityError",
+        "286: a scope wider than the script directory rejects without a Service-Worker-Allowed header (saw: " + (swScope ?? "none") + ")");
     Check(await SW286("var r; navigator.serviceWorker.register('/v-sw.js', { scope: '/v/' }).then(function (reg) { r = reg; r.onupdatefound = function () { window.__uf = 'fired'; }; return r.update().then(function (u) { window.__sw286 = u.scope; }); });") == Base() + "/v/",
         "286: update with identical bytes resolves the same registration");
     Check((swView.Evaluate("window.__uf") as string ?? "none") == "none",
