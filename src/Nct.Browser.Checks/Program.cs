@@ -20718,6 +20718,10 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         == "TypeError|only-if-cached,same-origin", "283: only-if-cached requires same-origin mode");
     Check(S283("(function(){var same=new Request('/p283').url;var o=[];var d=new Request('http://127.0.0.1:9/x');o.push(d.referrer);o.push(d.referrerPolicy);o.push(new Request('http://127.0.0.1:9/x',{referrer:''}).referrer===''?'empty':'NONEMPTY');o.push(new Request('http://127.0.0.1:9/x',{referrer:same}).referrer===same?'same':'DIFFERENT');o.push(new Request('http://127.0.0.1:9/x',{referrer:'https://other.test/p'}).referrer);o.push(new Request('http://127.0.0.1:9/x',{referrer:'about:client'}).referrer);try{new Request('http://127.0.0.1:9/x',{referrer:'http://'});o.push('NO-THROW');}catch(e){o.push(e.name);}var b=new Request('http://127.0.0.1:9/x',{referrer:same,referrerPolicy:'no-referrer'});var r2=new Request(b,{method:'POST',body:'x'});o.push(r2.referrer==='about:client'&&r2.referrerPolicy===''?'reset':'KEPT');var r3=new Request(b);o.push(r3.referrer===same&&r3.referrerPolicy==='no-referrer'?'kept':'LOST');return o.join('|');})()")
         == "about:client||empty|same|about:client|about:client|TypeError|reset|kept", "283: referrer defaults, processing, getter mapping, and non-empty-init reset");
+    Check(S283("(function(){var same=new Request('/p283').url;var b=new Request(same,{referrerPolicy:'origin'});var r=new Request(b,{referrer:same});return (r.referrer===same?'same':'DIFFERENT')+'|'+r.referrerPolicy;})()")
+        == "same|", "283: init referrer alone still resets the copied referrer policy");
+    Check(S283("(function(){var same=new Request('/p283').url;var b=new Request(same,{referrerPolicy:'origin'});var r=new Request(b,{referrer:same,referrerPolicy:'no-referrer'});return (r.referrer===same?'same':'DIFFERENT')+'|'+r.referrerPolicy;})()")
+        == "same|no-referrer", "283: init referrer plus referrerPolicy override the reset together");
     Check(S283("(function(){var r=new Request('http://127.0.0.1:9/x',{referrerPolicy:'origin'});return [r.destination,r.isReloadNavigation,r.isHistoryNavigation,r.duplex,r.referrerPolicy].join('|');})()")
         == "|false|false|half|origin", "283: destination, reload/history flags, duplex and referrerPolicy read defaults");
     Check(await T283("(async () => { var r = Response.json({a:1}); var o = r.status+'|'+(await r.text())+'|'+r.headers.get('content-type'); var r2 = Response.json([1], {status:201, headers:{'Content-Type':'text/x'}}); o+='|'+r2.status+'|'+(await r2.text())+'|'+r2.headers.get('content-type')+'|'+r2.type; var e=''; try{Response.json('x',{status:204});}catch(er){e+=er.name;} try{var c={};c.self=c;Response.json(c);}catch(er){e+=er.name;} try{Response.json(undefined);}catch(er){e+=er.name;} try{Response.json('x',5);}catch(er){e+=er.name;} window.__x283 = o+'|'+e; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
@@ -20764,8 +20768,14 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
             && Norm283b(posts[4].ContentType) == "text/xml" && System.Text.Encoding.UTF8.GetString(posts[4].Body ?? []) == "s2",
             "283: the wire Content-Types are the per-kind defaults (none for a typeless Blob) with explicit winning");
     }
-    Check(await T283("(async () => { var r=await fetch('/m',{method:'delete'}); var o=await r.text(); try{await fetch('/m',{method:'patch'});}catch(e){o+='|'+e.name;} try{await fetch('/data',{method:'Connect'});}catch(e){o+='|'+e.name;} window.__x283 = o; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
-        == "m|TypeError|TypeError", "283: delete normalises on the wire; raw lowercase and forbidden methods fail");
+    // The patch arm of the old pin passed via the fixture's method
+    // refusal, not product behaviour, so it is dropped here (the
+    // Request-object 'patch' case-keeping stays pinned above); the
+    // wire note lives on checklist row B8.
+    var deleteWireBefore = m283.Requests.Count(r => r.Path == "/m" && r.Method == "DELETE");
+    Check(await T283("(async () => { var r=await fetch('/m',{method:'delete'}); var o=await r.text(); try{await fetch('/data',{method:'Connect'});}catch(e){o+='|'+e.name;} window.__x283 = o; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
+        == "m|TypeError" && m283.Requests.Count(r => r.Path == "/m" && r.Method == "DELETE") == deleteWireBefore + 1,
+        "283: delete resolves and arrives normalised as DELETE; a forbidden method rejects at construction");
     Check(await T283("(async () => { var r=await fetch('/redir2'); var o=(await r.text())+'|'+r.redirected+'|'+r.url.endsWith('/data'); var e=''; try{await fetch('/redir-same',{redirect:'error'});}catch(ex){e=ex.name;} var m=await fetch('/redir-same',{redirect:'manual'}); var d=await fetch('/data',{redirect:'manual'}); window.__x283 = o+'|'+e+'|'+m.status+'|'+m.type+'|'+d.status+'|'+d.type; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")
         == "s2-data|true|true|TypeError|0|opaqueredirect|200|basic", "283: follow resolves the chain, error rejects, manual answers opaqueredirect");
     Check(await T283("(async () => { var b=new Request('/data',{method:'POST',body:'x'}); await b.text(); var o=''; try{await fetch(b);}catch(e){o+=e.name;} try{new Request(b);}catch(e){o+='|'+e.name;} window.__x283 = o; })().catch(e => window.__x283 = 'UNCAUGHT:'+e.name)")

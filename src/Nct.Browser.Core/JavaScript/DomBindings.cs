@@ -5086,12 +5086,18 @@ internal sealed class DomBindings : IDisposable
     private string? ApplyRequestInit(IntPtr ctx, IntPtr init, RequestState state, bool inputWasRequest)
     {
         // Fetch §5.4: a non-empty init on a Request input resets the
-        // referrer to "client" and the policy to "" unless init sets
-        // them (service-worker redirect sanitising; origin/URL-list
+        // referrer to "client" and the policy to "" unconditionally,
+        // before the init members below override them individually
+        // (service-worker redirect sanitising; origin/URL-list
         // have no bridge observable and stay).
         var initNonEmpty = new[] { "method", "headers", "body", "referrer", "referrerPolicy", "mode",
             "credentials", "cache", "redirect", "integrity", "keepalive", "signal", "duplex", "priority", "window" }
             .Any(n => GetNamedProp(ctx, init, n) is { } p && p != IntPtr.Zero && !JSValueIsUndefined(ctx, p));
+        if (inputWasRequest && initNonEmpty)
+        {
+            state.Referrer = "client";
+            state.ReferrerPolicy = "";
+        }
         var methodProp = GetNamedProp(ctx, init, "method");
         if (methodProp != IntPtr.Zero && !JSValueIsUndefined(ctx, methodProp) && !JSValueIsNull(ctx, methodProp))
         {
@@ -5170,11 +5176,6 @@ internal sealed class DomBindings : IDisposable
             if (ProcessReferrer(ToManagedString(ctx, referrerProp)) is not { } referrer)
                 return "referrer (does not resolve against the page URL).";
             state.Referrer = referrer;
-        }
-        else if (inputWasRequest && initNonEmpty)
-        {
-            state.Referrer = "client";
-            state.ReferrerPolicy = "";
         }
         var referrerPolicyProp = GetNamedProp(ctx, init, "referrerPolicy");
         if (referrerPolicyProp != IntPtr.Zero && !JSValueIsUndefined(ctx, referrerPolicyProp) && !JSValueIsNull(ctx, referrerPolicyProp))
