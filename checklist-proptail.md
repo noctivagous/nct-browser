@@ -1,0 +1,946 @@
+# checklist-proptail: CSS property long tail (section 284 programme)
+
+Source of truth: the W3C property index (https://www.w3.org/Style/CSS/all-properties.en.html,
+fetched 2026-12-09; 876 unique property names) and the CSS Snapshot per-property spec boxes.
+Home spec below is the first index row for the property.
+
+How unknown properties are treated (census finding): the cascade has no drop for
+unknown properties. `CssStylesheet.ParseDeclarations` keeps every colon-bearing
+declaration (malformed ones are dropped WITH a sheet diagnostic); `Cascade.OfferValue`
+stores every winner that passes the display filter (`IsImplementedDisplayValue`) and the
+closed-keyword filter (`IsValidKeywordValue`, only for tabled properties). Everything else
+is kept as raw specified text in `ComputedStyle.Values`, and `getComputedStyle` reads that
+store verbatim (via `GetAnimatedProperty`). So at candidate start the whole tail was
+NOT-PARSED-but-STORED-VERBATIM: no per-spec validation, no initial, no inheritance flag
+beyond the 19-property `InheritedProperties` set, absence (`""`) when unset.
+
+## Census counts
+
+| status | at start | at end |
+| --- | --- | --- |
+| NAMED-GAP (no row) | 0 | 1 |
+| NEW-KEYWORD | 0 | 133 |
+| NEW-KEYWORD+TYPED | 0 | 43 |
+| NEW-SHORTHAND | 0 | 15 |
+| NEW-SHORTHAND (no row: Chrome leaves it unserialised) | 0 | 6 |
+| NEW-STRING | 0 | 349 |
+| NEW-STRING+NAMED-GAP | 0 | 16 |
+| NEW-TYPED | 0 | 41 |
+| NOT-PARSED (stored verbatim) | 596 | 0 |
+| OUT-OF-SCOPE/UNRESOLVED | 80 | 80 |
+| PARSED+STORED | 84 | 83 |
+| STORED (verbatim, pre-existing) | 116 | 109 |
+
+In-scope rows: 796 (876 index - 79 OUT-OF-SCOPE - 1 UNRESOLVED-SOURCE).
+New/changed by the candidate: 597 table rows + 6 shorthand-only expansions
+(inset/overflow/gap, which keep their pre-existing stored rows, and
+place-content/items/self, which Chrome leaves unserialised) + `all` recorded as a named gap.
+
+## Rows (property | home spec | initial | inherited | end status | note)
+
+- accent-color | CSS Basic User Interface Module Level 4 | auto | true | NEW-TYPED |  
+- align-content | CSS Box Alignment Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- align-items | CSS Box Alignment Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- alignment-baseline | CSS Inline Layout Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- align-self | CSS Box Alignment Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- all | CSS Cascading and Inheritance Level 3 | (universal reset) | - | NAMED-GAP (no row) | Universal reset needs an engine-wide initial table; absence semantics for existing properties preclude it (named gap).
+- anchor-default | CSS Anchor Positioning | (none injected) | false | NEW-STRING | ED box unverified: storage only, no initial or keyword check.
+- anchor-name | CSS Anchor Positioning Module Level 1 | none | false | NEW-STRING | 
+- anchor-scope | CSS Anchor Positioning Module Level 1 | none | false | NEW-STRING | 
+- anchor-scroll | CSS Anchor Positioning | none | false | NEW-KEYWORD | 
+- animation | CSS Animations Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Animation shorthand layer grammar: no expansion (named gap).
+- animation-composition | CSS Animations Level 2 | replace | false | NEW-KEYWORD | 
+- animation-delay | CSS Animations Level 2 | (none injected) | false | NEW-SHORTHAND | 
+- animation-delay-end | CSS Animations Level 2 | 0s | false | NEW-STRING | 
+- animation-delay-start | CSS Animations Level 2 | 0s | false | NEW-STRING | 
+- animation-direction | CSS Animations Level 1 | normal | false | NEW-KEYWORD | 
+- animation-duration | CSS Animations Level 2 | 0s | false | NEW-STRING | 
+- animation-fill-mode | CSS Animations Level 1 | none | false | NEW-KEYWORD | 
+- animation-iteration-count | CSS Animations Level 1 | 1 | false | NEW-KEYWORD+TYPED | 
+- animation-name | CSS Animations Level 1 | none | false | NEW-STRING | 
+- animation-play-state | CSS Animations Level 1 | running | false | NEW-KEYWORD | 
+- animation-range | Scroll-driven Animations | (none injected) | false | NEW-SHORTHAND | 
+- animation-range-center | Pointer-driven Animations Module Level 1 | (none injected) | false | NEW-STRING | Scroll-driven range-center grammar unverified: storage only.
+- animation-range-end | Scroll-driven Animations | normal | false | NEW-STRING | 
+- animation-range-start | Scroll-driven Animations | normal | false | NEW-STRING | 
+- animation-timeline | CSS Animations Level 2 | auto | false | NEW-STRING | 
+- animation-timing-function | CSS Animations Level 1 | ease | false | NEW-STRING | 
+- animation-trigger | Animation Triggers | (none injected) | false | NEW-STRING | Animation Triggers ED box unverified: storage only.
+- appearance | CSS Basic User Interface Module Level 4 | none | false | NEW-STRING | 
+- aspect-ratio | CSS Box Sizing Module Level 4 | auto | false | NEW-KEYWORD | 
+- azimuth | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- backdrop-filter | Filter Effects Module Level 2 | none | false | NEW-STRING | 
+- backface-visibility | CSS 3D Transforms Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- background | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- background-attachment | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-blend-mode | Compositing and Blending Level 1 | normal | false | NEW-KEYWORD | 
+- background-clip | CSS Backgrounds Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-color | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-image | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-image-transform | CSS Logical Properties and Values Level 1 | (none injected) | false | NEW-STRING | Logical 1 transform grammar unverified: storage only.
+- background-origin | CSS Backgrounds Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-position | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-position-block | CSS Backgrounds Module Level 4 | 0% | false | NEW-STRING | 
+- background-position-inline | CSS Backgrounds Module Level 4 | 0% | false | NEW-STRING | 
+- background-position-x | CSS Backgrounds Module Level 4 | 0% | false | NEW-STRING | Not set by the background shorthand in this engine (named micro-gap).
+- background-position-y | CSS Backgrounds Module Level 4 | 0% | false | NEW-STRING | Not set by the background shorthand in this engine (named micro-gap).
+- background-repeat | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-repeat-block | CSS Backgrounds Module Level 4 | repeat | false | NEW-STRING | 
+- background-repeat-inline | CSS Backgrounds Module Level 4 | repeat | false | NEW-STRING | 
+- background-repeat-x | CSS Backgrounds Module Level 4 | repeat | false | NEW-KEYWORD | 
+- background-repeat-y | CSS Backgrounds Module Level 4 | repeat | false | NEW-KEYWORD | 
+- background-size | CSS Backgrounds Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- background-tbd | CSS Backgrounds Module Level 4 | - | - | OUT-OF-SCOPE (index placeholder entry, no definition) |
+- baseline-shift | CSS Inline Layout Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- baseline-source | CSS Inline Layout Module Level 3 | auto | false | NEW-KEYWORD | 
+- block-ellipsis | CSS Overflow Module Level 4 | clip | true | NEW-STRING |  
+- block-overflow | CSS Overflow Module Level 3 | clip | false | NEW-STRING | 
+- block-size | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- block-step | CSS Rhythmic Sizing Module Level 1 | (none injected) | false | NEW-STRING | Rhythmic Sizing ED initial/inheritance unverified: no defaults injected.
+- block-step-align | CSS Rhythmic Sizing Module Level 1 | (none injected) | false | NEW-STRING | Rhythmic Sizing ED initial/inheritance unverified: no defaults injected.
+- block-step-insert | CSS Rhythmic Sizing Module Level 1 | (none injected) | false | NEW-STRING | Rhythmic Sizing ED initial/inheritance unverified: no defaults injected.
+- block-step-round | CSS Rhythmic Sizing Module Level 1 | (none injected) | false | NEW-STRING | Rhythmic Sizing ED initial/inheritance unverified: no defaults injected.
+- block-step-size | CSS Rhythmic Sizing Module Level 1 | (none injected) | false | NEW-STRING | Rhythmic Sizing ED initial/inheritance unverified: no defaults injected.
+- bookmark-label | CSS Generated Content Module Level 3 | content | false | NEW-STRING | Initial content is the common UA value: recorded, not normative.
+- bookmark-level | CSS Generated Content Module Level 3 | none | false | NEW-KEYWORD+TYPED | 
+- bookmark-state | CSS Generated Content Module Level 3 | open | false | NEW-KEYWORD | 
+- border | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-block | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-block-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-block-color | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-end | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-block-end-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-block-end-color | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-end-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-block-end-style | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-end-width | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-start | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-block-start-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-block-start-color | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-start-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-block-start-style | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-start-width | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-style | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-block-width | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-bottom | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-bottom-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-bottom-color | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-bottom-left-radius | CSS Backgrounds and Borders Module Level 3 | 0 | false | NEW-TYPED | 
+- border-bottom-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 radius mapping unverified: storage only.
+- border-bottom-right-radius | CSS Backgrounds and Borders Module Level 3 | 0 | false | NEW-TYPED | 
+- border-bottom-style | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-bottom-width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-boundary | CSS Round Display Level 1 | (none injected) | true | NEW-STRING | Round Display box unverified: storage only.
+- border-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-clip-bottom | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-clip-left | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-clip-right | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-clip-top | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-collapse | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-color | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-end-end-radius | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-end-start-radius | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-image | CSS Backgrounds and Borders Module Level 3 | (none injected) | false | NEW-STRING+NAMED-GAP | Border-image slice grammar: no expansion (named gap).
+- border-image-outset | CSS Backgrounds and Borders Module Level 3 | 0 | false | NEW-STRING | 
+- border-image-repeat | CSS Backgrounds and Borders Module Level 3 | stretch | false | NEW-KEYWORD | 
+- border-image-slice | CSS Backgrounds and Borders Module Level 3 | 100% | false | NEW-STRING | 
+- border-image-source | CSS Backgrounds and Borders Module Level 3 | none | false | NEW-STRING | 
+- border-image-transform | CSS Logical Properties and Values Level 1 | (none injected) | false | NEW-STRING | Logical 1 transform grammar unverified: storage only.
+- border-image-width | CSS Backgrounds and Borders Module Level 3 | 1 | false | NEW-STRING | 
+- border-inline | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-inline-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-inline-color | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-end | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-inline-end-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-inline-end-color | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-end-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-inline-end-style | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-end-width | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-start | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-inline-start-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-inline-start-color | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-start-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-inline-start-style | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-start-width | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-style | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-inline-width | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-left | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-left-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-left-color | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-left-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 radius mapping unverified: storage only.
+- border-left-style | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-left-width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-limit | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-radius | CSS Backgrounds and Borders Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-right | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-right-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-right-color | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-right-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 radius mapping unverified: storage only.
+- border-right-style | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-right-width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-spacing | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-start-end-radius | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-start-start-radius | CSS Borders and Box Decorations Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-style | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-top | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- border-top-clip | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- border-top-color | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-top-left-radius | CSS Backgrounds and Borders Module Level 3 | 0 | false | NEW-TYPED | 
+- border-top-radius | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 radius mapping unverified: storage only.
+- border-top-right-radius | CSS Backgrounds and Borders Module Level 3 | 0 | false | NEW-TYPED | 
+- border-top-style | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-top-width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- border-width | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- bottom | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- box-align | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-decoration-break | CSS Fragmentation Module Level 4 | slice | false | NEW-KEYWORD | 
+- box-direction | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-flex | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-flex-group | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-lines | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-ordinal-group | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-orient | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-pack | Flexible Box Layout Module | - | - | OUT-OF-SCOPE (obsolete flexbox) |
+- box-shadow | CSS Backgrounds and Borders Module Level 3 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- box-shadow-blur | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 sub-property: no standalone initial; storage only.
+- box-shadow-color | CSS Borders and Box Decorations Module Level 4 | currentcolor | false | NEW-TYPED | 
+- box-shadow-offset | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 sub-property: no standalone initial; storage only.
+- box-shadow-position | CSS Borders and Box Decorations Module Level 4 | outset | false | NEW-KEYWORD | Borders 4 sub-property shape uncertain: keyword pair with outset default.
+- box-shadow-spread | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 sub-property: no standalone initial; storage only.
+- box-sizing | CSS Box Sizing Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- box-snap | CSS Line Grid Module Level 1 | (none injected) | true | NEW-STRING | Line Grid box unverified: storage only.
+- box-suppress | CSS Display Module Level 3 | show | false | NEW-KEYWORD | 
+- break-after | CSS Fragmentation Module Level 4 | auto | false | NEW-KEYWORD | 
+- break-before | CSS Fragmentation Module Level 4 | auto | false | NEW-KEYWORD | 
+- break-inside | CSS Fragmentation Module Level 4 | auto | false | NEW-KEYWORD | 
+- caption-side | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- caret | CSS Basic User Interface Module Level 4 | auto | true | NEW-SHORTHAND |  
+- caret-animation | CSS Basic User Interface Module Level 4 | auto | true | NEW-KEYWORD |  
+- caret-color | CSS Basic User Interface Module Level 3 (CSS3 UI) | auto | true | NEW-TYPED |  
+- caret-shape | CSS Basic User Interface Module Level 4 | auto | true | NEW-KEYWORD |  
+- clear | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- clear-after | CSS Basic Box Model Level 3 | (none injected) | false | NEW-STRING | Basic Box 3 box unverified: storage only.
+- clip | CSS 2.1 | auto | false | NEW-STRING | 
+- clip-path | CSS Masking Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- clip-rule | CSS Masking Module Level 1 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- color | CSS 2.1 | (pre-existing) | true | STORED (verbatim, pre-existing) (unchanged) |
+- color-adjust | CSS Color Adjustment Module Level 1 | economy | true | NEW-KEYWORD | 
+- color-interpolation-filters | Filter Effects Module Level 1 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- color-scheme | CSS Color Adjustment Module Level 1 | normal | true | NEW-STRING | 
+- column-count | CSS Multi-column Layout Module Level 2 | auto | false | NEW-KEYWORD+TYPED | 
+- column-fill | CSS Multi-column Layout Module Level 2 | balance | false | NEW-KEYWORD | 
+- column-gap | CSS Gaps Module Level 1 | normal | false | NEW-KEYWORD+TYPED | 
+- column-height | CSS Multi-column Layout Module Level 2 | auto | false | NEW-KEYWORD+TYPED | 
+- column-rule | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Gap Decorations column rule width/style/color mapping: no expansion (named gap).
+- column-rule-break | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-color | CSS Gaps Module Level 1 | currentcolor | false | NEW-TYPED | 
+- column-rule-edge-inset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-edge-inset-end | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-edge-inset-start | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-cap | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-cap-end | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-cap-start | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-end | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-junction | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-junction-end | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-junction-start | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-inset-start | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-interior-inset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-interior-inset-end | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-interior-inset-start | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-outset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-style | CSS Gaps Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- column-rule-visibility-items | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- column-rule-width | CSS Gaps Module Level 1 | medium | false | NEW-KEYWORD+TYPED | 
+- columns | CSS Multi-column Layout Module Level 2 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- column-span | CSS Multi-column Layout Module Level 2 | none | false | NEW-KEYWORD | 
+- column-width | CSS Multi-column Layout Module Level 2 | auto | false | NEW-KEYWORD+TYPED | 
+- column-wrap | CSS Multi-column Layout Module Level 2 | (none injected) | false | NEW-STRING | Multicol 2 wrap grammar unverified: storage only.
+- contain | CSS Containment Module Level 1 | none | false | NEW-KEYWORD | 
+- container | CSS Conditional Rules Module Level 5 | none | false | NEW-SHORTHAND | 
+- container-name | CSS Conditional Rules Module Level 5 | none | false | NEW-STRING | 
+- container-type | CSS Conditional Rules Module Level 5 | normal | false | NEW-KEYWORD | 
+- contain-intrinsic-block-size | CSS Box Sizing Module Level 4 | none | false | NEW-KEYWORD+TYPED |  
+- contain-intrinsic-height | CSS Box Sizing Module Level 4 | none | false | NEW-KEYWORD+TYPED |  
+- contain-intrinsic-inline-size | CSS Box Sizing Module Level 4 | none | false | NEW-KEYWORD+TYPED |  
+- contain-intrinsic-size | CSS Box Sizing Module Level 4 | (none injected) | false | NEW-SHORTHAND | 
+- contain-intrinsic-width | CSS Box Sizing Module Level 4 | none | false | NEW-KEYWORD+TYPED |  
+- content | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- content-visibility | CSS Containment Module Level 2 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- continue | CSS Overflow Module Level 4 | auto | false | NEW-STRING | Overflow 4 continue grammar unverified: storage only, initial auto.
+- corner | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING+NAMED-GAP | Borders 4 corner shorthand mapping unverified: no expansion (named gap).
+- corner-block-end | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-block-end-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-block-start | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-block-start-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-bottom | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-bottom-left | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-bottom-left-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-bottom-right | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-bottom-right-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-bottom-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-end-end | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-end-end-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-end-start | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-end-start-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-inline-end | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-inline-end-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-inline-start | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-inline-start-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-left | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-left-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-right | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-right-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-start-end | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-start-end-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-start-start | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-start-start-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-top | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-top-left | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-top-left-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-top-right | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-top-right-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- corner-top-shape | CSS Borders and Box Decorations Module Level 4 | (none injected) | false | NEW-STRING | Borders 4 box unverified: storage only.
+- counter-increment | CSS 2.1 | none | false | NEW-STRING | 
+- counter-reset | CSS 2.1 | none | false | NEW-STRING | 
+- counter-set | CSS Lists and Counters Module Level 3 | none | false | NEW-STRING | 
+- cue | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- cue-after | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- cue-before | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- cursor | CSS 2.1 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- direction | CSS 2.1 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- display | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- display-box | CSS Display Module Level 3 | (none injected) | false | NEW-STRING | Display 3 decomposition longhand: box unverified, storage only.
+- display-extras | CSS Display Module Level 3 | (none injected) | false | NEW-STRING | Display 3 decomposition longhand: box unverified, storage only.
+- display-inside | CSS Display Module Level 3 | (none injected) | false | NEW-STRING | Display 3 decomposition longhand: box unverified, storage only.
+- display-list | CSS Display Module Level 3 | (none injected) | false | NEW-STRING | Display 3 decomposition longhand: box unverified, storage only.
+- display-outside | CSS Display Module Level 3 | (none injected) | false | NEW-STRING | Display 3 decomposition longhand: box unverified, storage only.
+- display-visibility | CSS Display Module Level 4 | (none injected) | false | NEW-STRING | Display 4 box unverified: storage only.
+- dominant-baseline | CSS Inline Layout Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- dynamic-range-limit | CSS Color HDR Module Level 1 | (none injected) | true | NEW-STRING | HDR box unverified: storage only.
+- elevation | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- empty-cells | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- event-trigger | Animation Triggers | (none injected) | false | NEW-STRING | Animation Triggers ED box unverified: storage only.
+- event-trigger-name | Animation Triggers | (none injected) | false | NEW-STRING | Animation Triggers ED box unverified: storage only.
+- event-trigger-source | Animation Triggers | (none injected) | false | NEW-STRING | Animation Triggers ED box unverified: storage only.
+- field-sizing | CSS Form Control Styling Level 1 | fixed | false | NEW-KEYWORD |  
+- fill | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-break | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-color | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-image | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-opacity | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-origin | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-position | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-repeat | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-rule | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- fill-size | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- filter | Filter Effects Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- fit-tolerance | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 ED box unverified: storage only.
+- flex | CSS Flexible Box Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- flex-basis | CSS Flexible Box Layout Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- flex-direction | CSS Flexible Box Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- flex-flow | CSS Flexible Box Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- flex-grow | CSS Flexible Box Layout Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- flex-shrink | CSS Flexible Box Layout Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- flex-wrap | CSS Flexible Box Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- float | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- float-defer | CSS Page Floats | (none injected) | false | NEW-STRING | Page Floats box unverified: storage only.
+- float-displace | CSS Basic Box Model Level 3 | (none injected) | false | NEW-STRING | Basic Box 3 box unverified: storage only.
+- float-offset | CSS Page Floats | (none injected) | false | NEW-STRING | Page Floats box unverified: storage only.
+- float-reference | CSS Page Floats | (none injected) | false | NEW-STRING | Page Floats box unverified: storage only.
+- flood-color | Filter Effects Module Level 1 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- flood-opacity | Filter Effects Module Level 1 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- flow-from | CSS Regions Module Level 1 | none | false | NEW-STRING | 
+- flow-into | CSS Regions Module Level 1 | none | false | NEW-STRING | 
+- flow-tolerance | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 ED box unverified: storage only.
+- font | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- font-family | CSS 2.1 | (pre-existing) | true | STORED (verbatim, pre-existing) (unchanged) |
+- font-feature-settings | CSS Fonts Module Level 3 | normal | true | NEW-STRING | 
+- font-kerning | CSS Fonts Module Level 3 | auto | true | NEW-KEYWORD | 
+- font-language-override | CSS Fonts Module Level 4 | normal | true | NEW-KEYWORD | 
+- font-max-size | CSS Fonts Module Level 4 | (none injected) | false | NEW-STRING | Fonts 4 box unverified: storage only.
+- font-min-size | CSS Fonts Module Level 4 | (none injected) | false | NEW-STRING | Fonts 4 box unverified: storage only.
+- font-optical-sizing | CSS Fonts Module Level 4 | auto | true | NEW-KEYWORD | 
+- font-palette | CSS Fonts Module Level 4 | normal | true | NEW-KEYWORD | 
+- font-presentation | CSS Fonts Module Level 4 | (none injected) | false | NEW-STRING | Fonts 4 box unverified: storage only.
+- font-size | CSS 2.1 | (pre-existing) | true | STORED (verbatim, pre-existing) (unchanged) |
+- font-size-adjust | CSS Fonts Module Level 3 | none | true | NEW-STRING | 
+- font-stretch | CSS Fonts Module Level 3 | normal | true | NEW-KEYWORD | 
+- font-style | CSS 2.1 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- font-synthesis | CSS Fonts Module Level 3 | (none injected) | true | NEW-KEYWORD |  
+- font-synthesis-position | CSS Fonts Module Level 4 | auto | true | NEW-KEYWORD | 
+- font-synthesis-small-caps | CSS Fonts Module Level 4 | auto | true | NEW-KEYWORD | 
+- font-synthesis-style | CSS Fonts Module Level 4 | auto | true | NEW-KEYWORD | 
+- font-synthesis-weight | CSS Fonts Module Level 4 | auto | true | NEW-KEYWORD | 
+- font-variant | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- font-variant-alternates | CSS Fonts Module Level 4 | normal | true | NEW-STRING | 
+- font-variant-caps | CSS Fonts Module Level 3 | normal | true | NEW-KEYWORD | 
+- font-variant-east-asian | CSS Fonts Module Level 3 | normal | true | NEW-KEYWORD | 
+- font-variant-emoji | CSS Fonts Module Level 4 | normal | true | NEW-KEYWORD | 
+- font-variant-ligatures | CSS Fonts Module Level 3 | normal | true | NEW-KEYWORD | 
+- font-variant-numeric | CSS Fonts Module Level 3 | normal | true | NEW-KEYWORD | 
+- font-variant-position | CSS Fonts Module Level 3 | normal | true | NEW-KEYWORD | 
+- font-variation-settings | CSS Fonts Module Level 4 | normal | true | NEW-STRING | 
+- font-weight | CSS 2.1 | (pre-existing) | true | STORED (verbatim, pre-existing) (unchanged) |
+- font-width | CSS Fonts Module Level 4 | normal | true | NEW-KEYWORD | 
+- footnote-display | CSS Generated Content for Paged Media Module | (none injected) | false | NEW-STRING | GCPM box unverified: storage only.
+- footnote-policy | CSS Generated Content for Paged Media Module | (none injected) | false | NEW-STRING | GCPM box unverified: storage only.
+- forced-color-adjust | CSS Color Adjustment Module Level 1 | auto | true | NEW-KEYWORD | 
+- frame-sizing | CSS Box Sizing Module Level 4 | (none injected) | false | NEW-STRING | Sizing 4 box unverified: storage only.
+- gap | CSS Gaps Module Level 1 | (shorthand: longhands carry values) | - | NEW-SHORTHAND (no row: Chrome leaves it unserialised) |
+- glyph-orientation-vertical | CSS Writing Modes Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- grid | CSS Grid Layout Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Grid shorthand track/area grammar: no expansion (named gap).
+- grid-area | CSS Grid Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- grid-auto-columns | CSS Grid Layout Module Level 1 | auto | false | NEW-STRING | 
+- grid-auto-flow | CSS Grid Layout Module Level 1 | row | false | NEW-KEYWORD | 
+- grid-auto-position | CSS Grid Layout Module Level 1 | (none injected) | false | NEW-STRING | Box unverified against the index home spec: storage only.
+- grid-auto-rows | CSS Grid Layout Module Level 1 | auto | false | NEW-STRING | 
+- grid-column | CSS Grid Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- grid-column-end | CSS Grid Layout Module Level 1 | auto | false | NEW-STRING | 
+- grid-column-gap | CSS Grid Layout Module Level 1 | normal | false | NEW-KEYWORD+TYPED | 
+- grid-column-start | CSS Grid Layout Module Level 1 | auto | false | NEW-STRING | 
+- grid-gap | CSS Grid Layout Module Level 1 | (none injected) | false | NEW-SHORTHAND | 
+- grid-row | CSS Grid Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- grid-row-end | CSS Grid Layout Module Level 1 | auto | false | NEW-STRING | 
+- grid-row-gap | CSS Grid Layout Module Level 1 | normal | false | NEW-KEYWORD+TYPED | 
+- grid-row-start | CSS Grid Layout Module Level 1 | auto | false | NEW-STRING | 
+- grid-template | CSS Grid Layout Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- grid-template-areas | CSS Grid Layout Module Level 1 | none | false | NEW-STRING | 
+- grid-template-columns | CSS Grid Layout Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- grid-template-rows | CSS Grid Layout Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- hanging-punctuation | CSS Text Module Level 3 | none | true | NEW-STRING | 
+- height | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- hyphenate-character | CSS Text Module Level 4 | auto | true | NEW-KEYWORD | 
+- hyphenate-limit-chars | CSS Text Module Level 4 | auto | true | NEW-KEYWORD+TYPED | 
+- hyphenate-limit-last | CSS Text Module Level 4 | none | true | NEW-KEYWORD | 
+- hyphenate-limit-lines | CSS Text Module Level 4 | no-limit | true | NEW-KEYWORD+TYPED | 
+- hyphenate-limit-zone | CSS Text Module Level 4 | 0 | true | NEW-TYPED | 
+- hyphens | CSS Text Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- image-animation | CSS Image Animation Module Level 1 | auto | true | NEW-KEYWORD |  
+- image-orientation | CSS Images Module Level 3 | from-image | true | NEW-STRING |  
+- image-rendering | CSS Images Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- image-resolution | CSS Images Module Level 4 | from-image | false | NEW-STRING | 
+- indent-edge-reset | CSS Basic Box Model Level 3 | (none injected) | false | NEW-STRING | Basic Box 3 box unverified: storage only.
+- initial-letter | CSS Inline Layout Module Level 3 | normal | false | NEW-KEYWORD | 
+- initial-letter-align | CSS Inline Layout Module Level 3 | auto | true | NEW-KEYWORD |  
+- initial-letters | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Obsolete initial-letters alias grammar unverified: storage only.
+- initial-letters-align | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Obsolete initial-letters alias grammar unverified: storage only.
+- initial-letters-wrap | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Obsolete initial-letters alias grammar unverified: storage only.
+- initial-letter-wrap | CSS Inline Layout Module Level 3 | none | true | NEW-STRING | Inline 3 wrap grammar unverified: storage only.
+- inline-size | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- inline-sizing | CSS Inline Layout Module Level 3 | (none injected) | true | NEW-STRING | Inline 3 box unverified: storage only.
+- input-security | CSS Form Control Styling Level 1 | auto | false | NEW-KEYWORD | 
+- inset | CSS Logical Properties and Values Module Level 1 | (shorthand: longhands carry values) | - | NEW-SHORTHAND (no row: Chrome leaves it unserialised) |
+- inset-area | CSS Anchor Positioning | none | false | NEW-STRING | 
+- inset-block | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- inset-block-end | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- inset-block-start | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- inset-inline | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- inset-inline-end | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- inset-inline-start | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- interactivity | CSS Basic User Interface Module Level 4 | auto | true | NEW-KEYWORD |  
+- interest-delay | CSS Basic User Interface Module Level 4 | (none injected) | false | NEW-SHORTHAND | UI 4 delay initials unverified: expansion only, no defaults injected.
+- interest-delay-end | CSS Basic User Interface Module Level 4 | (none injected) | true | NEW-STRING | UI 4 delay initial unverified: storage only.
+- interest-delay-start | CSS Basic User Interface Module Level 4 | (none injected) | true | NEW-STRING | UI 4 delay initial unverified: storage only.
+- interpolate-size | CSS Box Sizing Module Level 4 | numeric-only | true | NEW-KEYWORD |  
+- isolation | Compositing and Blending Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- item-cross | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- item-direction | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- item-flow | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- item-pack | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- item-slack | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- item-tolerance | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- item-track | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- item-wrap | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- justify-content | CSS Box Alignment Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- justify-items | CSS Box Alignment Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- justify-self | CSS Box Alignment Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- leading-trim | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Inline 3 box unverified: storage only.
+- leading-trim-over | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Inline 3 box unverified: storage only.
+- leading-trim-under | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Inline 3 box unverified: storage only.
+- left | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- letter-spacing | CSS 2.1 | normal | true | NEW-KEYWORD+TYPED | 
+- lighting-color | Filter Effects Module Level 1 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- line-break | CSS Text Module Level 3 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- line-clamp | CSS Overflow Module Level 4 | (none injected) | false | NEW-STRING+NAMED-GAP | Line-clamp resets max-lines plus block-ellipsis: partial expansion declined (named gap).
+- line-fit-edge | CSS Inline Layout Module Level 3 | (none injected) | true | NEW-STRING | Inline 3 box unverified: storage only.
+- line-grid | CSS Line Grid Module Level 1 | (none injected) | false | NEW-STRING | Line Grid box unverified: storage only.
+- line-height | CSS 2.1 | (pre-existing) | true | STORED (verbatim, pre-existing) (unchanged) |
+- line-height-step | CSS Rhythmic Sizing Module Level 1 | 0 | true | NEW-TYPED |  
+- line-padding | CSS Text Module Level 4 | (none injected) | true | NEW-STRING | Text 4 box unverified: storage only.
+- line-sizing | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Inline 3 box unverified: storage only.
+- line-snap | CSS Line Grid Module Level 1 | (none injected) | true | NEW-STRING | Line Grid box unverified: storage only.
+- link-parameters | CSS Linked Parameters Module Level 1 | (none injected) | false | NEW-STRING | Linked Parameters box unverified: storage only.
+- list-style | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- list-style-image | CSS 2.1 | none | true | NEW-KEYWORD | 
+- list-style-position | CSS 2.1 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- list-style-type | CSS 2.1 | (pre-existing) | true | STORED (verbatim, pre-existing) (unchanged) |
+- margin | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- margin-block | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- margin-block-end | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-block-start | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-bottom | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-break | CSS Fragmentation Module Level 4 | auto | false | NEW-KEYWORD | 
+- margin-inline | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- margin-inline-end | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-inline-start | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-left | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-right | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-top | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- margin-trim | CSS Box Model Module Level 4 | none | false | NEW-KEYWORD | 
+- marker-side | CSS Lists and Counters Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- mask | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Mask shorthand layer grammar: no expansion (named gap).
+- mask-border | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Mask border shorthand mapping unverified: no expansion (named gap).
+- mask-border-mode | CSS Masking Module Level 1 | alpha | false | NEW-KEYWORD | 
+- mask-border-outset | CSS Masking Module Level 1 | 0 | false | NEW-STRING | 
+- mask-border-repeat | CSS Masking Module Level 1 | stretch | false | NEW-KEYWORD | 
+- mask-border-slice | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Mask border slice grammar (fill placement) unverified: storage only.
+- mask-border-source | CSS Masking Module Level 1 | none | false | NEW-STRING | Mask border source grammar unverified: storage only.
+- mask-border-width | CSS Masking Module Level 1 | auto | false | NEW-STRING |  
+- mask-box | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Obsolete mask-box shorthand mapping unverified: no expansion (named gap).
+- mask-box-image | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-image-outset | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-image-repeat | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-image-slice | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-image-source | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-image-width | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-outset | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-repeat | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-slice | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-source | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-box-width | CSS Masking Module Level 1 | (none injected) | false | NEW-STRING | Obsolete mask-box grammar unverified: storage only.
+- mask-clip | CSS Masking Module Level 1 | border-box | false | NEW-KEYWORD | 
+- mask-composite | CSS Masking Module Level 1 | add | false | NEW-KEYWORD | 
+- mask-image | CSS Masking Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- mask-mode | CSS Masking Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- mask-origin | CSS Masking Module Level 1 | border-box | false | NEW-KEYWORD | 
+- mask-position | CSS Masking Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- mask-repeat | CSS Masking Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- mask-size | CSS Masking Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- mask-source-type | CSS Masking Module Level 1 | auto | false | NEW-STRING | 
+- mask-type | CSS Masking Module Level 1 | luminance | false | NEW-KEYWORD | 
+- masonry | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- masonry-auto-tracks | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- masonry-direction | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- masonry-fill | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- masonry-flow | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- masonry-slack | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- masonry-template-areas | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- masonry-template-tracks | CSS Grid Layout Module Level 3 | (none injected) | false | NEW-STRING | Grid 3 masonry ED box unverified: storage only.
+- max-block-size | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- max-height | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- max-inline-size | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- max-lines | CSS Overflow Module Level 4 | none | false | NEW-KEYWORD+TYPED | 
+- max-size | CSS Box Sizing Module Level 4 | (none injected) | false | NEW-STRING | Sizing 4 shorthand mapping unverified: storage only, no expansion.
+- max-width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- min-block-size | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- min-height | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- min-inline-size | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- min-intrinsic-sizing | CSS Box Sizing Module Level 4 | legacy | false | NEW-KEYWORD |  
+- min-size | CSS Box Sizing Module Level 4 | (none injected) | false | NEW-STRING | Sizing 4 shorthand mapping unverified: storage only, no expansion.
+- min-width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- mix-blend-mode | Compositing and Blending Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- motion | Motion Path Module Level 1 | (none injected) | false | NEW-STRING | 
+- motion-offset | Motion Path Module Level 1 | (none injected) | false | NEW-STRING | 
+- motion-path | Motion Path Module Level 1 | (none injected) | false | NEW-STRING | 
+- motion-rotation | Motion Path Module Level 1 | (none injected) | false | NEW-STRING | 
+- nav-down | CSS Basic User Interface Module Level 4 | auto | false | NEW-STRING | 
+- nav-left | CSS Basic User Interface Module Level 4 | auto | false | NEW-STRING | 
+- nav-right | CSS Basic User Interface Module Level 4 | auto | false | NEW-STRING | 
+- nav-up | CSS Basic User Interface Module Level 4 | auto | false | NEW-STRING | 
+- object-fit | CSS Images Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- object-position | CSS Images Module Level 3 | 50% 50% | false | NEW-STRING | 
+- offset | Motion Path Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Offset shorthand mapping unverified: no expansion (named gap).
+- offset-after | CSS Positioned Layout Module Level 3 | auto | false | NEW-KEYWORD+TYPED | 
+- offset-anchor | Motion Path Module Level 1 | auto | false | NEW-STRING | 
+- offset-before | CSS Positioned Layout Module Level 3 | auto | false | NEW-KEYWORD+TYPED | 
+- offset-distance | Motion Path Module Level 1 | 0 | false | NEW-TYPED | 
+- offset-end | CSS Positioned Layout Module Level 3 | auto | false | NEW-KEYWORD+TYPED | 
+- offset-path | Motion Path Module Level 1 | none | false | NEW-STRING | 
+- offset-position | Motion Path Module Level 1 | auto | false | NEW-STRING | 
+- offset-rotate | Motion Path Module Level 1 | auto | false | NEW-KEYWORD | 
+- offset-start | CSS Positioned Layout Module Level 3 | auto | false | NEW-KEYWORD+TYPED | 
+- opacity | CSS Color Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- order | CSS Display Module Level 4 | 0 | false | NEW-TYPED | 
+- orphans | CSS 2.1 | 2 | true | NEW-TYPED | 
+- outline | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- outline-color | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- outline-offset | CSS Basic User Interface Module Level 3 (CSS3 UI) | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- outline-style | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- outline-width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- overflow | CSS 2.1 | (shorthand: longhands carry values) | - | NEW-SHORTHAND (no row: Chrome leaves it unserialised) |
+- overflow-anchor | CSS Scroll Anchoring Module Level 1 | auto | false | NEW-KEYWORD | 
+- overflow-block | CSS Overflow Module Level 3 | visible | false | NEW-KEYWORD | 
+- overflow-clip-margin | CSS Overflow Module Level 3 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-block | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-block-end | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-block-start | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-bottom | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-inline | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-inline-end | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-inline-start | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-left | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-right | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-clip-margin-top | CSS Overflow Module Level 4 | 0px | false | NEW-TYPED | 
+- overflow-inline | CSS Overflow Module Level 3 | visible | false | NEW-KEYWORD | 
+- overflow-wrap | CSS Text Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- overflow-x | CSS Overflow Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- overflow-y | CSS Overflow Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- overlay | CSS Positioned Layout Module Level 4 | none | false | NEW-KEYWORD | 
+- overscroll-behavior | CSS Overscroll Behavior Module Level 1 | (none injected) | false | NEW-SHORTHAND | 
+- overscroll-behavior-block | CSS Overscroll Behavior Module Level 1 | auto | false | NEW-KEYWORD | 
+- overscroll-behavior-inline | CSS Overscroll Behavior Module Level 1 | auto | false | NEW-KEYWORD | 
+- overscroll-behavior-x | CSS Overscroll Behavior Module Level 1 | auto | false | NEW-KEYWORD | 
+- overscroll-behavior-y | CSS Overscroll Behavior Module Level 1 | auto | false | NEW-KEYWORD | 
+- padding | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- padding-block | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- padding-block-end | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- padding-block-start | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- padding-bottom | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- padding-inline | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- padding-inline-end | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- padding-inline-start | CSS Logical Properties and Values Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- padding-left | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- padding-right | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- padding-top | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- page | CSS Paged Media Module Level 3 | auto | false | NEW-STRING | 
+- page-break-after | CSS 2.1 | auto | false | NEW-KEYWORD | 
+- page-break-before | CSS 2.1 | auto | false | NEW-KEYWORD | 
+- page-break-inside | CSS 2.1 | auto | false | NEW-KEYWORD | 
+- page-transition-tag | CSS View Transitions Module Level 1 | none | false | NEW-STRING | 
+- pause | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- pause-after | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- pause-before | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- perspective | CSS 3D Transforms Module Level 3 | none | false | NEW-KEYWORD+TYPED | 
+- perspective-origin | CSS 3D Transforms Module Level 3 | 50% 50% | false | NEW-STRING | 
+- pitch | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- pitch-range | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- place-content | CSS Box Alignment Module Level 3 | (shorthand: longhands carry values) | - | NEW-SHORTHAND (no row: Chrome leaves it unserialised) |
+- place-items | CSS Box Alignment Module Level 3 | (shorthand: longhands carry values) | - | NEW-SHORTHAND (no row: Chrome leaves it unserialised) |
+- place-self | CSS Box Alignment Module Level 3 | (shorthand: longhands carry values) | - | NEW-SHORTHAND (no row: Chrome leaves it unserialised) |
+- play-during | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- pointer-events | CSS Basic User Interface Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- pointer-timeline | Pointer-driven Animations Module Level 1 | none | false | NEW-STRING | 
+- pointer-timeline-axis | Pointer-driven Animations Module Level 1 | block | false | NEW-KEYWORD | 
+- pointer-timeline-name | Pointer-driven Animations Module Level 1 | none | false | NEW-STRING | 
+- polar-anchor | CSS Round Display Level 1 | (none injected) | false | NEW-STRING | Round Display box unverified: storage only.
+- polar-angle | CSS Round Display Level 1 | (none injected) | false | NEW-STRING | Round Display box unverified: storage only.
+- polar-distance | CSS Round Display Level 1 | (none injected) | false | NEW-STRING | Round Display box unverified: storage only.
+- polar-origin | CSS Round Display Level 1 | (none injected) | false | NEW-STRING | Round Display box unverified: storage only.
+- position | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- position-anchor | CSS Anchor Positioning Module Level 1 | normal | false | NEW-KEYWORD |  
+- position-area | CSS Anchor Positioning Module Level 1 | none | false | NEW-STRING | 
+- position-fallback | CSS Anchor Positioning | none | false | NEW-STRING | 
+- position-fallback-bounds | CSS Anchor Positioning | (none injected) | false | NEW-STRING | ED box unverified: storage only.
+- position-try | CSS Anchor Positioning Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Position-try tactic grammar unverified: no expansion (named gap).
+- position-try-fallbacks | CSS Anchor Positioning Module Level 1 | none | false | NEW-STRING | 
+- position-try-options | CSS Anchor Positioning | (none injected) | false | NEW-STRING | ED box unverified: storage only.
+- position-try-order | CSS Anchor Positioning Module Level 1 | (none injected) | false | NEW-STRING | ED box unverified: storage only.
+- position-visibility | CSS Anchor Positioning Module Level 1 | anchor-visible | false | NEW-KEYWORD |  
+- print-color-adjust | CSS Color Adjustment Module Level 1 | economy | true | NEW-KEYWORD | 
+- property-name | Cascading Style Sheets Level 2 Revision 1 (CSS 2.1) Specification | ? | ? | UNRESOLVED-SOURCE (home spec row present but property not identified) |
+- quotes | CSS 2.1 | (none injected) | true | NEW-STRING | Initial depends on the user agent: no default injected.
+- reading-flow | CSS Display Module Level 4 | normal | false | NEW-KEYWORD | 
+- reading-order | CSS Display Module Level 4 | 0 | false | NEW-TYPED | 
+- region-fragment | CSS Regions Module Level 1 | auto | false | NEW-KEYWORD | 
+- resize | CSS Basic User Interface Module Level 3 (CSS3 UI) | (pre-existing) | false | PARSED+STORED (unchanged) |
+- rest | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- rest-after | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- rest-before | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- richness | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- right | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- rotate | CSS 3D Transforms Module Level 3 | none | false | NEW-KEYWORD | 
+- row-gap | CSS Gaps Module Level 1 | normal | false | NEW-KEYWORD+TYPED | 
+- row-rule | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Gap Decorations row rule width/style/color mapping: no expansion (named gap).
+- row-rule-break | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-color | CSS Gaps Module Level 1 | currentcolor | false | NEW-TYPED | 
+- row-rule-edge-inset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-edge-inset-end | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-edge-inset-start | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-cap | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-cap-end | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-cap-start | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-end | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-junction | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-junction-end | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-junction-start | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-inset-start | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-interior-inset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-interior-inset-end | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-interior-inset-start | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-outset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-style | CSS Gaps Module Level 1 | none | false | NEW-KEYWORD | 
+- row-rule-visibility-items | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- row-rule-width | CSS Gaps Module Level 1 | medium | false | NEW-KEYWORD+TYPED | 
+- ruby-align | CSS Ruby Annotation Layout Module Level 1 | space-around | true | NEW-KEYWORD |  
+- ruby-merge | CSS Ruby Annotation Layout Module Level 1 | separate | true | NEW-KEYWORD | 
+- ruby-overhang | CSS Ruby Annotation Layout Module Level 1 | auto | true | NEW-KEYWORD | 
+- ruby-position | CSS Ruby Annotation Layout Module Level 1 | alternate | true | NEW-KEYWORD | 
+- rule | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Gap Decorations rule width/style/color mapping: no expansion (named gap).
+- rule-break | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-color | CSS Gaps Module Level 1 | currentcolor | false | NEW-TYPED | 
+- rule-edge-inset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-inset | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-inset-cap | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-inset-end | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-inset-junction | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-inset-start | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-interior-inset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-outset | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-overlap | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-paint-order | CSS Gap Decorations Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-style | CSS Gaps Module Level 1 | none | false | NEW-KEYWORD | 
+- rule-visibility-items | CSS Gaps Module Level 1 | (none injected) | false | NEW-STRING | Gap Decorations ED box unverified: storage only.
+- rule-width | CSS Gaps Module Level 1 | medium | false | NEW-KEYWORD+TYPED | 
+- running | CSS Generated Content for Paged Media Module | none | false | NEW-STRING | 
+- scale | CSS 3D Transforms Module Level 3 | none | false | NEW-KEYWORD | 
+- scroll-axis-lock | CSS Overflow Module Level 5 | none | false | NEW-KEYWORD | Overflow 5 ED box unverified: keywords applied.
+- scrollbar-color | CSS Scrollbars Styling Module Level 1 | auto | true | NEW-STRING | 
+- scrollbar-gutter | CSS Overflow Module Level 3 | auto | false | NEW-KEYWORD | 
+- scrollbar-width | CSS Scrollbars Styling Module Level 1 | auto | false | NEW-KEYWORD | 
+- scroll-behavior | CSS Overflow Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- scroll-initial-target | CSS Scroll Snap Module Level 2 | none | false | NEW-STRING | Initial corrected to none per webref propdef and Chrome 158; was draft nearest.
+- scroll-margin | CSS Scroll Snap Module Level 1 | (none injected) | false | NEW-SHORTHAND | 
+- scroll-margin-block | CSS Scroll Snap Module Level 1 | 0px | false | NEW-SHORTHAND | 
+- scroll-margin-block-end | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-margin-block-start | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-margin-bottom | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-margin-inline | CSS Scroll Snap Module Level 1 | 0px | false | NEW-SHORTHAND | 
+- scroll-margin-inline-end | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-margin-inline-start | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-margin-left | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-margin-right | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-margin-top | CSS Scroll Snap Module Level 1 | 0px | false | NEW-TYPED | 
+- scroll-marker-group | CSS Overflow Module Level 5 | none | false | NEW-KEYWORD | Overflow 5 ED box unverified: keywords applied.
+- scroll-padding | CSS Scroll Snap Module Level 1 | (none injected) | false | NEW-SHORTHAND | 
+- scroll-padding-block | CSS Scroll Snap Module Level 1 | auto | false | NEW-SHORTHAND | 
+- scroll-padding-block-end | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-padding-block-start | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-padding-bottom | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-padding-inline | CSS Scroll Snap Module Level 1 | auto | false | NEW-SHORTHAND | 
+- scroll-padding-inline-end | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-padding-inline-start | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-padding-left | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-padding-right | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-padding-top | CSS Scroll Snap Module Level 1 | auto | false | NEW-KEYWORD+TYPED | 
+- scroll-snap-align | CSS Scroll Snap Module Level 1 | none | false | NEW-KEYWORD | 
+- scroll-snap-coordinate | CSS Scroll Snap Points Module Level 1 | none | false | NEW-STRING | Obsolete snap-points grammar: storage only.
+- scroll-snap-destination | CSS Scroll Snap Points Module Level 1 | 0px 0px | false | NEW-STRING | Obsolete snap-points grammar: storage only.
+- scroll-snap-margin | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-block | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-block-end | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-block-start | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-bottom | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-inline | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-inline-end | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-inline-start | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-left | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-right | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-margin-top | CSS Scroll Snap Module Level 1 | 0px | false | NEW-STRING | Obsolete snap-margin grammar: storage only, initial 0px.
+- scroll-snap-padding | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-block | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-block-end | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-block-start | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-bottom | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-inline | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-inline-end | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-inline-start | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-left | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-right | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-padding-top | CSS Scroll Snap Module Level 1 | auto | false | NEW-STRING | Obsolete snap-padding grammar: storage only, initial auto.
+- scroll-snap-points-x | CSS Scroll Snap Points Module Level 1 | none | false | NEW-STRING | Obsolete snap-points grammar: storage only.
+- scroll-snap-points-y | CSS Scroll Snap Points Module Level 1 | none | false | NEW-STRING | Obsolete snap-points grammar: storage only.
+- scroll-snap-stop | CSS Scroll Snap Module Level 1 | normal | false | NEW-KEYWORD | 
+- scroll-snap-type | CSS Scroll Snap Module Level 1 | none | false | NEW-STRING | 
+- scroll-start-target | CSS Scroll Snap Module Level 2 | none | false | NEW-KEYWORD | 
+- scroll-target-group | CSS Overflow Module Level 5 | auto | false | NEW-KEYWORD | Overflow 5 ED box unverified: keywords applied.
+- scroll-timeline | Scroll-driven Animations | (none injected) | false | NEW-STRING+NAMED-GAP | Scroll timeline shorthand classification unverified: no expansion (named gap).
+- scroll-timeline-attachment | Scroll-driven Animations | (none injected) | false | NEW-STRING | Scroll-driven attachment grammar unverified: storage only.
+- scroll-timeline-axis | Scroll-driven Animations | block | false | NEW-KEYWORD | 
+- scroll-timeline-name | Scroll-driven Animations | none | false | NEW-STRING | 
+- shape-image-threshold | CSS Shapes Module Level 1 | 0.0 | false | NEW-TYPED | 
+- shape-inside | CSS Round Display Level 1 | auto | false | NEW-STRING | Round Display box unverified: storage only, initial auto.
+- shape-margin | CSS Shapes Module Level 1 | 0 | false | NEW-TYPED | 
+- shape-outside | CSS Shapes Module Level 1 | none | false | NEW-KEYWORD | 
+- size | CSS Box Sizing Module Level 4 | auto | false | NEW-KEYWORD | 
+- slider-orientation | CSS Form Control Styling Level 1 | auto | false | NEW-KEYWORD |  
+- something-or-other | CSS Inline Layout Module Level 3 | - | - | OUT-OF-SCOPE (index test entry, no definition) |
+- spatial-navigation-action | CSS Spatial Navigation Level 1 | (none injected) | false | NEW-STRING | Spatial Navigation box unverified: storage only.
+- spatial-navigation-contain | CSS Spatial Navigation Level 1 | (none injected) | false | NEW-STRING | Spatial Navigation box unverified: storage only.
+- spatial-navigation-function | CSS Spatial Navigation Level 1 | (none injected) | false | NEW-STRING | Spatial Navigation box unverified: storage only.
+- speak | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- speak-as | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- speak-header | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- speak-numeral | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- speak-punctuation | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- speech-rate | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- stress | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- string-set | CSS Generated Content Module Level 3 | none | false | NEW-STRING | 
+- stroke | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-align | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-break | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-color | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-dasharray | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-dash-corner | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-dash-justify | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-dashoffset | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-image | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-linecap | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-linejoin | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-miterlimit | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-opacity | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-origin | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-position | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-repeat | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-size | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- stroke-width | CSS Fill and Stroke Module Level 3 | - | - | OUT-OF-SCOPE (SVG/presentation-only, no NCT consumer) |
+- table-layout | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- tab-size | CSS Text Module Level 3 | 8 | true | NEW-STRING |  
+- text-align | CSS 2.1 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- text-align-all | CSS Text Module Level 3 | start | true | NEW-KEYWORD | 
+- text-align-last | CSS Text Module Level 3 | auto | true | NEW-KEYWORD | 
+- text-autospace | CSS Text Module Level 4 | (none injected) | true | NEW-STRING | Text 4 box unverified: storage only.
+- text-autospace-size | CSS Text Module Level 4 | (none injected) | true | NEW-STRING | Text 4 box unverified: storage only.
+- text-box | CSS Inline Layout Module Level 3 | normal | false | NEW-STRING | 
+- text-box-edge | CSS Inline Layout Module Level 3 | (none injected) | true | NEW-STRING | Inline 3 box unverified: storage only.
+- text-box-trim | CSS Inline Layout Module Level 3 | none | false | NEW-KEYWORD | 
+- text-combine-horizontal | CSS Writing Modes Level 3 | none | true | NEW-KEYWORD+TYPED | 
+- text-combine-upright | CSS Writing Modes Level 3 | none | true | NEW-KEYWORD+TYPED | 
+- text-decoration | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- text-decoration-color | CSS Text Decoration Module Level 3 | currentcolor | false | NEW-TYPED | 
+- text-decoration-inset | CSS Text Decoration Module Level 4 | 0 | false | NEW-TYPED | 
+- text-decoration-line | CSS Text Decoration Module Level 3 | none | false | NEW-KEYWORD | 
+- text-decoration-skip | CSS Text Decoration Module Level 4 | objects | true | NEW-KEYWORD |  
+- text-decoration-skip-box | CSS Text Decoration Module Level 4 | none | false | NEW-KEYWORD | 
+- text-decoration-skip-ink | CSS Text Decoration Module Level 4 | auto | true | NEW-KEYWORD |  
+- text-decoration-skip-inset | CSS Text Decoration Module Level 4 | auto | false | NEW-KEYWORD+TYPED | 
+- text-decoration-skip-self | CSS Text Decoration Module Level 4 | all | false | NEW-KEYWORD | 
+- text-decoration-skip-spaces | CSS Text Decoration Module Level 4 | all | false | NEW-KEYWORD | 
+- text-decoration-style | CSS Text Decoration Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- text-decoration-thickness | CSS Text Decoration Module Level 4 | auto | false | NEW-KEYWORD+TYPED | 
+- text-decoration-width | CSS Text Decoration Module Level 4 | auto | false | NEW-KEYWORD+TYPED | Width is the deprecated alias of thickness: the text-decoration shorthand does not set it (named micro-gap).
+- text-edge | CSS Inline Layout Module Level 3 | (none injected) | false | NEW-STRING | Inline 3 box unverified: storage only.
+- text-emphasis | CSS Text Decoration Module Level 3 | (none injected) | true | NEW-SHORTHAND | 
+- text-emphasis-color | CSS Text Decoration Module Level 3 | currentcolor | true | NEW-TYPED | 
+- text-emphasis-position | CSS Text Decoration Module Level 3 | over right | true | NEW-KEYWORD | 
+- text-emphasis-skip | CSS Text Decoration Module Level 4 | none | true | NEW-KEYWORD | 
+- text-emphasis-style | CSS Text Decoration Module Level 3 | none | true | NEW-KEYWORD | 
+- text-group-align | CSS Text Module Level 4 | start | false | NEW-KEYWORD |  
+- text-indent | CSS 2.1 | 0 | true | NEW-KEYWORD+TYPED | 
+- text-justify | CSS Text Module Level 3 | auto | true | NEW-KEYWORD | 
+- text-orientation | CSS Writing Modes Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- text-overflow | CSS Overflow Module Level 3 | clip | false | NEW-STRING | 
+- text-shadow | CSS Text Decoration Module Level 3 | none | true | NEW-STRING |  
+- text-space-collapse | CSS Text Module Level 4 | collapse | true | NEW-KEYWORD | 
+- text-space-trim | CSS Text Module Level 4 | none | true | NEW-KEYWORD | 
+- text-spacing | CSS Text Module Level 4 | (none injected) | true | NEW-STRING | Text 4 box unverified: storage only.
+- text-spacing-trim | CSS Text Module Level 4 | (none injected) | true | NEW-STRING | Text 4 box unverified: storage only.
+- text-transform | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- text-underline-offset | CSS Text Decoration Module Level 4 | auto | true | NEW-KEYWORD+TYPED | 
+- text-underline-position | CSS Text Decoration Module Level 3 | auto | true | NEW-KEYWORD | 
+- text-wrap | CSS Text Module Level 4 | wrap | true | NEW-KEYWORD | 
+- text-wrap-mode | CSS Text Module Level 4 | wrap | true | NEW-KEYWORD | 
+- text-wrap-style | CSS Text Module Level 4 | auto | true | NEW-KEYWORD | 
+- timeline-scope | Scroll-driven Animations | none | false | NEW-STRING | 
+- timeline-trigger | Animation Triggers | (none injected) | false | NEW-STRING | Animation Triggers ED box unverified: storage only.
+- timeline-trigger-activation-range | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-activation-range-end | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-activation-range-start | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-active-range | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-active-range-end | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-active-range-start | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-name | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-range | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- timeline-trigger-source | Animation Triggers | (none injected) | false | NEW-STRING | Timeline Triggers ED box unverified: storage only.
+- top | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- transform | CSS Transforms Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- transform-box | CSS Transforms Module Level 1 | view-box | false | NEW-KEYWORD | 
+- transform-origin | CSS Transforms Module Level 1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- transform-style | CSS 3D Transforms Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- transition | CSS Transitions Module Level 1 | (none injected) | false | NEW-STRING+NAMED-GAP | Transition shorthand layer grammar: no expansion (named gap).
+- transition-behavior | CSS Transitions Module Level 2 | normal | false | NEW-KEYWORD | 
+- transition-delay | CSS Transitions Module Level 1 | 0s | false | NEW-STRING | 
+- transition-duration | CSS Transitions Module Level 1 | 0s | false | NEW-STRING | 
+- transition-property | CSS Transitions Module Level 1 | all | false | NEW-STRING | 
+- transition-timing-function | CSS Transitions Module Level 1 | ease | false | NEW-STRING | 
+- translate | CSS 3D Transforms Module Level 3 | none | false | NEW-KEYWORD | 
+- trigger-scope | Animation Triggers | (none injected) | false | NEW-STRING | Animation Triggers ED box unverified: storage only.
+- unicode-bidi | CSS 2.1 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- user-select | CSS Basic User Interface Module Level 4 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- vertical-align | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- vertical-position | CSS Fonts Module Level 3 | (none injected) | false | NEW-STRING | Box unverified against the index home spec: storage only.
+- view-timeline | Scroll-driven Animations | (none injected) | false | NEW-STRING+NAMED-GAP | View timeline shorthand classification unverified: no expansion (named gap).
+- view-timeline-attachment | Scroll-driven Animations | auto | false | NEW-STRING | View timeline attachment grammar unverified: storage only.
+- view-timeline-axis | Scroll-driven Animations | block | false | NEW-KEYWORD | 
+- view-timeline-inset | Scroll-driven Animations | auto | false | NEW-KEYWORD+TYPED | 
+- view-timeline-name | Scroll-driven Animations | none | false | NEW-STRING | 
+- view-transition-class | CSS View Transitions Module Level 2 | none | false | NEW-STRING | 
+- view-transition-group | CSS View Transitions Module Level 2 | none | false | NEW-STRING | 
+- view-transition-name | CSS View Transitions Module Level 1 | none | false | NEW-STRING | 
+- view-transition-scope | CSS View Transitions Module Level 2 | (none injected) | false | NEW-STRING | View Transitions 2 box unverified: storage only.
+- visibility | CSS 2.1 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- voice-balance | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- voice-duration | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- voice-family | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- voice-pitch | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- voice-range | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- voice-rate | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- voice-stress | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- voice-volume | CSS Speech Module Level 1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- volume | CSS 2.1 | - | - | OUT-OF-SCOPE (aural/speech, not web-exposed on screen) |
+- -webkit-line-clamp | CSS Overflow Module Level 4 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- white-space | CSS 2.1 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- white-space-collapse | CSS Text Module Level 4 | collapse | true | NEW-KEYWORD | Not reset by the white-space shorthand in this engine (named micro-gap).
+- white-space-trim | CSS Text Module Level 4 | none | false | NEW-KEYWORD | Not reset by the white-space shorthand in this engine (named micro-gap).
+- widows | CSS 2.1 | 2 | true | NEW-TYPED | 
+- width | CSS 2.1 | (pre-existing) | false | STORED (verbatim, pre-existing) (unchanged) |
+- will-change | CSS Will Change Module Level 1 | auto | false | NEW-STRING | 
+- window-drag | CSS Basic User Interface Module Level 4 | (none injected) | true | NEW-KEYWORD | UI 4 initial unverified: keyword check only, no default injected.
+- word-boundary-detection | CSS Text Module Level 4 | (none injected) | false | NEW-STRING | Text 4 box unverified: storage only.
+- word-boundary-expansion | CSS Text Module Level 4 | (none injected) | false | NEW-STRING | Text 4 box unverified: storage only.
+- word-break | CSS Text Module Level 3 | (pre-existing) | true | PARSED+STORED (unchanged) |
+- word-space-transform | CSS Text Module Level 4 | (none injected) | true | NEW-STRING | Text 4 box unverified: storage only.
+- word-spacing | CSS 2.1 | normal | true | NEW-KEYWORD+TYPED | 
+- word-wrap | CSS Text Module Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- wrap-after | CSS Text Module Level 4 | auto | false | NEW-KEYWORD | 
+- wrap-before | CSS Text Module Level 4 | auto | false | NEW-KEYWORD | 
+- wrap-flow | CSS Exclusions Module Level 1 | auto | false | NEW-KEYWORD | 
+- wrap-inside | CSS Text Module Level 4 | auto | false | NEW-KEYWORD | 
+- wrap-through | CSS Exclusions Module Level 1 | wrap | false | NEW-KEYWORD | 
+- writing-mode | CSS Writing Modes Level 3 | (pre-existing) | false | PARSED+STORED (unchanged) |
+- z-index | CSS 2.1 | auto | false | NEW-KEYWORD+TYPED | 
+- zoom | CSS Device Adaptation Module Level 1 | normal | false | NEW-STRING | 
+
+## Named gaps (shorthand expansions not implemented)
+
+- all: Universal reset needs an engine-wide initial table; absence semantics for existing properties preclude it (named gap).
+- animation: Animation shorthand layer grammar: no expansion (named gap).
+- border-image: Border-image slice grammar: no expansion (named gap).
+- column-rule: Gap Decorations column rule width/style/color mapping: no expansion (named gap).
+- corner: Borders 4 corner shorthand mapping unverified: no expansion (named gap).
+- grid: Grid shorthand track/area grammar: no expansion (named gap).
+- line-clamp: Line-clamp resets max-lines plus block-ellipsis: partial expansion declined (named gap).
+- mask: Mask shorthand layer grammar: no expansion (named gap).
+- mask-border: Mask border shorthand mapping unverified: no expansion (named gap).
+- mask-box: Obsolete mask-box shorthand mapping unverified: no expansion (named gap).
+- offset: Offset shorthand mapping unverified: no expansion (named gap).
+- position-try: Position-try tactic grammar unverified: no expansion (named gap).
+- row-rule: Gap Decorations row rule width/style/color mapping: no expansion (named gap).
+- rule: Gap Decorations rule width/style/color mapping: no expansion (named gap).
+- scroll-timeline: Scroll timeline shorthand classification unverified: no expansion (named gap).
+- transition: Transition shorthand layer grammar: no expansion (named gap).
+- view-timeline: View timeline shorthand classification unverified: no expansion (named gap).
+
+## Micro-gaps (shorthand reset coverage)
+
+- font: Font shorthand does not reset font-variant-* longhands (named micro-gap).
+- text-decoration-width: Width is the deprecated alias of thickness: the text-decoration shorthand does not set it (named micro-gap).
+- white-space-collapse: Not reset by the white-space shorthand in this engine (named micro-gap).
+- white-space-trim: Not reset by the white-space shorthand in this engine (named micro-gap).
+- background-position-x: Not set by the background shorthand in this engine (named micro-gap).
+- background-position-y: Not set by the background shorthand in this engine (named micro-gap).
+
