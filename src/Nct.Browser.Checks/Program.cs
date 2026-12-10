@@ -2606,6 +2606,54 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("Browser page-selection checks skipped (JavaScriptCore or lexbor unavailable)");
 
+// ---- 42b. Find-in-page highlights: range-to-geometry mapping,
+// the active match, API validation, and painted output.
+if (LexborHtmlParser.IsAvailable)
+{
+    const string findPage = """<p id="p1">Alpha bravo charlie</p><p id="p2">bravo again here</p>""";
+    using var fView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await fView.LoadBytesAsync(Encoding.UTF8.GetBytes(findPage));
+    fView.Relayout(800, 600);
+    var fDoc = fView.Document!;
+    var p1Text = fDoc.Descendants(fDoc.DocumentNode).First(n => n.GetAttribute("id") == "p1").Children[0];
+    var p2Text = fDoc.Descendants(fDoc.DocumentNode).First(n => n.GetAttribute("id") == "p2").Children[0];
+    var one = SelectionGeometry.FindRects(fView.Layout!, fDoc, [(p1Text.Id, 6, 11)], 0);
+    Check(one.Count == 1 && one.Values.Single() is [{ Active: true, Rect: { Width: > 0, Height: > 0 } }],
+        "find: one text range maps to one active highlight box");
+    var two = SelectionGeometry.FindRects(fView.Layout!, fDoc, [(p1Text.Id, 6, 11), (p2Text.Id, 0, 5)], 1);
+    var flat = two.Values.SelectMany(list => list).ToArray();
+    Check(flat.Length == 2 && flat.Count(match => match.Active) == 1 && flat.Any(match => !match.Active),
+        "find: two matches keep their identity with only the active one marked");
+    Check(SelectionGeometry.FindRects(fView.Layout!, fDoc, [(p1Text.Id, 3, 3)], 0).Count == 0,
+        "find: empty ranges paint nothing");
+    fView.SetFindHighlights([(p1Text.Id, 6, 11)], 0);
+    Check(fView.GetSelectedText() == "", "find: highlights are never reported as a selection");
+    try { fView.SetFindHighlights([("", 0, 1)], 0); throw new Exception("empty node id accepted"); }
+    catch (ArgumentException) { }
+    try { fView.SetFindHighlights([(p1Text.Id, -1, 1)], 0); throw new Exception("negative offset accepted"); }
+    catch (ArgumentOutOfRangeException) { }
+    try { fView.SetFindHighlights([(p1Text.Id, 0, 1)], 2); throw new Exception("out-of-range active index accepted"); }
+    catch (ArgumentOutOfRangeException) { }
+    Check(true, "find: the highlight API rejects bad ranges and indices");
+    static byte[] Shot(BrowserPageView target)
+    {
+        using var bitmap = new SkiaSharp.SKBitmap(800, 600);
+        using var canvas = new SkiaSharp.SKCanvas(bitmap);
+        target.Paint(canvas, 800, null, 600);
+        using var data = bitmap.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return data.ToArray();
+    }
+    fView.ClearFindHighlights();
+    var plain = Shot(fView);
+    fView.SetFindHighlights([(p1Text.Id, 6, 11)], 0);
+    var highlighted = Shot(fView);
+    Check(!plain.SequenceEqual(highlighted), "find: highlights change the painted output");
+    fView.ClearFindHighlights();
+    Check(Shot(fView).SequenceEqual(plain), "find: clearing highlights restores the plain paint");
+    Console.WriteLine("Browser find-highlight checks passed");
+}
+else Console.WriteLine("Browser find-highlight checks skipped (lexbor unavailable)");
+
 // ---- 43. The bounded work scheduler: budgets, urgency, aging,
 // dependencies, cancellation at each stage, queue bounds,
 // shutdown — all deterministic (manual executor, fake clock,

@@ -71,7 +71,7 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null)
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, Func<Fragment, IReadOnlyList<(Rect Rect, bool Active)>?>? findRects = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -255,6 +255,22 @@ public static class FragmentPainter
                 {
                     using var selPaint = new SKPaint { Color = new SKColor(172, 206, 247), Style = SKPaintStyle.Fill };
                     canvas.DrawRect(new SKRect((float)selRect.X, (float)selRect.Y, (float)(selRect.X + selRect.Width), (float)(selRect.Y + selRect.Height)), selPaint);
+                }
+                // Find-in-page highlights for this run, over the
+                // selection: every match translucent yellow, the
+                // active match orange. Geometry is the view's,
+                // computed from this same layout snapshot.
+                if (findRects?.Invoke(fragment) is { } found)
+                {
+                    foreach (var (box, active) in found)
+                    {
+                        using var findPaint = new SKPaint
+                        {
+                            Color = active ? new SKColor(255, 152, 0, 210) : new SKColor(255, 235, 59, 150),
+                            Style = SKPaintStyle.Fill,
+                        };
+                        canvas.DrawRect(new SKRect((float)box.X, (float)box.Y, (float)(box.X + box.Width), (float)(box.Y + box.Height)), findPaint);
+                    }
                 }
                 // Paint per fallback segment from the SAME shaped result
                 // the measurer used: glyph IDs, glyph origins (advances

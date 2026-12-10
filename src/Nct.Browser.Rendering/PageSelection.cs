@@ -177,6 +177,39 @@ public static class SelectionGeometry
         return s < e ? (s, e) : null;
     }
 
+    /// <summary>Find-match highlight rectangles per fragment
+    /// (reference-keyed: two fragments may be value-equal). Each
+    /// match keeps its identity so the active match can render
+    /// distinctly. Empty and stale ranges are skipped.</summary>
+    public static Dictionary<Fragment, List<(Rect Rect, bool Active)>> FindRects(
+        LayoutResult layout, BrowserDocument document,
+        IReadOnlyList<(string NodeId, int Start, int End)> matches, int activeIndex)
+    {
+        var rects = new Dictionary<Fragment, List<(Rect Rect, bool Active)>>(ReferenceEqualityComparer.Instance);
+        if (matches.Count == 0) return rects;
+        var order = NodeOrder(document);
+        var units = Units(layout);
+        for (int i = 0; i < matches.Count; i++)
+        {
+            var (nodeId, start, end) = matches[i];
+            if (start > end) (start, end) = (end, start);
+            if (start == end) continue;
+            var from = new TextPosition(nodeId, start);
+            var to = new TextPosition(nodeId, end);
+            foreach (var unit in units)
+            {
+                if (LocalRange(unit, from, to, order) is not { } range) continue;
+                var (s, e) = range;
+                var advances = CharAdvances(unit);
+                double xa = CaretX(unit, advances, s), xb = CaretX(unit, advances, e);
+                var rect = new Rect(Math.Min(xa, xb), unit.Rect.Y, Math.Abs(xb - xa), unit.Rect.Height);
+                if (!rects.TryGetValue(unit.Fragment, out var list)) rects[unit.Fragment] = list = [];
+                list.Add((rect, i == activeIndex));
+            }
+        }
+        return rects;
+    }
+
     /// <summary>Highlight rectangles per fragment (reference-keyed:
     /// two fragments may be value-equal).</summary>
     public static Dictionary<Fragment, Rect> SelectionRects(LayoutResult layout, BrowserDocument document, PageSelectionState state)

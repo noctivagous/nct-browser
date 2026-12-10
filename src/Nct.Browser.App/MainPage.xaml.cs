@@ -390,7 +390,18 @@ public partial class MainPage : ContentPage
         findIndex = -1;
         FindCount.Text = "";
         FocusCanvasForKeys();
+        try { view.ClearFindHighlights(); } catch (Exception ex) { BrowserDebugLog.LogException("find", ex); }
         Surface.InvalidateSurface();
+    }
+
+    private void PushFindHighlights()
+    {
+        try
+        {
+            if (findMatches.Count == 0 || findIndex < 0 || findIndex >= findMatches.Count) view.ClearFindHighlights();
+            else view.SetFindHighlights(findMatches.Select(match => (match.NodeId, match.Start, match.End)).ToArray(), findIndex);
+        }
+        catch (Exception ex) { BrowserDebugLog.LogException("find", ex); }
     }
 
     private void OnFindTextChanged(object? sender, TextChangedEventArgs e) => RefreshFindMatches();
@@ -408,6 +419,7 @@ public partial class MainPage : ContentPage
         findMatches = CollectFindMatches(query);
         findIndex = findMatches.Count == 0 ? -1 : 0;
         UpdateFindCount();
+        PushFindHighlights();
         if (findIndex >= 0) ScrollToFindMatch();
         else Surface.InvalidateSurface();
     }
@@ -419,6 +431,7 @@ public partial class MainPage : ContentPage
         if (findMatches.Count == 0) return;
         findIndex = (findIndex + delta + findMatches.Count) % findMatches.Count;
         UpdateFindCount();
+        PushFindHighlights();
         ScrollToFindMatch();
         Surface.InvalidateSurface();
     }
@@ -535,7 +548,7 @@ public partial class MainPage : ContentPage
                 default:
                 {
                     var path = AvailableSavePath(directory, PageSaver.FileNameFor(uri, ".pdf"));
-                    await Task.Run(() => RenderPdf(path, layout));
+                    await RenderPdfWithoutFindAsync(path, layout);
                     SetStatus($"Saved PDF to {path}.");
                     break;
                 }
@@ -579,6 +592,24 @@ public partial class MainPage : ContentPage
             : $"Saved page to {path} with {saved} of {urls.Length} resources; the rest were skipped.";
     }
 
+    /// <summary>Renders a PDF without find highlights: printed
+    /// pages never carry them, so the engine highlights are
+    /// suspended for the render and restored after.</summary>
+    private async Task RenderPdfWithoutFindAsync(string path, Nct.Layout.Browser.LayoutResult layout)
+    {
+        var matches = findMatches.Select(match => (match.NodeId, match.Start, match.End)).ToArray();
+        var index = findIndex;
+        try { view.ClearFindHighlights(); } catch (Exception ex) { BrowserDebugLog.LogException("print", ex); }
+        try { await Task.Run(() => RenderPdf(path, layout)); }
+        finally
+        {
+            if (FindBar.IsVisible && matches.Length > 0 && index >= 0 && index < matches.Length)
+            {
+                try { view.SetFindHighlights(matches, index); } catch (Exception ex) { BrowserDebugLog.LogException("print", ex); }
+            }
+        }
+    }
+
     private void RenderPdf(string path, Nct.Layout.Browser.LayoutResult layout)
     {
         var contentWidth = 0.0;
@@ -620,7 +651,7 @@ public partial class MainPage : ContentPage
             var directory = Path.GetFullPath(SaveFolder());
             Directory.CreateDirectory(directory);
             var path = AvailableSavePath(directory, PageSaver.FileNameFor(view.CurrentUri, ".pdf"));
-            await Task.Run(() => RenderPdf(path, view.Layout));
+            await RenderPdfWithoutFindAsync(path, view.Layout);
             SetStatus($"Opened {path} for printing.");
             await Microsoft.Maui.ApplicationModel.Launcher.OpenAsync(new Microsoft.Maui.ApplicationModel.OpenFileRequest("Print page", new Microsoft.Maui.Storage.ReadOnlyFile(path)));
         }
@@ -2009,7 +2040,6 @@ public partial class MainPage : ContentPage
             var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, (float)(e.Info.Width / zoom), scrollYPx + (float)(e.Info.Height / zoom));
             var viewportHeight = Scroller.Height > 0 ? ZoomGeometry.ToLayout(Scroller.Height, Density, zoom) : e.Info.Height / zoom;
             view.Paint(e.Surface.Canvas, e.Info.Width / zoom, visibleRect, viewportHeight);
-            PaintFindHighlights(e.Surface.Canvas);
             paintWatch.Stop();
             if (paintWatch.ElapsedMilliseconds >= 16)
                 BrowserDebugLog.Log("paint", $"paint took {paintWatch.ElapsedMilliseconds}ms surface {e.Info.Width}x{e.Info.Height} clip {clipBounds.Left:F0},{clipBounds.Top:F0}-{clipBounds.Right:F0},{clipBounds.Bottom:F0}");
@@ -2041,30 +2071,6 @@ public partial class MainPage : ContentPage
             paintFailed = true;
             BrowserDebugLog.LogException("paint", ex);
             SetStatus($"Page rendering stopped: {ex.Message}. Navigate or reload to retry.");
-        }
-    }
-
-    private void PaintFindHighlights(SkiaSharp.SKCanvas canvas)
-    {
-        // Shell-owned overlay: the engine has no selection-highlight
-        // paint path, so find matches are drawn here in the same
-        // layout-pixel space the page was just painted in.
-        if (!FindBar.IsVisible || findMatches.Count == 0) return;
-        using var ordinary = new SkiaSharp.SKPaint
-        {
-            Color = new SkiaSharp.SKColor(255, 235, 59, 140),
-            Style = SkiaSharp.SKPaintStyle.Fill,
-        };
-        using var active = new SkiaSharp.SKPaint
-        {
-            Color = new SkiaSharp.SKColor(255, 152, 0, 190),
-            Style = SkiaSharp.SKPaintStyle.Fill,
-        };
-        for (var i = 0; i < findMatches.Count; i++)
-        {
-            var match = findMatches[i];
-            canvas.DrawRect((float)match.X, (float)match.Y, (float)match.Width, (float)match.Height,
-                i == findIndex ? active : ordinary);
         }
     }
 

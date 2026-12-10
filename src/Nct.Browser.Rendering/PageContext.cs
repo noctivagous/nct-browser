@@ -190,6 +190,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// document collapses it.</summary>
     internal PageSelectionState? PageSelection { get; set; }
 
+    /// <summary>Find-in-page match ranges on this context, set by the
+    /// shell. DOM-anchored like the selection; validated lazily at
+    /// paint. Never reported as a selection and never copied.</summary>
+    internal List<(string NodeId, int Start, int End)>? FindMatches { get; set; }
+    internal int FindActiveIndex { get; set; } = -1;
+
     /// <summary>The element under the pointer and the element being
     /// pressed, if any: the hover/active halves of the interaction
     /// state dynamic pseudo-classes match against. Set by the view's

@@ -4391,6 +4391,63 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return selection;
     }
 
+    /// <summary>Find-in-page highlights for the current context.
+    /// Ranges are DOM-anchored and validated lazily at paint: ranges
+    /// whose node has left the document are dropped, offsets are
+    /// clamped to the node's text, and empties never paint. At most
+    /// 2000 ranges are kept; the rest are ignored. The active index
+    /// is -1 for none, else a position in the kept list.</summary>
+    public void SetFindHighlights(IReadOnlyList<(string NodeId, int Start, int End)> matches, int activeIndex)
+    {
+        ArgumentNullException.ThrowIfNull(matches);
+        var context = current;
+        if (context is null) return;
+        if (activeIndex < -1 || activeIndex >= matches.Count) throw new ArgumentOutOfRangeException(nameof(activeIndex));
+        var kept = new List<(string NodeId, int Start, int End)>();
+        foreach (var (nodeId, start, end) in matches)
+        {
+            if (string.IsNullOrEmpty(nodeId)) throw new ArgumentException("Find ranges need a node id.", nameof(matches));
+            if (start < 0 || end < 0) throw new ArgumentOutOfRangeException(nameof(matches));
+            if (kept.Count >= 2000) break;
+            kept.Add((nodeId, start, end));
+        }
+        context.FindMatches = kept;
+        context.FindActiveIndex = kept.Count == 0 ? -1 : activeIndex > kept.Count - 1 ? kept.Count - 1 : activeIndex;
+    }
+
+    public void ClearFindHighlights()
+    {
+        if (current is { } context) { context.FindMatches = null; context.FindActiveIndex = -1; }
+    }
+
+    /// <summary>The current find ranges, validated against the
+    /// document: ranges whose text node is gone are dropped,
+    /// offsets are clamped to the node's text, and empties paint
+    /// nothing. The active index follows its range.</summary>
+    internal (List<(string NodeId, int Start, int End)> Matches, int Active)? ValidFindHighlights(PageContext context)
+    {
+        if (context.FindMatches is not { } matches || matches.Count == 0) return null;
+        if (context.Document is not { } document) { context.FindMatches = null; context.FindActiveIndex = -1; return null; }
+        var texts = document.Descendants(document.DocumentNode)
+            .Where(n => n.Kind == BrowserNodeKind.Text && n.Id is not null)
+            .ToDictionary(n => n.Id!, n => n.Text?.Length ?? 0, StringComparer.Ordinal);
+        var kept = new List<(string NodeId, int Start, int End)>();
+        var active = -1;
+        for (int i = 0; i < matches.Count; i++)
+        {
+            var (nodeId, start, end) = matches[i];
+            if (!texts.TryGetValue(nodeId, out var length)) continue;
+            if (start > end) (start, end) = (end, start);
+            start = Math.Min(start, length);
+            end = Math.Min(end, length);
+            if (start == end) continue;
+            if (i == context.FindActiveIndex) active = kept.Count;
+            kept.Add((nodeId, start, end));
+        }
+        if (kept.Count == 0) { context.FindMatches = null; context.FindActiveIndex = -1; return null; }
+        return (kept, active);
+    }
+
     /// <summary>The selected page text ("" when nothing is
     /// selected), extracted from the current layout snapshot.</summary>
     public string GetSelectedText()
@@ -4758,8 +4815,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var selectionRects = snapshot is null && context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
+                var findRects = snapshot is null && context.Document is { } findDocument && ValidFindHighlights(context) is { } find
+                    ? SelectionGeometry.FindRects(laidOut, findDocument, find.Matches, find.Active) : null;
                 FragmentPainter.Paint(canvas, laidOut, styles, images: ImageLookupFor(context), background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
+                    findRects: fragment => findRects is not null && findRects.TryGetValue(fragment, out var list) ? list : null,
                     cullRect: visibleRect, shadowNodes: snapshot is null ? ShadowNodesFor(context, laidOut) : null,
                     composedTransforms: snapshot?.Transforms ?? context.CommittedTransforms, legendGaps: snapshot?.LegendGaps);
                 WheelTrace.Log("paintcore fragments painted");
