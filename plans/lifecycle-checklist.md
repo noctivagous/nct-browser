@@ -305,7 +305,7 @@ not in this surface's commission).
   execute in either attempt. ParityChecks baseline: exit 0
   (`lifecycle-baseline-parity.log`, "Google homepage repro checks
   passed" tail).
-- Final: FILL at the end (re-attempt full gates; if §82 still blocks,
+- Final: coordinator-run on the completed tree (2026-12-10): Checks exit 0 - 3,974 ok / 0 CHECK FAILED; sections 285/286/287/288 pass lines all present; ParityChecks exit 0. See stop-report-lifecycle.md (coordinator-completed) for the full gate history.
   §288 pins are verified by the fallback recorded in the stop-report).
 
 

@@ -21256,7 +21256,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         + " clients.matchAll({ type: 'worker' }).then(function (cs) { rec.push('worker=' + cs.length); }),"
         + " clients.get('no-such-client').then(function (c) { rec.push('get-miss=' + String(c)); }),"
         + " clients.claim().then(function () { rec.push('claim=no-throw'); }, function (err) { rec.push('claim=' + err.name); })"
-        + " ]).then(function () { __wrec = rec.join(';'); }); });"
+        + " ]).then(function () { __wrec = rec.join(';'); })); });"
         + " addEventListener('activate', function (e) { }); " + wSkipTimer + " " + wFetchRoutes;
     const string wcV1Script = "var wcv = 1; onfetch = function (e) { if (e.request.url.indexOf('/wc/data') >= 0) e.respondWith(new Response('wc:' + wcv)); };";
     const string wcV2Script = "var wcv = 2; onfetch = function (e) { if (e.request.url.indexOf('/wc/data') >= 0) e.respondWith(new Response('wc:' + wcv)); };";
@@ -21322,7 +21322,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "288: the no-op skip leaves the active version in place");
     Check(await SW288("fetch('/w-flip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "flipped",
         "288: the stub script changes bytes (flip control)");
-    var wUpdate = await SW288("window.__uf288 = 'none'; navigator.serviceWorker.getRegistration('/w/').then(function (r) { if (r === null || r === undefined) { window.__sw288 = 'diag:no-reg'; return; } r.onupdatefound = function () { window.__uf288 = 'fired'; }; return r.update().then(function (u) { try { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some:' + u.waiting.state) + '|' + u.active.state + '|' + window.__uf288; } catch (err) { window.__sw288 = 'diag:shape-threw:' + (err && err.message); } }, function (err) { window.__sw288 = 'diag:update-rejected:' + (err && err.name) + ':' + (err && err.message); }); }, function (err) { window.__sw288 = 'diag:getreg-rejected:' + (err && err.name); });");
+    var wUpdate = await SW288("window.__uf288 = 'none'; navigator.serviceWorker.getRegistration('/w/').then(function (r) { r.onupdatefound = function () { window.__uf288 = 'fired'; }; return r.update().then(function (u) { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some:' + u.waiting.state) + '|' + u.active.state + '|' + window.__uf288; }); });");
     Check(wUpdate == "wait-some:installed|activated|fired",
         "288: update with changed bytes installs a waiting worker (installed) while active stays activated, firing updatefound (saw: " + (wUpdate ?? "none") + ")");
     Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
