@@ -938,8 +938,12 @@ public partial class MainPage : ContentPage
             await Task.Delay(120);
             if (serial != suggestionSerial) return;
             var decision = text.Length == 0 ? null : await omnibox.ClassifyAsync(text);
-            var bookmarks = await Task.Run(() => SearchBookmarks(text));
-            var history = await historyStore.SearchAsync(text, 8);
+            var prefix = Omnibox.ParsePrefix(text);
+            var filter = prefix.Query;
+            var bookmarks = await Task.Run(() => SearchBookmarks(filter));
+            var history = await historyStore.SearchAsync(prefix.Scope == OmniboxScope.Site && prefix.Host is not null && filter.Length == 0 ? prefix.Host : filter, 8);
+            if (prefix.Scope == OmniboxScope.Site && prefix.Host is not null)
+                history = history.Where(visit => Uri.TryCreate(visit.Url, UriKind.Absolute, out var scoped) && scoped.IdnHost.Equals(prefix.Host, StringComparison.OrdinalIgnoreCase)).ToArray();
             var recent = text.Length == 0 ? await historyStore.GetOmniboxEntriesAsync() : [];
             if (serial != suggestionSerial || !UrlEntry.IsFocused || (UrlEntry.Text?.Trim() ?? "") != text) return;
             var oldIndex = selectedSuggestion;
@@ -947,18 +951,25 @@ public partial class MainPage : ContentPage
             omniboxRows.Clear();
             if (decision is not null)
             {
-                PendingActionLabel.Text = decision.Action == OmniboxAction.Navigate ? "Go to" : "Search";
+                PendingActionLabel.Text = decision.Action == OmniboxAction.Navigate ? "Go to" : decision.Scope switch
+                {
+                    OmniboxScope.Bookmarks => "Search bookmarks",
+                    OmniboxScope.Site => decision.ScopeHost is not null ? $"Search {decision.ScopeHost}" : "Search site",
+                    _ => "Search"
+                };
                 PendingActionLabel.IsVisible = true;
                 omniboxRows.Add(new OmniboxRow($"{PendingActionLabel.Text}: {text}", decision.Target, decision.SuggestSearch, text));
             }
             else PendingActionLabel.IsVisible = false;
-            foreach (var entry in recent) omniboxRows.Add(new OmniboxRow($"Recent: {entry}", null, false, entry, true));
+            if (prefix.Scope != OmniboxScope.Site)
+                foreach (var entry in recent) omniboxRows.Add(new OmniboxRow($"Recent: {entry}", null, false, entry, true));
             foreach (var bookmark in bookmarks.Take(8))
                 if (Uri.TryCreate(bookmark.Url, UriKind.Absolute, out var bookmarkedUri))
                     omniboxRows.Add(new OmniboxRow($"★ {bookmark.Title}   {bookmark.Url}", bookmarkedUri, false, bookmark.Url!));
-            foreach (var visit in history.DistinctBy(h => h.Url))
-                if (!bookmarks.Any(bookmark => bookmark.Url == visit.Url) && Uri.TryCreate(visit.Url, UriKind.Absolute, out var uri))
-                    omniboxRows.Add(new OmniboxRow($"{visit.Title}   {visit.Url}", uri, false, visit.Url));
+            if (prefix.Scope != OmniboxScope.Bookmarks)
+                foreach (var visit in history.DistinctBy(h => h.Url))
+                    if (!bookmarks.Any(bookmark => bookmark.Url == visit.Url) && Uri.TryCreate(visit.Url, UriKind.Absolute, out var uri))
+                        omniboxRows.Add(new OmniboxRow($"{visit.Title}   {visit.Url}", uri, false, visit.Url));
             var matching = previous is null ? -1 : omniboxRows.FindIndex(row => row.Input == previous);
             selectedSuggestion = oldIndex < 0 || omniboxRows.Count == 0 ? -1 : matching >= 0 ? matching : Math.Min(oldIndex, omniboxRows.Count - 1);
             RenderSuggestions();

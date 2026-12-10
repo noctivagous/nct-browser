@@ -196,6 +196,16 @@ try
     Check((await omnibox.ClassifyAsync("unseenword")).Action == OmniboxAction.Search, "omnibox searches an unknown single word");
     Check((await omnibox.ClassifyAsync("site: example.com")).Action == OmniboxAction.Search, "omnibox treats reserved prefixes as searches");
     Check((await omnibox.ClassifyAsync("https://example.test/")).Action == OmniboxAction.Navigate, "omnibox navigates explicit schemes");
+    Check(Omnibox.ParsePrefix("bm: pasta") is { Scope: OmniboxScope.Bookmarks, Query: "pasta" }, "omnibox parses the bookmarks prefix");
+    Check(Omnibox.ParsePrefix("SITE:example.test cake") is { Scope: OmniboxScope.Site, Host: "example.test", Query: "cake" }, "omnibox parses the site prefix case-insensitively");
+    Check(Omnibox.ParsePrefix("site:") is { Scope: OmniboxScope.Site, Host: null }, "omnibox accepts a bare site prefix");
+    Check(Omnibox.ParsePrefix("plain input") is { Scope: OmniboxScope.Web, Query: "plain input" }, "omnibox leaves unprefixed input alone");
+    var bookmarkDecision = await omnibox.ClassifyAsync("bm: second");
+    Check(bookmarkDecision is { Action: OmniboxAction.Search, Scope: OmniboxScope.Bookmarks } && bookmarkDecision.Target?.Query.Contains("second") == true,
+        "omnibox searches the remainder for the bookmarks prefix");
+    var siteDecision = await omnibox.ClassifyAsync("site:example.test second");
+    Check(siteDecision is { Action: OmniboxAction.Search, Scope: OmniboxScope.Site, ScopeHost: "example.test" } && siteDecision.Target?.Query.Contains("example.test") == true,
+        "omnibox keeps the site scope in the search destination");
     var configured = new BrowserSettings("https://other.example/?q={query}", "new-tab", "dark", shellTestDirectory);
     settings.Write(configured);
     Check(settings.Read() == configured, "settings persist search, startup, appearance and download folder");
