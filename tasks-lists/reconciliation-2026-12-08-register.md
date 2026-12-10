@@ -21,6 +21,12 @@ section 155 INCOMPLETE verdicts; the ledger inventory group
 added five rows for residuals the Leg 1 residue had left
 without an item-level home (LED-115 to LED-119).
 
+## WHATWG Stage 3 candidate behavior changes
+
+| ID | Item | Disposition | Kind | Supporting record | Queue |
+|---|---|---|---|---|---|
+| WHATWG-FENCE-01 | Synchronous script geometry reads flush current layout before returning | DONE | implementation | Independent Stage 3 step 1, ahead of the viewport prefix: reads following a connected-tree mutation return fresh geometry and can incur a full layout where they previously returned stale or empty geometry. Candidate gate: 7,502 Checks assertions passed with certified JavaScriptCore EB2ABB0F...1767DB52, including all ten geometry reads, owner reentrancy, sibling/hit-test, in-flight join and checkpoint reuse; engine ParityChecks passed. Kevlar holds remain unverified. | 6 |
+
 ## browser-priority-backlog.md
 
 Entries: 11 -- DONE 1 / PARTIAL 8 / OPEN 2 / SUPERSEDED 0 / DECISION OWED 0 / UNVERIFIED 0.

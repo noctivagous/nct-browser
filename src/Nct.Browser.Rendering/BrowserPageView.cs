@@ -6090,11 +6090,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// layout snapshot.</summary>
     private sealed class LayoutBridge(BrowserPageView view, PageContext context) : IElementLayoutBridge
     {
-        public (double Width, double Height)? GetOffsetSize(string nodeId) =>
-            GetBorderBoxRect(nodeId) is { } rect ? (rect.Width, rect.Height) : null;
+        public void EnsureComplete() => view.Relayout(
+            view.LastViewportWidth > 0 ? view.LastViewportWidth : 1024,
+            view.LastViewportHeight > 0 ? view.LastViewportHeight : 768);
+
+        public (double Width, double Height)? GetOffsetSize(string nodeId)
+        {
+            EnsureComplete();
+            return BorderBoxRect(nodeId) is { } rect ? (rect.Width, rect.Height) : null;
+        }
 
         public (double Width, double Height)? GetClientSize(string nodeId)
         {
+            EnsureComplete();
             if (context.Layout is not { } layout) return null;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;
             double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
@@ -6107,11 +6115,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Fragments that carry no padding box (table structure,
             // inline unions) leave the element unanswered here; the
             // offset size is the standing fallback for those.
-            return double.IsFinite(left) ? (right - left, bottom - top) : GetOffsetSize(nodeId);
+            if (double.IsFinite(left)) return (right - left, bottom - top);
+            return BorderBoxRect(nodeId) is { } rect ? (rect.Width, rect.Height) : null;
         }
 
         public (double X, double Y) GetClientOffset(string nodeId)
         {
+            EnsureComplete();
             if (context.Layout is not { } layout) return (0, 0);
             foreach (var fragment in layout.Fragments)
             {
@@ -6122,6 +6132,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
 
         public (double X, double Y, double Width, double Height)? GetBorderBoxRect(string nodeId)
+        {
+            EnsureComplete();
+            return BorderBoxRect(nodeId);
+        }
+
+        // Call only after a public geometry getter has fenced the read.
+        private (double X, double Y, double Width, double Height)? BorderBoxRect(string nodeId)
         {
             if (context.Layout is not { } layout) return null;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;

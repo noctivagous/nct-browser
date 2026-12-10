@@ -12,6 +12,9 @@ namespace Nct.Browser.Core.JavaScript;
 /// </summary>
 public interface IElementLayoutBridge
 {
+    /// <summary>Synchronously publish a complete, current layout before a geometry read.</summary>
+    void EnsureComplete();
+
     (double Width, double Height)? GetOffsetSize(string nodeId);
 
     /// <summary>The element's padding-box size (the border box minus

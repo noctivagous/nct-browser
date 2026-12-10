@@ -36,6 +36,23 @@ static void Check(bool condition, string name)
     Console.WriteLine($"ok: {name}");
 }
 
+// Script bindings must obtain fragment geometry through the fenced bridge.
+{
+    string? bindings = null;
+    for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+    {
+        var candidate = Path.Combine(dir.FullName, "src", "Nct.Browser.Core", "JavaScript");
+        if (Directory.Exists(candidate)) { bindings = candidate; break; }
+    }
+    Check(bindings is not null, "geometry fence: locate script binding sources");
+    foreach (var file in Directory.EnumerateFiles(bindings!, "*.cs", SearchOption.AllDirectories))
+    {
+        var source = File.ReadAllText(file);
+        Check(!System.Text.RegularExpressions.Regex.IsMatch(source, @"\bcontext\s*\.\s*Layout\b|\.\s*Fragments\b"),
+            "geometry fence: no direct fragment access in " + Path.GetFileName(file));
+    }
+}
+
 // Bounded, bit-preserving text measurement cache.
 {
     static bool SameBits(TextMeasure a, TextMeasure b) =>
@@ -577,6 +594,99 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Console.WriteLine("Browser offset-size checks passed");
 }
 else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - offset-size checks not run");
+
+// A geometry read after a mutation must synchronously flush layout, even
+// within the same script task and without a host checkpoint.
+if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+{
+    using var fenceView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await fenceView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style>body{margin:0} #target{width:100px;height:40px;border:3px solid}</style><div id='spacer' style='height:0'></div><div id='target'></div>"));
+    await fenceView.RunScriptsAsync();
+    fenceView.Relayout(400, 300);
+    var reads = new (string Name, string Expression)[]
+    {
+        ("getBoundingClientRect", "e.getBoundingClientRect().width === 106"),
+        ("getClientRects", "e.getClientRects().length === 1 && e.getClientRects()[0].width === 106"),
+        ("offsetWidth", "e.offsetWidth === 106"),
+        ("offsetHeight", "e.offsetHeight === 46"),
+        ("clientWidth", "e.clientWidth === 100"),
+        ("clientHeight", "e.clientHeight === 40"),
+        ("clientLeft", "e.clientLeft === 3"),
+        ("clientTop", "e.clientTop === 3"),
+        ("elementFromPoint", "document.elementFromPoint(4,4) === e"),
+        ("elementsFromPoint", "document.elementsFromPoint(4,4)[0] === e"),
+    };
+    foreach (var (name, expression) in reads)
+    {
+        fenceView.Evaluate("document.getElementById('target').style.display='none'");
+        fenceView.Relayout(400, 300);
+        var result = fenceView.Evaluate("var e=document.getElementById('target'); e.style.display='block'; " + expression);
+        Check(result as bool? == true, "geometry fence: " + name + " flushes a same-task mutation");
+        var snapshot = fenceView.LayoutCaptureSnapshot;
+        Check(snapshot is { } committed && committed.LayoutEpoch == committed.Document.LayoutEpoch,
+            "geometry fence: " + name + " publishes the current layout epoch");
+    }
+    Check(fenceView.Evaluate("document.getElementById('spacer').style.height='25px'; document.getElementById('target').getBoundingClientRect().y === 25") as bool? == true,
+        "geometry fence: sibling mutation changes the target's position before its rect is read");
+    Check(fenceView.Evaluate("document.getElementById('spacer').style.height='0px'; document.elementFromPoint(4,4) === document.getElementById('target')") as bool? == true,
+        "geometry fence: hit testing sees the target after its preceding sibling shrinks");
+    var priorEpochHook = BrowserPageView.RelayoutEnteredHook;
+    int epochPasses = 0;
+    BrowserPageView.RelayoutEnteredHook = _ => Interlocked.Increment(ref epochPasses);
+    try
+    {
+        var detachedResult = fenceView.Evaluate("var d=document.createElement('div'); d.appendChild(document.createElement('span')); d.firstChild.setAttribute('class','detached'); document.getElementById('target').offsetWidth");
+        Check(Convert.ToDouble(detachedResult) == 106 && epochPasses == 0,
+            "layout epoch: detached creation and subtree mutation preserve current geometry without a pass");
+        var connectedResult = fenceView.Evaluate("document.getElementById('target').style.width='120px'; document.getElementById('target').offsetWidth");
+        Check(Convert.ToDouble(connectedResult) == 126 && epochPasses == 1,
+            "layout epoch: connected mutation flushes exactly one pass and returns current geometry");
+    }
+    finally { BrowserPageView.RelayoutEnteredHook = priorEpochHook; }
+    using (var inFlightEntered = new ManualResetEventSlim())
+    using (var inFlightRelease = new ManualResetEventSlim())
+    {
+        int inFlightPasses = 0;
+        fenceView.Evaluate("document.getElementById('target').style.width='140px'");
+        var oldInFlightHook = BrowserPageView.RelayoutEnteredHook;
+        BrowserPageView.RelayoutEnteredHook = _ => { if (Interlocked.Increment(ref inFlightPasses) == 1) { inFlightEntered.Set(); inFlightRelease.Wait(TimeSpan.FromSeconds(10)); } };
+        try
+        {
+            var inFlightLayout = Task.Run(() => fenceView.Relayout(400, 300));
+            Check(inFlightEntered.Wait(TimeSpan.FromSeconds(10)), "geometry fence: current layout entered before concurrent read");
+            var read = Task.Run(() => fenceView.Evaluate("document.getElementById('target').offsetWidth"));
+            await Task.Delay(100);
+            inFlightRelease.Set();
+            await inFlightLayout.WaitAsync(TimeSpan.FromSeconds(10));
+            var value = await read.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(Convert.ToDouble(value) == 146 && inFlightPasses == 1,
+                "geometry fence: read joins the current in-flight layout with one pass");
+        }
+        finally { inFlightRelease.Set(); BrowserPageView.RelayoutEnteredHook = oldInFlightHook; }
+    }
+    if (BrowserPageView.OwnerPumpEnabled)
+    {
+        var owner = fenceView.CurrentContext?.ExecutionOwner;
+        for (var i = 0; i < 300 && owner?.HasClaimed != true; i++) await Task.Delay(10);
+        Check(owner?.HasClaimed == true, "geometry fence: document owner claimed execution");
+        var ownerResult = new TaskCompletionSource<(object? Value, string? Thread)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        owner!.PostHostWork(() =>
+        {
+            try
+            {
+                var value = fenceView.Evaluate("var e=document.getElementById('target'); e.style.width='133px'; var until=Date.now()+100; while(Date.now()<until){}; e.offsetWidth");
+                ownerResult.TrySetResult((value, Thread.CurrentThread.Name));
+            }
+            catch (Exception ex) { ownerResult.TrySetException(ex); }
+        });
+        var answer = await ownerResult.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Check(answer.Thread == "nct-document-owner" && Convert.ToDouble(answer.Value) == 139,
+            "geometry fence: long-running owner task flushes without deadlock");
+    }
+    else Console.WriteLine("skip: owner pump disabled - geometry owner reentrancy check not run");
+}
+else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - geometry fence checks not run");
 
 // ---- 11. More control families on the same host: checkbox, radio
 // (with group semantics), textarea, select. Same contract as section
