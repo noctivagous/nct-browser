@@ -3,6 +3,7 @@ using Microsoft.Data.Sqlite;
 namespace Nct.Browser.App.Shell;
 
 internal sealed record HistoryVisit(string Url, string Title, DateTimeOffset VisitedAt);
+internal sealed record HistoryEntry(long Id, string Url, string Title, DateTimeOffset VisitedAt);
 
 /// <summary>Profile-local browsing history, separate from session navigation.</summary>
 internal sealed class HistoryStore(ProfileStore profile)
@@ -127,6 +128,97 @@ internal sealed class HistoryStore(ProfileStore profile)
         try
         {
             await Task.Run(() => { using var db = Open(); using var command = db.CreateCommand(); command.CommandText = "DELETE FROM visits"; command.ExecuteNonQuery(); }).ConfigureAwait(false);
+        }
+        finally { gate.Release(); }
+    }
+
+    public async Task<IReadOnlyList<HistoryEntry>> ListAsync(string? query, int limit = 500, int offset = 0)
+    {
+        if (limit is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(limit));
+        if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
+        var filter = query?.Trim() ?? "";
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run<IReadOnlyList<HistoryEntry>>(() =>
+            {
+                using var db = Open();
+                using var command = db.CreateCommand();
+                command.CommandText = filter.Length == 0
+                    ? "SELECT id, url, title, visited_utc FROM visits ORDER BY visited_utc DESC, id DESC LIMIT $limit OFFSET $offset"
+                    : "SELECT id, url, title, visited_utc FROM visits WHERE instr(lower(url), lower($query)) > 0 OR instr(lower(title), lower($query)) > 0 ORDER BY visited_utc DESC, id DESC LIMIT $limit OFFSET $offset";
+                if (filter.Length > 0) command.Parameters.AddWithValue("$query", filter);
+                command.Parameters.AddWithValue("$limit", limit);
+                command.Parameters.AddWithValue("$offset", offset);
+                using var reader = command.ExecuteReader();
+                var result = new List<HistoryEntry>();
+                while (reader.Read()) result.Add(new HistoryEntry(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), DateTimeOffset.FromUnixTimeMilliseconds(reader.GetInt64(3))));
+                return result;
+            }).ConfigureAwait(false);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal enum HistoryGrouping { Day, Site, Session }
+
+    internal sealed record HistoryGroup(string Title, IReadOnlyList<HistoryEntry> Entries);
+
+    /// <summary>Groups an already newest-first visit list for the history page.</summary>
+    internal static IReadOnlyList<HistoryGroup> GroupEntries(IReadOnlyList<HistoryEntry> entries, HistoryGrouping grouping)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        if (entries.Count == 0) return [];
+        return grouping switch
+        {
+            HistoryGrouping.Site => entries.GroupBy(e => Uri.TryCreate(e.Url, UriKind.Absolute, out var uri) && uri.Host.Length > 0 ? uri.IdnHost : "(unknown)")
+                .OrderByDescending(g => g.Max(e => e.VisitedAt)).ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(g => new HistoryGroup(g.Key, g.OrderByDescending(e => e.VisitedAt).ToArray())).ToArray(),
+            HistoryGrouping.Session => GroupSessions(entries),
+            _ => entries.GroupBy(e => e.VisitedAt.ToLocalTime().Date)
+                .OrderByDescending(g => g.Key)
+                .Select(g => new HistoryGroup(g.Key.ToString("dddd, MMMM d, yyyy"), g.OrderByDescending(e => e.VisitedAt).ToArray())).ToArray(),
+        };
+
+        static IReadOnlyList<HistoryGroup> GroupSessions(IReadOnlyList<HistoryEntry> ordered)
+        {
+            var groups = new List<HistoryGroup>();
+            var current = new List<HistoryEntry>();
+            HistoryEntry? previous = null;
+            void Flush()
+            {
+                if (current.Count == 0) return;
+                var first = current[^1].VisitedAt.ToLocalTime();
+                var last = current[0].VisitedAt.ToLocalTime();
+                var title = first.Date == last.Date
+                    ? $"{first:dddd, MMMM d} · {first:t} – {last:t} ({current.Count} pages)"
+                    : $"{first:g} – {last:g} ({current.Count} pages)";
+                groups.Add(new HistoryGroup(title, current.ToArray()));
+                current = [];
+            }
+            foreach (var entry in ordered)
+            {
+                if (previous is not null && previous.VisitedAt - entry.VisitedAt > TimeSpan.FromMinutes(30)) Flush();
+                current.Add(entry);
+                previous = entry;
+            }
+            Flush();
+            return groups;
+        }
+    }
+
+    public async Task<bool> DeleteVisitAsync(long id)
+    {
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                using var db = Open();
+                using var command = db.CreateCommand();
+                command.CommandText = "DELETE FROM visits WHERE id = $id";
+                command.Parameters.AddWithValue("$id", id);
+                return command.ExecuteNonQuery() > 0;
+            }).ConfigureAwait(false);
         }
         finally { gate.Release(); }
     }

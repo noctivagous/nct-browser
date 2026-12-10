@@ -130,6 +130,29 @@ try
     Check(topSites.Count == 2 && topSites[0].Url == "https://example.test/two", "top sites rank hosts by visit count and retain the latest page");
     Check((await history.SearchAsync("%_")).Count == 0, "SQLite history treats search punctuation literally");
     Check(await history.HasHostAsync("INTRANET") && !await history.HasHostAsync("tranet"), "history host lookup requires an exact host");
+    var listed = await history.ListAsync(null);
+    Check(listed.Count == 3 && listed[0].Id > 0 && listed[0].Title == "Intranet", "history lists visits newest-first with stable ids");
+    Check((await history.ListAsync("second")).Single().Url == "https://example.test/two", "history listing filters by text");
+    Check(await history.DeleteVisitAsync(listed[2].Id) && (await history.ListAsync(null)).Count == 2, "history deletes a single visit by id");
+    Check(!await history.DeleteVisitAsync(-1), "history delete reports an unknown visit");
+    var groupDay = HistoryStore.GroupEntries([
+        new HistoryEntry(1, "https://a.test/x", "A", new DateTimeOffset(2026, 12, 10, 9, 0, 0, TimeSpan.Zero)),
+        new HistoryEntry(2, "https://b.test/y", "B", new DateTimeOffset(2026, 12, 10, 9, 10, 0, TimeSpan.Zero)),
+        new HistoryEntry(3, "https://a.test/z", "C", new DateTimeOffset(2026, 12, 9, 9, 0, 0, TimeSpan.Zero))],
+        HistoryStore.HistoryGrouping.Day);
+    Check(groupDay.Count == 2 && groupDay[0].Entries.Count == 2, "history groups visits by day");
+    var groupSite = HistoryStore.GroupEntries([
+        new HistoryEntry(1, "https://a.test/x", "A", new DateTimeOffset(2026, 12, 10, 9, 0, 0, TimeSpan.Zero)),
+        new HistoryEntry(2, "https://b.test/y", "B", new DateTimeOffset(2026, 12, 9, 8, 0, 0, TimeSpan.Zero)),
+        new HistoryEntry(3, "https://a.test/z", "C", new DateTimeOffset(2026, 12, 10, 9, 10, 0, TimeSpan.Zero))],
+        HistoryStore.HistoryGrouping.Site);
+    Check(groupSite.Count == 2 && groupSite[0].Title == "a.test" && groupSite[0].Entries.Count == 2, "history groups visits by site");
+    var groupSession = HistoryStore.GroupEntries([
+        new HistoryEntry(1, "https://a.test/x", "A", new DateTimeOffset(2026, 12, 10, 9, 50, 0, TimeSpan.Zero)),
+        new HistoryEntry(2, "https://b.test/y", "B", new DateTimeOffset(2026, 12, 10, 9, 40, 0, TimeSpan.Zero)),
+        new HistoryEntry(3, "https://a.test/z", "C", new DateTimeOffset(2026, 12, 10, 8, 0, 0, TimeSpan.Zero))],
+        HistoryStore.HistoryGrouping.Session);
+    Check(groupSession.Count == 2 && groupSession[0].Entries.Count == 2 && groupSession[1].Entries.Count == 1, "history splits sessions on a thirty-minute gap");
     var settings = new SettingsStore(new ProfileStore(Path.Combine(shellTestDirectory, "profile")));
     await File.WriteAllTextAsync(new ProfileStore(Path.Combine(shellTestDirectory, "profile")).SettingsPath, "{\"SearchUrlTemplate\":\"https://search.example/?q={query}\"}");
     Check(settings.Read().StartupBehavior == "restore" && settings.Read().Appearance == "system", "older settings files receive new defaults");

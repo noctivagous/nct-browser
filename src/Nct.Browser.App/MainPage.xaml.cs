@@ -165,6 +165,8 @@ public partial class MainPage : ContentPage
         commands.Register("Tab.ShowList", () => { ShowTabList(); return Task.CompletedTask; });
         commands.Register("Bookmark.Add", OpenBookmarkEditorAsync);
         commands.Register("Bookmark.Manager", OpenBookmarkManagerAsync);
+        commands.Register("History.OpenPage", OpenHistoryAsync);
+        commands.Register<Uri>("History.Open", uri => NavigateToAsync(uri));
         commands.Register("Settings.Open", OpenSettingsAsync);
         commands.Register("Site.Info", () => { ShowSiteInfo(); return Task.CompletedTask; });
         commands.Register<Uri>("Site.ClearData", uri => { ClearSiteData(uri); return Task.CompletedTask; });
@@ -295,6 +297,12 @@ public partial class MainPage : ContentPage
                 bookmark => commands.ExecuteAsync("Bookmark.Open", bookmark), () => { RenderBookmarksBar(); UpdateBookmarkStar(); }));
         }
         catch (Exception ex) { SetStatus($"Bookmarks unavailable: {ex.Message}"); BrowserDebugLog.LogException("bookmarks", ex); }
+    }
+
+    private async Task OpenHistoryAsync()
+    {
+        try { await Navigation.PushModalAsync(new HistoryPage(historyStore, uri => commands.ExecuteAsync("History.Open", uri))); }
+        catch (Exception ex) { SetStatus($"History unavailable: {ex.Message}"); BrowserDebugLog.LogException("history", ex); }
     }
 
     private void OnSettings(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Settings.Open");
@@ -1387,7 +1395,7 @@ public partial class MainPage : ContentPage
                 case InternalPage.Settings: await commands.ExecuteAsync("Settings.Open"); break;
                 case InternalPage.Downloads: await commands.ExecuteAsync("Downloads.Open"); break;
                 case InternalPage.Diagnostics: await commands.ExecuteAsync("Debug.Open"); break;
-                case InternalPage.History:
+                case InternalPage.History: await commands.ExecuteAsync("History.OpenPage"); break;
                 case InternalPage.Projects:
                     SetStatus($"Internal page {uri} is not available yet."); break;
                 default: SetStatus($"Internal page {uri} is not available yet."); break;
