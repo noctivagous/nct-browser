@@ -273,7 +273,11 @@ public partial class MainPage : ContentPage
         });
         tab.View.ContentChanged += () => MainThread.BeginInvokeOnMainThread(() =>
         {
-            if (ReferenceEquals(tab, tabs.ActiveTab)) Surface.InvalidateSurface();
+            if (ReferenceEquals(tab, tabs.ActiveTab))
+            {
+                if (FindBar.IsVisible) RefreshFindMatches();
+                Surface.InvalidateSurface();
+            }
         });
         tab.View.HistoryChanged += () =>
         {
@@ -385,6 +389,7 @@ public partial class MainPage : ContentPage
         findIndex = -1;
         FindCount.Text = "";
         FocusCanvasForKeys();
+        Surface.InvalidateSurface();
     }
 
     private void OnFindTextChanged(object? sender, TextChangedEventArgs e) => RefreshFindMatches();
@@ -403,6 +408,7 @@ public partial class MainPage : ContentPage
         findIndex = findMatches.Count == 0 ? -1 : 0;
         UpdateFindCount();
         if (findIndex >= 0) ScrollToFindMatch();
+        else Surface.InvalidateSurface();
     }
 
     private void StepFind(int delta)
@@ -413,6 +419,7 @@ public partial class MainPage : ContentPage
         findIndex = (findIndex + delta + findMatches.Count) % findMatches.Count;
         UpdateFindCount();
         ScrollToFindMatch();
+        Surface.InvalidateSurface();
     }
 
     private void RefreshFindMatchesQuiet()
@@ -1955,6 +1962,7 @@ public partial class MainPage : ContentPage
             var visibleRect = new SkiaSharp.SKRect(0, scrollYPx, (float)(e.Info.Width / zoom), scrollYPx + (float)(e.Info.Height / zoom));
             var viewportHeight = Scroller.Height > 0 ? ZoomGeometry.ToLayout(Scroller.Height, Density, zoom) : e.Info.Height / zoom;
             view.Paint(e.Surface.Canvas, e.Info.Width / zoom, visibleRect, viewportHeight);
+            PaintFindHighlights(e.Surface.Canvas);
             paintWatch.Stop();
             if (paintWatch.ElapsedMilliseconds >= 16)
                 BrowserDebugLog.Log("paint", $"paint took {paintWatch.ElapsedMilliseconds}ms surface {e.Info.Width}x{e.Info.Height} clip {clipBounds.Left:F0},{clipBounds.Top:F0}-{clipBounds.Right:F0},{clipBounds.Bottom:F0}");
@@ -1986,6 +1994,30 @@ public partial class MainPage : ContentPage
             paintFailed = true;
             BrowserDebugLog.LogException("paint", ex);
             SetStatus($"Page rendering stopped: {ex.Message}. Navigate or reload to retry.");
+        }
+    }
+
+    private void PaintFindHighlights(SkiaSharp.SKCanvas canvas)
+    {
+        // Shell-owned overlay: the engine has no selection-highlight
+        // paint path, so find matches are drawn here in the same
+        // layout-pixel space the page was just painted in.
+        if (!FindBar.IsVisible || findMatches.Count == 0) return;
+        using var ordinary = new SkiaSharp.SKPaint
+        {
+            Color = new SkiaSharp.SKColor(255, 235, 59, 140),
+            Style = SkiaSharp.SKPaintStyle.Fill,
+        };
+        using var active = new SkiaSharp.SKPaint
+        {
+            Color = new SkiaSharp.SKColor(255, 152, 0, 190),
+            Style = SkiaSharp.SKPaintStyle.Fill,
+        };
+        for (var i = 0; i < findMatches.Count; i++)
+        {
+            var match = findMatches[i];
+            canvas.DrawRect((float)match.X, (float)match.Y, (float)match.Width, (float)match.Height,
+                i == findIndex ? active : ordinary);
         }
     }
 
