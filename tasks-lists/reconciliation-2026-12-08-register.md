@@ -55,7 +55,7 @@ Entries: 53 -- DONE 38 / PARTIAL 7 / OPEN 7 / SUPERSEDED 1 / DECISION OWED 0 / U
 | PTL-08 | Audit proxy/DNS/address pinning and redirect hops; rebinding tests | DONE | investigation | PPR P1 proxy/DNS audit; Checks 33 | - |
 | PTL-09 | Audit cookie isolation and SameSite; implement confirmed gaps | DONE | implementation | Checks 67; PPR Priority 1 | - |
 | PTL-10 | Verify debug access opt-in/authenticated; rejection and teardown | DONE | verification-debt | PPR P1 debug re-verified live | - |
-| PTL-11 | Define renderer/shell process isolation and IPC authority | PARTIAL | decision-owed | Form drift 4: definition only; design doc stands | 12.5 |
+| PTL-11 | Define renderer/shell process isolation and IPC authority | PARTIAL | decision-owed | Section 292 (2026-12-10): the definition is implemented as the Phase 2 slice -- renderer process behind NCT_RENDERER_PROCESS with the IPC protocol and job-object containment; the Windows app does not yet select the proxy, so shell-side IPC authority is not yet exercised | 12.5 |
 | PTL-12 | Run security/navigation regressions; record remaining boundaries | DONE | verification-debt | PPR P1; page-network-access.md | - |
 | PTL-13 | Reproduce first causal script blocker; confirm reported APIs | DONE | investigation | PPR P2 Slashdot script frontier | - |
 | PTL-14 | Investigate MutationObserver via journal/microtasks; scoped slice | DONE | implementation | Checks 69; PPR P2 | - |
@@ -114,7 +114,7 @@ Entries: 36 -- DONE 25 / PARTIAL 6 / OPEN 2 / SUPERSEDED 3 / DECISION OWED 0 / U
 | PPR-07 | Priority 1 - cookies and SameSite implemented in CookieJar | DONE | implementation | Checks 67; PPR Priority 1 | - |
 | PPR-08 | Priority 1 - proxy/DNS audit recorded, no code change | DONE | investigation | PPR P1 proxy residual in page-network-access.md | - |
 | PPR-09 | Priority 1 - debug exposure re-verified live (token/Host/Origin) | DONE | verification-debt | PPR P1 debug-probe.ps1 results | - |
-| PPR-10 | Priority 1 - process isolation designed, not implemented | PARTIAL | implementation | docs/process-isolation-design.md | 12.5 |
+| PPR-10 | Priority 1 - process isolation designed, not implemented | PARTIAL | implementation | Section 292 (2026-12-10): implemented as the Phase 2 slice (RendererHost process, renderer IPC protocol, IsolatedPageView behind the flag); docs/process-isolation-design.md; app proxy selection and the script-navigation host event remain open | 12.5 |
 | PPR-11 | Priority 1 - PRIVILEGE-BOUNDARY.md corrected in place | DONE | implementation | PPR P1 boundary corrections; Checks 1-67 | - |
 | PPR-12 | P2 - window.location assignment fixed as LegacyUnforgeable accessor | DONE | implementation | Checks 68; PPR P2 | - |
 | PPR-13 | P2 - MutationObserver implemented via mutation journal hook | PARTIAL | implementation | Checks 69; reentrancy fixtures remain | 12.8 |
@@ -272,7 +272,7 @@ Entries: 55 -- DONE 29 / PARTIAL 24 / OPEN 2 / SUPERSEDED 0 / DECISION OWED 0 / 
 | WPA-40 | Reconcile iframe pilot with browsing-context ownership, isolation, sandbox, teardown | PARTIAL | implementation | Section 291 (2026-12-10): browsing-context ownership landed (bridge-owned child stores, teardown routed through it); cross-origin isolation and sandbox enforcement remain open | 12.4 |
 | WPA-41 | Stage window.postMessage with origin checks and structured cloning | DONE | implementation | Same-realm postMessage staged, Checks sec89 | - |
 | WPA-42 | Stage frames, parent, contentWindow, contentDocument across realms | PARTIAL | implementation | contentWindow/contentDocument null; separate context groups | 12.4 |
-| WPA-43 | Align frame authority and lifecycle with process-isolation design | PARTIAL | decision-owed | Design doc stands; no implementation | 12.5 |
+| WPA-43 | Align frame authority and lifecycle with process-isolation design | PARTIAL | decision-owed | Section 292 (2026-12-10): the isolation slice landed (frame pages run in the renderer process behind the flag); frame authority and lifecycle alignment stays partial -- the app does not yet select the proxy | 12.5 |
 | WPA-44 | Audit and stage custom elements: registration, upgrade, lifecycle, style, events | DONE | implementation | Built Tier 3 slice B sec109/118; FORM DRIFT 13 | - |
 | WPA-45 | Native slot distribution: assignedNodes/assignedSlot, ::slotted, :host | OPEN | implementation | Design only B0; distribution unbuilt, Tier 3 not-built list. Form settled by the 2026-12-09 Stage 3 ruling (adopt selectively -- census/spec children + verifier, single pen; see LED-121): this block dispatches in that form when its turn comes, behind the rendering push. | 8.3 |
 | WPA-46 | Define and pilot dedicated workers; stage module workers separately | PARTIAL | implementation | Defined in full; pilot landed at section 289; module workers remain the staged remainder | 12.1 |
@@ -406,7 +406,7 @@ Entries: 26 -- DONE 13 / PARTIAL 5 / OPEN 8 / SUPERSEDED 0 / DECISION OWED 0 / U
 | RSP-15 | Reduce an expensive CSS, layout or script construct to a general fixture; measure scaling | DONE | verification-debt | Ticked; cascade fixtures and before/after in programme record | - |
 | RSP-16 | Define responsiveness targets for navigation, first paint, input, scrolling, cancellation | OPEN | decision-owed | Recon 10.5: formal targets beyond NVIDIA outcomes not done | 10.5 |
 | RSP-17 | Move or split proven blocking work only with ownership, bounded queues, generation checks | PARTIAL | implementation | Recon 10.8: paint-triggered relayout still runs on the UI thread | 10.8 |
-| RSP-18 | Provide stop/navigation escape; investigate script interruption and process isolation | PARTIAL | investigation | Recon 10.7: in-process interruption impossible; isolation designed only | 10.7 |
+| RSP-18 | Provide stop/navigation escape; investigate script interruption and process isolation | PARTIAL | investigation | Recon 10.7: in-process interruption impossible; Section 292 (2026-12-10): isolation landed as the Phase 2 renderer-process slice (job-object containment; the 2 GB job limit provisional); the stop/navigation escape is unchanged | 10.7 |
 | RSP-19 | Keep the progress/status UI below the address bar current through every navigation step | DONE | implementation | Ticked; NavigationProgress progress row landed | - |
 | RSP-20 | Ensure failures and repeated layout/paint attempts are bounded, observable, retryable | OPEN | implementation | Recon 10.5: bounded-retry review recorded not done | 10.5 |
 | RSP-21 | Review per-page and process memory, resource and execution limits, fairness, backpressure | OPEN | investigation | Recon 10.5: per-page/process limits review recorded not done | 10.5 |
