@@ -309,6 +309,40 @@ try
     Check(PageSaver.FileNameFor(new Uri("https://example.test/docs/a?x=1"), ".html") == "example.test-docs-a.html", "saved pages are named by host and path");
     Check(PageSaver.FileNameFor(new Uri("https://example.test/"), ".pdf").EndsWith(".pdf"), "saved PDFs keep their extension");
     Check(PageSaver.BuildText([("a", "  Hello  "), ("b", "  "), ("c", "world")]) == "Hello\nworld", "saved text collapses whitespace and skips blank nodes");
+    var saveDoc = new BrowserDocument();
+    var saveHtml = saveDoc.CreateElement("html");
+    saveDoc.Insert(saveDoc.DocumentNode, saveHtml);
+    var saveHead = saveDoc.CreateElement("head");
+    saveDoc.Insert(saveHtml, saveHead);
+    var saveLink = saveDoc.CreateElement("link");
+    saveDoc.SetAttribute(saveLink, "rel", "stylesheet");
+    saveDoc.SetAttribute(saveLink, "href", "/app.css");
+    saveDoc.Insert(saveHead, saveLink);
+    var saveBody = saveDoc.CreateElement("body");
+    saveDoc.Insert(saveHtml, saveBody);
+    var saveImage = saveDoc.CreateElement("img");
+    saveDoc.SetAttribute(saveImage, "src", "pic.png");
+    saveDoc.SetAttribute(saveImage, "alt", "a \"quoted\" pic");
+    saveDoc.Insert(saveBody, saveImage);
+    var savePara = saveDoc.CreateElement("p");
+    saveDoc.Insert(saveBody, savePara);
+    saveDoc.Insert(savePara, saveDoc.CreateText("Fish & chips <done>"));
+    var saveScript = saveDoc.CreateElement("script");
+    saveDoc.SetAttribute(saveScript, "src", "https://cdn.test/lib.js");
+    saveDoc.Insert(saveBody, saveScript);
+    saveDoc.Insert(saveScript, saveDoc.CreateText("if (a < b) { x && y; }"));
+    var pageBase = new Uri("https://example.test/docs/page");
+    var serialized = PageSerializer.Serialize(saveDoc.DocumentNode, pageBase);
+    Check(serialized.StartsWith("<!DOCTYPE html>", StringComparison.Ordinal) && serialized.Contains("<img src=\"pic.png\" alt=\"a &quot;quoted&quot; pic\">") &&
+        !serialized.Contains("</img>") && serialized.Contains("Fish &amp; chips &lt;done&gt;") && serialized.Contains("if (a < b) { x && y; }"),
+        "page serializer escapes text and attributes and keeps void and raw-text elements");
+    var resourceUrls = PageSerializer.CollectResourceUrls(saveDoc.DocumentNode, pageBase);
+    Check(resourceUrls.SequenceEqual(["https://example.test/app.css", "https://example.test/docs/pic.png", "https://cdn.test/lib.js"]),
+        "page serializer collects subresources in document order as absolute URLs");
+    var rewrites = new Dictionary<string, string> { ["https://example.test/docs/pic.png"] = "page_files/000-pic.png" };
+    Check(PageSerializer.Serialize(saveDoc.DocumentNode, pageBase, rewrites).Contains("src=\"page_files/000-pic.png\"") &&
+        PageSerializer.Serialize(saveDoc.DocumentNode, pageBase, rewrites).Contains("href=\"/app.css\""),
+        "page serializer rewrites only downloaded subresource URLs");
     var damagedProfile = new ProfileStore(Path.Combine(shellTestDirectory, "damaged"));
     Directory.CreateDirectory(damagedProfile.Root);
     await File.WriteAllTextAsync(damagedProfile.BookmarksPath, "{invalid");

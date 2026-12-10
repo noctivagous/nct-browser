@@ -194,7 +194,8 @@ public partial class MainPage : ContentPage
         commands.Register("Tab.Search", OpenTabSwitcherAsync, "Search and switch tabs");
         commands.Register("Palette.Open", OpenPaletteAsync, "Show the command palette");
         commands.Register("Find.Open", () => { OpenFind(); return Task.CompletedTask; }, "Find in page");
-        commands.Register("Page.Save", SavePageChoiceAsync, "Save this page (HTML, text, or PDF)");
+        commands.Register("Page.Save", SavePageChoiceAsync, "Save this page (complete, HTML, text, or PDF)");
+        commands.Register("Page.SaveComplete", () => SavePageAsync(PageSaveKind.Complete), "Save this page complete with its resources");
         commands.Register("Page.SaveHtml", () => SavePageAsync(PageSaveKind.Html), "Save this page as HTML");
         commands.Register("Page.SaveText", () => SavePageAsync(PageSaveKind.Text), "Save this page as text");
         commands.Register("Page.SavePdf", () => SavePageAsync(PageSaveKind.Pdf), "Save this page as PDF");
@@ -454,15 +455,16 @@ public partial class MainPage : ContentPage
         _ = Scroller.ScrollToAsync(Scroller.ScrollX, targetY, false);
     }
 
-    private enum PageSaveKind { Html, Text, Pdf }
+    private enum PageSaveKind { Html, Text, Pdf, Complete }
 
     private async Task SavePageChoiceAsync()
     {
-        var choice = await DisplayActionSheetAsync("Save this page", "Cancel", null, "HTML only", "Text only", "PDF");
+        var choice = await DisplayActionSheetAsync("Save this page", "Cancel", null, "Complete", "HTML only", "Text only", "PDF");
         try
         {
             await (choice switch
             {
+                "Complete" => SavePageAsync(PageSaveKind.Complete),
                 "HTML only" => SavePageAsync(PageSaveKind.Html),
                 "Text only" => SavePageAsync(PageSaveKind.Text),
                 "PDF" => SavePageAsync(PageSaveKind.Pdf),
@@ -515,6 +517,13 @@ public partial class MainPage : ContentPage
                     SetStatus($"Saved text to {path}.");
                     break;
                 }
+                case PageSaveKind.Complete:
+                {
+                    if (view.Document is not { } document) { SetStatus("Nothing to save yet."); return; }
+                    var result = await SaveCompleteAsync(document, uri, directory);
+                    SetStatus(result);
+                    break;
+                }
                 default:
                 {
                     var path = AvailableSavePath(directory, PageSaver.FileNameFor(uri, ".pdf"));
@@ -525,6 +534,41 @@ public partial class MainPage : ContentPage
             }
         }
         catch (Exception ex) { SetStatus($"Page could not be saved: {ex.Message}"); BrowserDebugLog.LogException("save", ex); }
+    }
+
+    private async Task<string> SaveCompleteAsync(Nct.Layout.Browser.BrowserDocument document, Uri uri, string directory)
+    {
+        var urls = PageSerializer.CollectResourceUrls(document.DocumentNode, uri).Take(200).ToArray();
+        var stem = Path.GetFileNameWithoutExtension(PageSaver.FileNameFor(uri, ".html"));
+        var folderName = DownloadManager.SafeFileName(stem + "_files");
+        if (folderName.Length == 0) folderName = "page_files";
+        var folder = Path.Combine(directory, folderName);
+        for (var i = 2; Directory.Exists(folder); i++) folder = Path.Combine(directory, $"{folderName} ({i})");
+        Directory.CreateDirectory(folder);
+        var rewrites = new Dictionary<string, string>(StringComparer.Ordinal);
+        var saved = 0;
+        for (var i = 0; i < urls.Length; i++)
+        {
+            try
+            {
+                if (!Uri.TryCreate(urls[i], UriKind.Absolute, out var resource)) continue;
+                var page = await tabs.Fetcher.FetchAsync(resource);
+                if (page.Bytes.Length is 0 or > 25 * 1024 * 1024) continue;
+                var leaf = Path.GetFileName(resource.LocalPath.TrimEnd('/'));
+                if (string.IsNullOrEmpty(Path.GetExtension(leaf))) leaf += ".bin";
+                var fileName = DownloadManager.SafeFileName($"{i:000}-{leaf}");
+                await File.WriteAllBytesAsync(Path.Combine(folder, fileName), page.Bytes);
+                rewrites[urls[i]] = $"{Path.GetFileName(folder)}/{fileName}";
+                saved++;
+            }
+            catch (Exception ex) { BrowserDebugLog.LogException("save", ex); }
+        }
+        var html = PageSerializer.Serialize(document.DocumentNode, uri, rewrites);
+        var path = AvailableSavePath(directory, PageSaver.FileNameFor(uri, ".html"));
+        await File.WriteAllTextAsync(path, html);
+        return saved == urls.Length
+            ? $"Saved complete page to {path}."
+            : $"Saved page to {path} with {saved} of {urls.Length} resources; the rest were skipped.";
     }
 
     private void RenderPdf(string path, Nct.Layout.Browser.LayoutResult layout)

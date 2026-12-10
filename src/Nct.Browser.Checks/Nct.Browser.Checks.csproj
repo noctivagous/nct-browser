@@ -23,6 +23,7 @@
     <Compile Include="..\Nct.Browser.App\Shell\ReadingStore.cs" Link="Shell\ReadingStore.cs" />
     <Compile Include="..\Nct.Browser.App\Shell\FindInPage.cs" Link="Shell\FindInPage.cs" />
     <Compile Include="..\Nct.Browser.App\Shell\PageSaver.cs" Link="Shell\PageSaver.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\PageSerializer.cs" Link="Shell\PageSerializer.cs" />
     <EmbeddedResource Include="..\Nct.Browser.App\Shell\iana-tlds.txt" LogicalName="Nct.Browser.App.iana-tlds.txt" />
   </ItemGroup>
   <ItemGroup>
