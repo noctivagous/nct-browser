@@ -194,6 +194,11 @@ public partial class MainPage : ContentPage
         commands.Register("Tab.Search", OpenTabSwitcherAsync, "Search and switch tabs");
         commands.Register("Palette.Open", OpenPaletteAsync, "Show the command palette");
         commands.Register("Find.Open", () => { OpenFind(); return Task.CompletedTask; }, "Find in page");
+        commands.Register("Page.Save", SavePageChoiceAsync, "Save this page (HTML, text, or PDF)");
+        commands.Register("Page.SaveHtml", () => SavePageAsync(PageSaveKind.Html), "Save this page as HTML");
+        commands.Register("Page.SaveText", () => SavePageAsync(PageSaveKind.Text), "Save this page as text");
+        commands.Register("Page.SavePdf", () => SavePageAsync(PageSaveKind.Pdf), "Save this page as PDF");
+        commands.Register("Page.Print", PrintPageAsync, "Print this page");
         commands.Register("Find.Next", () => { StepFind(1); return Task.CompletedTask; });
         commands.Register("Find.Prev", () => { StepFind(-1); return Task.CompletedTask; });
         commands.Register("Find.Close", () => { CloseFind(); return Task.CompletedTask; });
@@ -447,6 +452,127 @@ public partial class MainPage : ContentPage
         var zoom = tabs.ActiveTab.Zoom;
         var targetY = Math.Max(0, ZoomGeometry.ToDips(match.Y + match.Height / 2, Density, zoom) - Scroller.Height / 2);
         _ = Scroller.ScrollToAsync(Scroller.ScrollX, targetY, false);
+    }
+
+    private enum PageSaveKind { Html, Text, Pdf }
+
+    private async Task SavePageChoiceAsync()
+    {
+        var choice = await DisplayActionSheetAsync("Save this page", "Cancel", null, "HTML only", "Text only", "PDF");
+        try
+        {
+            await (choice switch
+            {
+                "HTML only" => SavePageAsync(PageSaveKind.Html),
+                "Text only" => SavePageAsync(PageSaveKind.Text),
+                "PDF" => SavePageAsync(PageSaveKind.Pdf),
+                _ => Task.CompletedTask,
+            });
+        }
+        catch (Exception ex) { SetStatus($"Page could not be saved: {ex.Message}"); BrowserDebugLog.LogException("save", ex); }
+    }
+
+    private string SaveFolder() => string.IsNullOrWhiteSpace(settings.DownloadFolder)
+        ? SettingsPage.DefaultDownloadFolder() : settings.DownloadFolder;
+
+    private static string AvailableSavePath(string directory, string name)
+    {
+        var path = Path.Combine(directory, name);
+        for (var i = 1; File.Exists(path); i++)
+            path = Path.Combine(directory, $"{Path.GetFileNameWithoutExtension(name)} ({i}){Path.GetExtension(name)}");
+        return path;
+    }
+
+    private async Task SavePageAsync(PageSaveKind kind)
+    {
+        if (view.CurrentUri is not { Scheme: "http" or "https" } uri || view.Layout is not { } layout)
+        {
+            SetStatus("Nothing to save yet.");
+            return;
+        }
+        try
+        {
+            var directory = Path.GetFullPath(SaveFolder());
+            Directory.CreateDirectory(directory);
+            switch (kind)
+            {
+                case PageSaveKind.Html:
+                {
+                    var page = await tabs.Fetcher.FetchAsync(uri);
+                    var path = AvailableSavePath(directory, PageSaver.FileNameFor(uri, ".html"));
+                    await File.WriteAllBytesAsync(path, page.Bytes);
+                    SetStatus($"Saved HTML to {path}.");
+                    break;
+                }
+                case PageSaveKind.Text:
+                {
+                    if (view.Document is not { } document) { SetStatus("Nothing to save yet."); return; }
+                    var text = PageSaver.BuildText(document.Descendants(document.DocumentNode)
+                        .Where(node => node.Kind == Nct.Layout.Browser.BrowserNodeKind.Text && node.Text is not null)
+                        .Select(node => (node.Id ?? "", node.Text!)));
+                    var path = AvailableSavePath(directory, PageSaver.FileNameFor(uri, ".txt"));
+                    await File.WriteAllTextAsync(path, text);
+                    SetStatus($"Saved text to {path}.");
+                    break;
+                }
+                default:
+                {
+                    var path = AvailableSavePath(directory, PageSaver.FileNameFor(uri, ".pdf"));
+                    await Task.Run(() => RenderPdf(path, layout));
+                    SetStatus($"Saved PDF to {path}.");
+                    break;
+                }
+            }
+        }
+        catch (Exception ex) { SetStatus($"Page could not be saved: {ex.Message}"); BrowserDebugLog.LogException("save", ex); }
+    }
+
+    private void RenderPdf(string path, Nct.Layout.Browser.LayoutResult layout)
+    {
+        var contentWidth = 0.0;
+        foreach (var fragment in layout.Fragments)
+        {
+            var right = fragment.BorderBox.X + fragment.BorderBox.Width;
+            if (right > contentWidth) contentWidth = right;
+        }
+        if (contentWidth <= 0 || layout.ContentHeight <= 0) throw new InvalidOperationException("The page has no laid-out content to print.");
+        const double pageWidthPoints = 595;
+        var scale = pageWidthPoints / contentWidth;
+        if (layout.ContentHeight * scale > 14000) scale = 14000 / layout.ContentHeight;
+        using var stream = File.OpenWrite(path);
+        try
+        {
+            using var document = SkiaSharp.SKDocument.CreatePdf(stream);
+            using var canvas = document.BeginPage((float)(contentWidth * scale), (float)(layout.ContentHeight * scale));
+            canvas.Scale((float)scale);
+            view.Paint(canvas, contentWidth, new SkiaSharp.SKRect(0, 0, (float)contentWidth, (float)layout.ContentHeight), layout.ContentHeight);
+            document.EndPage();
+            document.Close();
+        }
+        catch
+        {
+            try { File.Delete(path); } catch (IOException) { }
+            throw;
+        }
+    }
+
+    private async Task PrintPageAsync()
+    {
+        if (view.CurrentUri is not { Scheme: "http" or "https" } || view.Layout is null)
+        {
+            SetStatus("Nothing to print yet.");
+            return;
+        }
+        try
+        {
+            var directory = Path.GetFullPath(SaveFolder());
+            Directory.CreateDirectory(directory);
+            var path = AvailableSavePath(directory, PageSaver.FileNameFor(view.CurrentUri, ".pdf"));
+            await Task.Run(() => RenderPdf(path, view.Layout));
+            SetStatus($"Opened {path} for printing.");
+            await Microsoft.Maui.ApplicationModel.Launcher.OpenAsync(new Microsoft.Maui.ApplicationModel.OpenFileRequest("Print page", new Microsoft.Maui.Storage.ReadOnlyFile(path)));
+        }
+        catch (Exception ex) { SetStatus($"Page could not be printed: {ex.Message}"); BrowserDebugLog.LogException("print", ex); }
     }
 
     private void OnSettings(object? sender, EventArgs e) => _ = commands.ExecuteAsync("Settings.Open");
@@ -1234,6 +1360,8 @@ public partial class MainPage : ContentPage
             Bind(Windows.System.VirtualKey.A, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.Search");
             Bind(Windows.System.VirtualKey.P, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Palette.Open");
             Bind(Windows.System.VirtualKey.F, Windows.System.VirtualKeyModifiers.Control, "Find.Open");
+            Bind(Windows.System.VirtualKey.S, Windows.System.VirtualKeyModifiers.Control, "Page.Save");
+            Bind(Windows.System.VirtualKey.P, Windows.System.VirtualKeyModifiers.Control, "Page.Print");
             Bind(Windows.System.VirtualKey.T, Windows.System.VirtualKeyModifiers.Control | Windows.System.VirtualKeyModifiers.Shift, "Tab.ReopenClosed");
             Bind(Windows.System.VirtualKey.L, Windows.System.VirtualKeyModifiers.Control, "Nav.FocusAddress");
             Bind(Windows.System.VirtualKey.D, Windows.System.VirtualKeyModifiers.Control, "Bookmark.Add");

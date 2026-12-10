@@ -306,6 +306,9 @@ try
     Check(FindInPage.Search(findNodes, findUnits, "missing").Count == 0, "find in page reports no matches for absent text");
     Check(FindInPage.Search(findNodes, findUnits, "").Count == 0, "find in page needs a query");
     Check(FindInPage.Search([("unlaid", "hello there")], findUnits, "hello").Count == 0, "find in page skips text without layout geometry");
+    Check(PageSaver.FileNameFor(new Uri("https://example.test/docs/a?x=1"), ".html") == "example.test-docs-a.html", "saved pages are named by host and path");
+    Check(PageSaver.FileNameFor(new Uri("https://example.test/"), ".pdf").EndsWith(".pdf"), "saved PDFs keep their extension");
+    Check(PageSaver.BuildText([("a", "  Hello  "), ("b", "  "), ("c", "world")]) == "Hello\nworld", "saved text collapses whitespace and skips blank nodes");
     var damagedProfile = new ProfileStore(Path.Combine(shellTestDirectory, "damaged"));
     Directory.CreateDirectory(damagedProfile.Root);
     await File.WriteAllTextAsync(damagedProfile.BookmarksPath, "{invalid");
