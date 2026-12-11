@@ -22836,6 +22836,35 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         $"280: cell-edge computed margins stay 1em like Chrome's 16px (got {Cs280(quirks280View, "qp2", "margin-top")}/{Cs280(quirks280View, "qp3", "margin-bottom")})");
     Check(Near280(Box280(quirks280View, "qp2").Y, 95),
         $"280: G-09 -- the td-first-child margin quirk is NOT implemented: the paragraph keeps its margin (NCT y 95; Chrome 79; got {Box280(quirks280View, "qp2").Y})");
+    var hint280PageA = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        * { text-align: left; background-color: rgb(0,0,255); }
+        </style></head>
+        <body id="hb1" bgcolor="red"><table><tr><td id="ha1" align="right">x</td></tr></table></body></html>
+        """;
+    using var hint280ViewA = await Load280(hint280PageA);
+    Check(Cs280(hint280ViewA, "ha1", "text-align") == "left",
+        $"280: a zero-specificity author rule beats the td[align=right] hint (Chrome left; got {Cs280(hint280ViewA, "ha1", "text-align")})");
+    Check(Cs280(hint280ViewA, "hb1", "background-color") == "rgb(0,0,255)",
+        $"280: a zero-specificity author rule beats the body[bgcolor] hint (Chrome rgb(0, 0, 255) -- background-color serializes without spaces; got {Cs280(hint280ViewA, "hb1", "background-color")})");
+    var hint280PageB = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        :where(td) { text-align: left; }
+        </style></head>
+        <body><table><tr><td id="hb2" align="right">x</td></tr></table></body></html>
+        """;
+    using var hint280ViewB = await Load280(hint280PageB);
+    Check(Cs280(hint280ViewB, "hb2", "text-align") == "left",
+        $"280: :where(td) beats the td[align=right] hint (Chrome left; got {Cs280(hint280ViewB, "hb2", "text-align")})");
+    var hint280PageC = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><style>
+        td { text-align: left; }
+        </style></head>
+        <body><table><tr><td id="hc1" align="right">x</td></tr></table></body></html>
+        """;
+    using var hint280ViewC = await Load280(hint280PageC);
+    Check(Cs280(hint280ViewC, "hc1", "text-align") == "left",
+        $"280: a td author rule beats the td[align=right] hint (control -- Chrome left; got {Cs280(hint280ViewC, "hc1", "text-align")})");
 }
 else Console.WriteLine("280: skipped (native engines unavailable)");
 
