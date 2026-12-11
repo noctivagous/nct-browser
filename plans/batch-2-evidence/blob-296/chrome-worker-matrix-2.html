@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>worker-matrix-2</title></head>
+<body>
+<div id="result">data-plain=data-plain:msg:echo:ping;data-empty=data-empty:msg:echo:ping;data-js=data-js:msg:echo:ping;xorigin-blob=xorigin-blob:ctor-threw:SecurityError:Failed to construct 'Worker': Script at 'blob:http://example.com/00000000-0000-4000-8000-000000000000' cannot be accessed from origin 'http://127.0.0.1:8942'.;opaque-blob=opaque-blob:ctor-threw:SecurityError:Failed to construct 'Worker': Script at 'blob:null/00000000-0000-4000-8000-000000000000' cannot be accessed from origin 'http://127.0.0.1:8942'.;malformed-blob=ctor-threw:SecurityError:Failed to construct 'Worker': Script at 'blob:not-a-url' cannot be accessed from origin 'http://127.0.0.1:8942'.;done=done</div>
+<script>
+"use strict";
+var out = [];
+function prog(tag, v) { out.push(tag + "=" + v); document.getElementById("result").textContent = out.join(";"); }
+function testWorker(tag, url) {
+  return new Promise(function (resolve) {
+    var w;
+    try { w = new Worker(url); }
+    catch (e) { resolve(tag + ":ctor-threw:" + e.name + ":" + e.message); return; }
+    var done = false;
+    var to = setTimeout(function () { if (!done) { done = true; try { w.terminate(); } catch (e) {} resolve(tag + ":timeout"); } }, 4000);
+    w.onmessage = function (e) { if (!done) { done = true; clearTimeout(to); try { w.terminate(); } catch (e2) {} resolve(tag + ":msg:" + e.data); } };
+    w.onerror = function (e) { if (!done) { done = true; clearTimeout(to); resolve(tag + ":error-event:" + (e.message || "")); } };
+    try { w.postMessage("ping"); } catch (e) { if (!done) { done = true; clearTimeout(to); resolve(tag + ":post-threw:" + e.name); } }
+  });
+}
+var src = "onmessage=function(e){postMessage('echo:'+e.data);}";
+(async function () {
+  prog("data-plain", await testWorker("data-plain", "data:text/plain," + src));
+  prog("data-empty", await testWorker("data-empty", "data:," + src));
+  prog("data-js", await testWorker("data-js", "data:text/javascript," + src));
+  prog("xorigin-blob", await (async function () {
+    try { return await testWorker("xorigin-blob", "blob:http://example.com/00000000-0000-4000-8000-000000000000"); }
+    catch (e) { return "xorigin-blob:harness-threw:" + e.name; }
+  })());
+  prog("opaque-blob", await (async function () {
+    try { return await testWorker("opaque-blob", "blob:null/00000000-0000-4000-8000-000000000000"); }
+    catch (e) { return "opaque-blob:harness-threw:" + e.name; }
+  })());
+  try { new Worker("blob:not-a-url"); prog("malformed-blob", "ctor-ok"); }
+  catch (e) { prog("malformed-blob", "ctor-threw:" + e.name + ":" + e.message); }
+  prog("done", "done");
+})();
+</script>
+
+</body></html>
