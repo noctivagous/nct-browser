@@ -17,11 +17,16 @@ Steps:
 1. Self-heal the desktop icon: if "NCT Browser (Debug).lnk" does not
    point at this script in this checkout, repoint it (icon taken from
    the current snapshot's exe when one exists).
-2. If the browser tree is clean, fetch and fast-forward pull the repo
+2. If the checkout is clean main, fetch and fast-forward pull the repo
    (and its layout-engine submodule), so "current" is judged against
-   origin/main. A dirty tree is never pulled or discarded: the pull
-   is skipped, the build carries dirty=true, and the script says so.
-   Pass -NoPull to skip the pull step entirely.
+   origin/main. Pass -NoPull to skip the pull step entirely.
+2b. GUARD (2026-12-11): snapshots are built only from clean main. If
+   this checkout is dirty or not on main, no build happens: the
+   recorded build is launched unchanged and the script says so loudly.
+   (An investigation once colonised this checkout and its builds
+   silently became "the current Debug build".) Pass -AllowDirty to
+   restore the old build-from-any-state behaviour; such a build is
+   stamped dirty=true and can never prove currency (step 3).
 3. The recorded snapshot is current when its embedded NCTBUILD names
    this checkout's browser HEAD and engine HEAD, config=Debug,
    dirty=false, and both trees are clean. (dirty=true can never prove
@@ -37,7 +42,7 @@ Failures are appended to C:\dev\nct-browser-snapshots\launch-debug.log
 and, when the script was started interactively (e.g. by double-click),
 also shown in a message box. Release is never touched.
 #>
-param([switch]$NoPull)
+param([switch]$NoPull, [switch]$AllowDirty)
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $engine = Join-Path $repo 'external\nct-layout-engine'
@@ -105,10 +110,13 @@ try {
     New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
     Set-LauncherShortcut
 
-    # Pull (clean trees only)
+    $branch = git -C $repo symbolic-ref --short -q HEAD
+    if ($LASTEXITCODE -ne 0) { $branch = '' }
+
+    # Pull (clean main only)
     if (-not $NoPull) {
-        if ((Test-Dirty $repo) -or (Test-Dirty $engine)) {
-            Write-Host 'Working tree is dirty: skipping the pull. The build will be marked dirty=true and cannot be proven identical to any commit.'
+        if ($branch -ne 'main' -or (Test-Dirty $repo) -or (Test-Dirty $engine)) {
+            Write-Host "Checkout is not clean main (branch='$branch'): skipping the pull. Nothing will be pulled or discarded."
         } else {
             git -C $repo fetch origin | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'git fetch failed' }
@@ -128,8 +136,19 @@ try {
     $target = Get-RecordedTarget
     $info = Get-Embedded $target
     $current = $info -and -not $dirty -and $info.Browser -eq $head -and $info.Engine -eq $engineHead -and $info.Config -eq 'Debug' -and $info.Dirty -eq 'false'
+    # Guard (2026-12-11): never build a snapshot from a checkout that is
+    # not clean main. Launch the recorded build unchanged instead.
+    $guardTripped = $false
+    if (-not $AllowDirty -and ($branch -ne 'main' -or $dirty)) {
+        $guardTripped = $true
+        Write-Host "WARNING: this checkout is not clean main (branch='$branch', dirty=$dirty). No snapshot will be built from it."
+        if (-not $target -or -not $info) { throw 'Checkout is not clean main and no recorded Debug build exists to launch.' }
+        Write-Host "Launching the recorded Debug build unchanged: $target"
+        Write-Host "NCTBUILD|browser=$($info.Browser)|engine=$($info.Engine)|config=$($info.Config)|built=$($info.Built)|dirty=$($info.Dirty)"
+        $current = $true
+    }
     if ($current) {
-        Write-Host "Recorded Debug build already current: browser=$head engine=$engineHead config=Debug dirty=false"
+        if (-not $guardTripped) { Write-Host "Recorded Debug build already current: browser=$head engine=$engineHead config=Debug dirty=false" }
     } else {
         if ($info) { Write-Host "Recorded Debug build not current (build: browser=$($info.Browser) engine=$($info.Engine) dirty=$($info.Dirty); checkout: browser=$head engine=$engineHead dirty=$dirty). Rebuilding..." }
         else { Write-Host 'No recorded Debug build with readable provenance. Rebuilding...' }

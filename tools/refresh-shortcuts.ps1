@@ -10,6 +10,12 @@ C:\dev\nct-browser-snapshots\current-debug.txt. The desktop
 tools\launch-debug.ps1, which reads this pointer, rebuilds via this
 script when the recorded build is stale, and launches the recorded
 exe. This script never touches the desktop icon.
+
+FENCE (2026-12-11): a snapshot may only be built from a clean checkout
+of main. An investigation once colonised this checkout (local main
+advanced to its commits, tree dirty in the rendering core) and its
+builds silently became "the current Debug build". This script refuses
+any other state and leaves the recorded build unchanged.
 #>
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
@@ -43,6 +49,11 @@ $engineCommit = Get-Revision $engine
 $browserStatus = Get-Status $repo
 $engineStatus = Get-Status $engine
 $dirty = if ($browserStatus) { 'true' } else { 'false' }
+$branch = git -C $repo symbolic-ref --short -q HEAD
+if ($LASTEXITCODE -ne 0) { $branch = '' }
+if ($branch -ne 'main' -or $browserStatus -or $engineStatus) {
+    throw "Refusing to build a snapshot from a checkout that is not clean main (branch='$branch', browser dirty=$([bool]$browserStatus), engine dirty=$([bool]$engineStatus)). The recorded current build was not changed."
+}
 $snapshot = Join-Path $buildRoot ([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
 $debug = Join-Path $snapshot 'Debug'
 New-Item -ItemType Directory -Path $debug -Force | Out-Null
