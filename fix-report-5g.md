@@ -294,3 +294,12 @@ evidence; nothing here was remedied or worked around):
   untracked, never staged). Its hash and the ls-remote verification
   are recorded in the record commit that follows, on the Batch
   5b-5f precedent.
+
+- Fix commit hash: 1d83ba126fc7f60906a0e5d92148089f366bfc46
+  (2 files changed, 342 insertions, 15 deletions: DomBindings.cs
+  +46/-15 and this report).
+- `git push agent HEAD:candidate/web-animations`:
+  `511db29..1d83ba1  HEAD -> candidate/web-animations`.
+- `git ls-remote agent candidate/web-animations` =
+  `1d83ba126fc7f60906a0e5d92148089f366bfc46` -- the remote candidate
+  head equals the fix commit.
