@@ -736,7 +736,7 @@
 
     <section class="grid intro-block" aria-label="Introduction">
       <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
-      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (3,342 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,238 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
 
     <section class="grid features" aria-label="Features, by state">
@@ -804,14 +804,15 @@
         </div>
         <div class="fm-row">
           <div class="fm-name">Canvas 2D</div>
-          <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: basic rects, paths and styles behind getContext('2d'); not the full API breadth</div>
+          <div class="fm-cell fm-built fm-filled" data-state="Built and working">the full 2D surface is built and gated end to end; OffscreenCanvas and ImageBitmap remain open, and the canvas width IDL reflection is a known deliberate gap</div>
+          <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
           <div class="fm-name">Iframes</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: same-origin only, child scripts don't run, contentDocument/contentWindow read as null</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: same-origin children load with a real contentDocument (sandbox and srcdoc supported; cross-origin and self-URL children are refused), contentWindow stays null, and child scripts don't run</div>
+
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
@@ -848,13 +849,14 @@
           <div class="fm-name">Media</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">no codec pipeline at all; video/audio were audited only. GStreamer/MSE is the preferred candidate on paper in the component-sourcing records. So YouTube renders with parity &mdash; nothing plays</div>
+          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">no codec pipeline at all; media elements and an MSE bridge are blocked out with no backend behind them. So YouTube renders with parity &mdash; nothing plays</div>
+
         </div>
         <div class="fm-row">
           <div class="fm-name">Workers</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">dedicated workers are designed, pilot not built; service workers, no record of implementation</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: dedicated workers run on their own thread with message round-trips, error events and terminate(); module workers, worker-initiated fetch, shared workers and transferables are named gaps, and service workers still have no runtime</div>
+          <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
           <div class="fm-name">IndexedDB</div>
@@ -878,7 +880,8 @@
           <div class="fm-name">Very long documents</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">a specification-scale page (tens of thousands of elements, ~1M fragments) still does not complete: the cost is characterised (roughly 130 seconds per full pass, several passes per load, memory climbing past 8 GB), options are recorded, and the fix is a programme-level choice, not a patch</div>
+          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">a specification-scale page (about 340,000 elements, ~1M fragments per pass) still does not complete: measured at roughly 70 to 100 seconds per full pass with a sampled peak of 3.4 GB, the redundant-relayout stage is landed and the rest remains a programme-level effort, not a patch</div>
+
         </div>
       </details>
     </section>
