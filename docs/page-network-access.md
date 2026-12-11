@@ -1,11 +1,23 @@
 # Page network access: current state, gaps, and the default
 
+## Current Fetch and subresource CORS status (2026-12-11)
+The dated updates below are historical. Sections 297-299 expanded the Fetch
+API and CORS implementation: script fetch supports `cors`, `same-origin`
+and `no-cors` modes, redirected preflights and a session-scoped preflight
+cache; qualifying scripts, stylesheets, images and fonts use CORS checks.
+Cross-origin fetches can reach the target, subject to the existing capability,
+scheme, mixed-content and private-network checks, and response access then
+depends on the CORS rules. See `docs/cors-design.md` and the fetch candidate
+checklists for current scope and named gaps; the older claims below that
+fetch is GET-only, that cross-origin redirect hops are always denied, and
+that preflight is unimplemented describe earlier slices.
+
 Status: **applied 2026-12-01, on the owner's decision.** Page network
 access is now the product default; `NCT_ALLOW_PAGE_NETWORK=0` is the
 explicit opt-out. The regression described below passes on both arms,
 and the stable publish has been refreshed and verified in the
 shortcut's configuration (no grant variable set). The protections and
-gaps sections below remain current: the grant is a capability switch,
+gaps sections below describe that earlier state: the grant is a capability switch,
 not a security boundary.
 
 ## Finding: the difference is launcher configuration, not code paths

@@ -1,5 +1,27 @@
 # CORS: follow-on design
 
+## Current implementation (2026-12-11, sections 297-299)
+
+The design and implementation notes below describe successive historical
+slices; their statements about unsupported options and redirect restrictions
+are not the current behavior. The Fetch API construction spine now supports
+Request/Response/Headers, and the CORS transport supports `cors`, `same-origin`
+and `no-cors` modes, sticky response tainting, per-hop redirect and preflight
+handling, and a session-scoped preflight cache. The final CORS response is
+checked and filtered; an opaque response exposes neither status nor body.
+
+For subresources, a present `crossorigin` attribute drives CORS checks on
+classic scripts, stylesheets and images; module-script credentials follow the
+entry's setting through its static graph, and fonts use CORS with same-origin
+credentials. The candidate checklists `checklist-fetch-cors.md` and
+`checklist-fetch-subresource.md` describe the exact boundaries and remaining
+gaps. In particular, opaque page origins still fail closed, conflicting
+Access-Control-Allow-Origin values are rejected, and CSSOM origin-clean, SRI,
+dynamic-import credential inheritance and several absent destinations remain
+open. This is not a claim of complete Fetch or HTML conformance.
+
+## Historical design and earlier implementation notes
+
 Status: **implemented as designed** (2026-12-01, Checks section
 34) — response headers reach the policy (FetchedPage.Headers),
 cross-origin hops are credentials-omitted on a cookieless client
@@ -216,12 +238,10 @@ ReadableStream members. Still accepted-but-unimplemented
 - Two section-34 assertions that pinned the old fail-closed
   rejection of POST and author-header fetches were updated to the
   new supported behavior in the same change.
-# Redirect restriction in the experimental Fetch implementation
+# Historical redirect restriction (superseded by section 298)
 
-Script fetches currently reject redirects that change origin, and reject all
-redirects after a CORS preflight. The checks run before sending the redirected
-request. This is a conservative limitation until response CORS validation and
-preflight authorization are implemented for each redirect hop. Same-origin
-mode also rejects cross-origin redirects. These restrictions can reject requests
-that a conforming browser would permit.
+At that stage, script fetches rejected redirects that changed origin and all
+redirects after a CORS preflight, before sending the redirected request.
+Section 298 removed those restrictions and added per-hop preflight handling;
+same-origin mode still rejects cross-origin redirects.
 
