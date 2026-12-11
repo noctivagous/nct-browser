@@ -8371,11 +8371,36 @@ internal sealed class DomBindings : IDisposable
             else if (target.Bindings.LookupAnimation(target) is null && js.Effect is not null)
             {
                 target.Bindings.animations?.CancelAnimation(js.BridgeId);
+                // Re-arm the finished cycle: the old lifecycle's
+                // state stays latched (or is absent), so ensure an
+                // observer under the bumped lifecycle with a fresh
+                // finished promise and carry the IDL on* handlers
+                // over (the listener registrations already survive
+                // the bump: their key is the Seq, not the
+                // lifecycle). The old state is removed so it can
+                // never settle or fire for the new record.
+                var oldKey = $"o:js:{js.Seq}#{js.Lifecycle}";
+                var hadOld = target.Bindings.animationObservers.TryGetValue(oldKey, out var oldState);
                 js.Lifecycle++;
                 js.BridgeId = null;
                 target.Bindings.StartScriptRecord(js);
+                var fresh = target.Bindings.EnsureObserver(target, thisObject);
+                if (hadOld && oldState is not null && !ReferenceEquals(oldState, fresh))
+                {
+                    foreach (var entry in oldState.OnHandlers) fresh.OnHandlers[entry.Key] = entry.Value;
+                    target.Bindings.animationObservers.Remove(oldKey);
+                }
             }
-            else target.Bindings.animations?.PlayAnimation(js.BridgeId!);
+            else
+            {
+                target.Bindings.animations?.PlayAnimation(js.BridgeId!);
+                // Listed replay (a finished fill:forwards animation):
+                // the lifecycle does not bump, so re-arm the same
+                // state in place when it already settled: a fresh
+                // finished deferred pends until the second finish.
+                var listed = target.Bindings.EnsureObserver(target, thisObject);
+                if (listed.FinishedSettled) target.Bindings.ReissueFinishedPromise(listed);
+            }
         }
         else target.Bindings.animations?.PlayAnimation(target.AnimationId);
         target.Bindings.SettleAllScriptAnimations();
@@ -8687,6 +8712,21 @@ internal sealed class DomBindings : IDisposable
     private string AnimationListenerKey(AnimationTarget target) =>
         target.Js is { } js ? "waevt:js:" + js.Seq : "waevt:rec:" + target.AnimationId;
 
+    /// <summary>Reissues a settled finished promise in place (a listed
+    /// replay under the same lifecycle): a fresh deferred starts
+    /// pending with the settled flag clear, so the next finish
+    /// settles and fires again. Ready is left as it stands: a
+    /// settled ready promise read after play() resolves at once,
+    /// which matches a running animation.</summary>
+    private void ReissueFinishedPromise(AnimationObserverState state)
+    {
+        state.FinishedPromise = JSObjectMakeDeferredPromise(context, out state.FinishedResolve, out state.FinishedReject, out _);
+        JSValueProtect(context, state.FinishedPromise);
+        JSValueProtect(context, state.FinishedResolve);
+        JSValueProtect(context, state.FinishedReject);
+        state.FinishedSettled = false;
+    }
+
     private AnimationObserverState EnsureObserver(AnimationTarget target, IntPtr primaryWrapper)
     {
         string key = target.Js is { } js ? $"o:js:{js.Seq}#{js.Lifecycle}" : $"o:css:{target.AnimationId}#{target.Generation}";
@@ -8778,21 +8818,12 @@ internal sealed class DomBindings : IDisposable
         var eventState = new EventState { Type = type, Bindings = this };
         var handle = GCHandle.Alloc(eventState);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        // IDL on* handlers ARE listeners in this engine: the
+        // setter registers them in the listener list (OnHandlers
+        // is readback and replacement bookkeeping only), so the
+        // dispatch below already invokes them exactly once and no
+        // second invocation follows.
         DispatchAtSelf(eventState, eventObject, state.PrimaryWrapper, key);
-        // IDL event handlers are not listeners in this engine (no
-        // element carries on* properties); animation handlers run
-        // after the listener list, in registration order.
-        if (state.OnHandlers.TryGetValue(type, out var fn) && fn != IntPtr.Zero)
-        {
-            var args = Marshal.AllocHGlobal(IntPtr.Size);
-            try
-            {
-                Marshal.WriteIntPtr(args, eventObject);
-                JSObjectCallAsFunction(context, fn, state.PrimaryWrapper, 1, args, out var ex);
-                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
-            }
-            finally { Marshal.FreeHGlobal(args); }
-        }
     }
 
     private readonly Dictionary<JsEffectState, List<JsAnimationState>> effectUsers =
