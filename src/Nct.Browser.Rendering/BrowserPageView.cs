@@ -606,20 +606,51 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             cookieInitiator: context.Uri, cookieKind: CookieJar.RequestKind.TopLevel);
     }
 
-    /// <summary>A module-script fetch: module scripts load in CORS
-    /// mode, through the shared CORS configuration path
-    /// (FetchCorsModeScriptAsync) with the same-origin credentials
-    /// rule and the uncredentialed grant test -- a cross-origin
-    /// module's response must carry a CORS grant for the page
-    /// origin before its source is used.</summary>
-    private Task<FetchedPage> FetchModuleAsync(PageContext context, Uri target, CancellationToken cancellationToken) =>
-        FetchCorsModeScriptAsync(context, target, ScriptCredentials.SameOrigin, credentialedGrant: false, cancellationToken);
+    /// <summary>A module-script fetch: module scripts always load in
+    /// CORS mode (surface 4), through the shared CORS configuration
+    /// path (FetchCorsModeSubresourceAsync) with the credentials
+    /// rule the element's crossorigin attribute names (absent or
+    /// anonymous: same-origin; use-credentials: include, with the
+    /// credentialed grant test) -- a cross-origin module's
+    /// response must carry a CORS grant for the page origin
+    /// before its source is used. A dynamic import() carries no
+    /// element, so it fetches with the default (same-origin).</summary>
+    private Task<FetchedPage> FetchModuleAsync(PageContext context, Uri target, PageScriptCorsMode corsMode, CancellationToken cancellationToken) =>
+        FetchCorsModeSubresourceAsync(context, context.Uri, target,
+            corsMode == PageScriptCorsMode.UseCredentials ? ScriptCredentials.Include : ScriptCredentials.SameOrigin,
+            credentialedGrant: corsMode == PageScriptCorsMode.UseCredentials,
+            resourceNoun: "module script", useNoun: "module", cancellationToken);
 
     /// <summary>The one CORS-mode script configuration path (DS4):
-    /// every CORS-mode script fetch -- module scripts and classic
-    /// scripts carrying a crossorigin mode alike -- resolves its
+    /// every CORS-mode classic-script fetch -- dynamic scripts
+    /// carrying a crossorigin mode -- resolves its request
+    /// configuration here. Kept delegating to the shared
+    /// subresource path so the two never diverge.</summary>
+    private Task<FetchedPage> FetchCorsModeScriptAsync(PageContext context, Uri target, ScriptCredentials credentials, bool credentialedGrant, CancellationToken cancellationToken) =>
+        FetchCorsModeSubresourceAsync(context, context.Uri, target, credentials, credentialedGrant, "script", "source", cancellationToken);
+
+    /// <summary>One subresource fetch through its spec mode (surface
+    /// 4): no CORS mode is the ordinary checked fetch (no-cors
+    /// semantics -- load and consume whatever arrives, with
+    /// include-shaped subresource cookies); a CORS mode rides the
+    /// shared CORS-mode path (Origin on cross-origin hops, the
+    /// mode's credentials rule, and the grant test on a
+    /// cross-origin final). Every named loader -- stylesheets,
+    /// images, fonts -- branches here and nowhere else.</summary>
+    private Task<FetchedPage> FetchSubresourceAsync(PageContext context, Uri? pageUri, Uri target, PageScriptCorsMode corsMode, string resourceNoun, string useNoun, CancellationToken cancellationToken) =>
+        corsMode == PageScriptCorsMode.None
+            ? FetchCheckedForContextAsync(context, target, cancellationToken)
+            : FetchCorsModeSubresourceAsync(context, pageUri, target,
+                corsMode == PageScriptCorsMode.UseCredentials ? ScriptCredentials.Include : ScriptCredentials.SameOrigin,
+                credentialedGrant: corsMode == PageScriptCorsMode.UseCredentials,
+                resourceNoun, useNoun, cancellationToken);
+
+    /// <summary>The one CORS-mode subresource configuration path
+    /// (surface 4): every CORS-mode subresource fetch -- module
+    /// scripts, classic scripts, stylesheets, images and fonts
+    /// carrying a crossorigin mode (fonts always) -- resolves its
     /// request configuration here, so there is no second,
-    /// classic-only request path. The request rides the script
+    /// per-loader request path. The request rides the script
     /// transport: the Origin header on cross-origin hops, the
     /// caller's credentials rule (omit: never credentialed;
     /// same-origin: credentialed only while the redirect chain never
@@ -630,23 +661,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// response must then carry a CORS grant for the page origin
     /// (an exact-origin grant, plus Access-Control-Allow-
     /// Credentials when the request was credentialed) before its
-    /// source is used; a missing or invalid grant throws, which
-    /// every caller surfaces as a resource failure. The
-    /// same-origin credentials rule takes the transport's legacy
-    /// entry point, which is that rule's specialization (a plain
-    /// GET, same-origin credentials) -- stub transports built on
-    /// the legacy entry keep serving it.</summary>
-    private async Task<FetchedPage> FetchCorsModeScriptAsync(PageContext context, Uri target, ScriptCredentials credentials, bool credentialedGrant, CancellationToken cancellationToken)
+    /// bytes are used; a missing or invalid grant throws, which
+    /// every caller surfaces through the loader's existing error
+    /// path. The same-origin credentials rule takes the transport's
+    /// legacy entry point, which is that rule's specialization (a
+    /// plain GET, same-origin credentials) -- stub transports built
+    /// on the legacy entry keep serving it. The page origin is the
+    /// document's (the child document's for iframe sheets); a page
+    /// with no establishable origin fails closed, as the script
+    /// path always has.</summary>
+    private async Task<FetchedPage> FetchCorsModeSubresourceAsync(PageContext context, Uri? pageUri, Uri target, ScriptCredentials credentials, bool credentialedGrant, string resourceNoun, string useNoun, CancellationToken cancellationToken)
     {
-        if (PageOrigin.Of(context.Uri) is null)
-            throw new InvalidOperationException("CORS-mode script fetch is unavailable: the page has no establishable origin.");
-        var serializedOrigin = PageOrigin.Serialize(context.Uri)!;
+        if (PageOrigin.Of(pageUri) is null)
+            throw new InvalidOperationException($"CORS-mode {resourceNoun} fetch is unavailable: the page has no establishable origin.");
+        var serializedOrigin = PageOrigin.Serialize(pageUri)!;
         FetchedPage fetched;
         using (Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(context.Uri)))
         {
             fetched = credentials == ScriptCredentials.SameOrigin
                 ? await fetcher.FetchForScriptAsync(target,
-                    hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                    hop => !PageOrigin.SameOrigin(pageUri, hop),
                     serializedOrigin,
                     uri => PageNetworkPolicy.Check(context, uri), cancellationToken)
                 : await fetcher.FetchForScriptRequestAsync(
@@ -654,12 +688,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         "cors", serializedOrigin, "",
                         (headers, method, unsafeNames, credentialed) =>
                             CorsPolicy.EvaluatePreflight(headers, serializedOrigin, method, unsafeNames, credentialed)),
-                    hop => !PageOrigin.SameOrigin(context.Uri, hop),
+                    hop => !PageOrigin.SameOrigin(pageUri, hop),
                     serializedOrigin,
                     uri => PageNetworkPolicy.Check(context, uri), cancellationToken);
         }
-        if (!PageOrigin.SameOrigin(context.Uri, fetched.FinalUri) && !CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentialedGrant))
-            throw new InvalidOperationException("CORS: the cross-origin script response carries no Access-Control-Allow-Origin grant for this origin; the source is not used.");
+        if (!PageOrigin.SameOrigin(pageUri, fetched.FinalUri) && !CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentialedGrant))
+            throw new InvalidOperationException($"CORS: the cross-origin {resourceNoun} response carries no Access-Control-Allow-Origin grant for this origin; the {useNoun} is not used.");
         return fetched;
     }
 
@@ -687,7 +721,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         FetchedPage fetched;
         try
         {
-            fetched = Task.Run(() => FetchModuleAsync(context, target, context.Cancellation.Token)).GetAwaiter().GetResult();
+            fetched = Task.Run(() => FetchModuleAsync(context, target, PageScriptCorsMode.None, context.Cancellation.Token)).GetAwaiter().GetResult();
         }
         catch (Exception ex)
         {
@@ -1107,9 +1141,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// on the caller's thread as (node id, src) pairs. Collection runs
     /// on background tasks while scripts may mutate the document, so
     /// the enumeration never happens on a worker thread.</summary>
-    private List<(string NodeId, string Src)> SnapshotImageTargets(PageContext context)
+    private List<(string NodeId, string Src, PageScriptCorsMode Cors)> SnapshotImageTargets(PageContext context)
     {
-        var targets = new List<(string, string)>();
+        var targets = new List<(string, string, PageScriptCorsMode)>();
         var document = context.Document;
         if (document is null) return targets;
         double viewportWidth = LastViewportWidth > 0 ? LastViewportWidth : 1024;
@@ -1126,7 +1160,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var src = isInputImage
                 ? element.GetAttribute("src")
                 : ImageSelection.SelectImageUrl(element, new CssMediaContext(viewportWidth, viewportHeight));
-            if (src is { Length: > 0 }) targets.Add((element.Id, src));
+            // Surface 4: only an <img> carries a CORS settings
+            // attribute (an image input, like a CSS image, never
+            // does) -- snapshotted with the URL (the DS4 rule).
+            var cors = isInputImage ? PageScriptCorsMode.None
+                : Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(element.GetAttribute("crossorigin"));
+            if (src is { Length: > 0 }) targets.Add((element.Id, src, cors));
         }
         // Background layer images are collection targets too, keyed
         // by layer (BackgroundPaint.BackgroundKey): this same pass
@@ -1134,7 +1173,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // painter looks them up by key. The styles are the context's
         // current computed set -- publication has run by the time a
         // collection pass starts, and the post-script passes
-        // re-snapshot against the refreshed set.
+        // re-snapshot against the refreshed set. No CORS settings
+        // attribute exists for style images (surface 4): always the
+        // no-CORS-mode fetch.
         if (context.Styles is { } styles)
         {
             foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
@@ -1145,7 +1186,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var layers = BackgroundPaint.SplitLayers(backgroundImage);
                 for (int layerIndex = 0; layerIndex < layers.Count; layerIndex++)
                     if (BackgroundPaint.ExtractUrl(layers[layerIndex]) is { Length: > 0 } url)
-                        targets.Add((BackgroundPaint.BackgroundKey(element.Id, layerIndex), url));
+                        targets.Add((BackgroundPaint.BackgroundKey(element.Id, layerIndex), url, PageScriptCorsMode.None));
             }
         }
         // Mask layer images likewise: the first mask layer's url()
@@ -1160,7 +1201,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (maskImage is null) continue;
                 var maskLayers = BackgroundPaint.SplitLayers(maskImage);
                 if (maskLayers.Count > 0 && BackgroundPaint.ExtractUrl(maskLayers[0]) is { Length: > 0 } maskUrl)
-                    targets.Add((BackgroundPaint.MaskKey(element.Id), maskUrl));
+                    targets.Add((BackgroundPaint.MaskKey(element.Id), maskUrl, PageScriptCorsMode.None));
             }
         }
         return targets;
@@ -1284,7 +1325,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 try
                 {
                     var target = new Uri(childUri, href);
-                    var fetched = await FetchCheckedForContextAsync(context, target, context.Token);
+                    // Surface 4 (checklist D7): the child's link
+                    // crossorigin state under the child's own origin
+                    // (the pilot's children are same-origin, so the
+                    // outcomes coincide; the rule stays total).
+                    var fetched = await FetchSubresourceAsync(context, childUri, target,
+                        Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(node.GetAttribute("crossorigin")),
+                        "stylesheet", "stylesheet", context.Token);
                     sheets.Add(await ParseSheetExpandingImportsAsync(context, Decode(fetched), fetched.FinalUri, childUri, null,
                         new HashSet<string>(StringComparer.Ordinal) { target.AbsoluteUri }, new List<(string Text, CssImportRule? Context)>(), "frame/" + node.Id, context.Token));
                 }
@@ -1382,7 +1429,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         });
     }
 
-    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src)> targets, Uri? baseUri, CancellationToken cancellationToken, bool postScript = false)
+    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors)> targets, Uri? baseUri, CancellationToken cancellationToken, bool postScript = false)
     {
         if (!WorkSchedulerEnabled)
         {
@@ -1395,13 +1442,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // replacing this pass's hand-rolled semaphore), decodes as
         // IsolatedCpu (bounded 2 per page / 4 total; previously
         // unbounded). Everything else about the path is unchanged:
-        // fetches are shared per absolute URI within the pass (two
-        // elements naming the same resource fetch it once and
-        // decode their own copies), network policy is still
-        // checked per request inside the fetch, and acceptance
-        // stays serialized per image under the resource gate on
-        // this owner flow, so completion order never matters.
-        var byUri = new Dictionary<string, WorkHandle<FetchedPage>>(StringComparer.Ordinal);
+        // fetches are shared per (absolute URI, CORS mode) within
+        // the pass (two elements naming the same resource under the
+        // same mode fetch it once and decode their own copies; a
+        // CORS-mode element never shares a no-CORS-mode fetch),
+        // network policy is still checked per request inside the
+        // fetch, and acceptance stays serialized per image under
+        // the resource gate on this owner flow, so completion order
+        // never matters.
+        var byUri = new Dictionary<(string Uri, PageScriptCorsMode Cors), WorkHandle<FetchedPage>>();
         var pending = new List<Task>();
         // Decodes are the pass's second queue consumer: an accept
         // enqueues one per completed fetch. They take the same
@@ -1410,7 +1459,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // well under the scheduler's queue bound together.
         var decodeGate = new SemaphoreSlim(AdmissionWindow);
 
-        WorkHandle<FetchedPage> FetchShared(Uri target) =>
+        WorkHandle<FetchedPage> FetchShared(Uri target, PageScriptCorsMode corsMode) =>
             workScheduler.Enqueue(new WorkRequest<FetchedPage>
             {
                 Name = $"Image request: {target}",
@@ -1424,7 +1473,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 Run = async token =>
                 {
                     var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
-                    try { var result = await FetchCheckedForContextAsync(context, target, token); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
+                    try { var result = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "image", "image", token); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
                     catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
                 },
             });
@@ -1491,14 +1540,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
 
         var outstanding = new List<WorkHandle<FetchedPage>>();
-        foreach (var (nodeId, src) in targets)
+        foreach (var (nodeId, src, cors) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
             lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
             if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
-            if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchHandle))
+            if (!byUri.TryGetValue((target.AbsoluteUri, cors), out var fetchHandle))
             {
                 // Incremental admission: wait until an earlier
                 // fetch settles before enqueueing the next one, so
@@ -1514,8 +1563,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     await Task.WhenAny(outstanding.Select(h => h.Completion));
                 }
                 if (context.Token.IsCancellationRequested) break;
-                fetchHandle = FetchShared(target);
-                byUri[target.AbsoluteUri] = fetchHandle;
+                fetchHandle = FetchShared(target, cors);
+                byUri[(target.AbsoluteUri, cors)] = fetchHandle;
                 outstanding.Add(fetchHandle);
             }
             pending.Add(AcceptAsync(nodeId, src, fetchHandle));
@@ -1528,23 +1577,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     /// <summary>The pre-pilot image path, retained as section 5's
     /// A/B baseline and fallback (NCT_WORK_SCHEDULER=0): fetches
-    /// bounded by a per-pass semaphore (4), shared per URI, decode
-    /// inline on the accept continuation (unbounded). Acceptance,
-    /// diagnostics and the pass tail are identical to the
-    /// scheduler path's.</summary>
-    private async Task CollectImagesLegacyAsync(PageContext context, IReadOnlyList<(string NodeId, string Src)> targets, Uri? baseUri, CancellationToken cancellationToken)
+    /// bounded by a per-pass semaphore (4), shared per (URI, CORS
+    /// mode), decode inline on the accept continuation (unbounded).
+    /// Acceptance, diagnostics and the pass tail are identical to
+    /// the scheduler path's.</summary>
+    private async Task CollectImagesLegacyAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors)> targets, Uri? baseUri, CancellationToken cancellationToken)
     {
         var fetchGate = new SemaphoreSlim(4);
-        var byUri = new Dictionary<string, Task<FetchedPage>>(StringComparer.Ordinal);
+        var byUri = new Dictionary<(string Uri, PageScriptCorsMode Cors), Task<FetchedPage>>();
         var pending = new List<Task>();
 
-        async Task<FetchedPage> FetchSharedAsync(Uri target)
+        async Task<FetchedPage> FetchSharedAsync(Uri target, PageScriptCorsMode corsMode)
         {
             var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
             try
             {
                 await fetchGate.WaitAsync(cancellationToken);
-                try { var result = await FetchCheckedForContextAsync(context, target, cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
+                try { var result = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "image", "image", cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
                 finally { fetchGate.Release(); }
             }
             catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
@@ -1575,17 +1624,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
         }
 
-        foreach (var (nodeId, src) in targets)
+        foreach (var (nodeId, src, cors) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
             lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
             if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
-            if (!byUri.TryGetValue(target.AbsoluteUri, out var fetchTask))
+            if (!byUri.TryGetValue((target.AbsoluteUri, cors), out var fetchTask))
             {
-                fetchTask = FetchSharedAsync(target);
-                byUri[target.AbsoluteUri] = fetchTask;
+                fetchTask = FetchSharedAsync(target, cors);
+                byUri[(target.AbsoluteUri, cors)] = fetchTask;
             }
             pending.Add(AcceptAsync(nodeId, src, fetchTask));
         }
@@ -2765,7 +2814,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         try
         {
-            var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
+            // Surface 4 (checklist A5): @import applies no CORS protocol
+            // (css-cascade-5 privacy §) -- always the no-CORS-mode
+            // fetch, named explicitly so the branch stays total.
+            var fetched = await FetchSubresourceAsync(context, context.Uri, target, PageScriptCorsMode.None, "stylesheet", "stylesheet", cancellationToken);
             if (fetched.StatusCode is < 200 or >= 300)
             {
                 BrowserDebugLog.Log("style", $"@import {target} answered HTTP {fetched.StatusCode}; nothing spliced");
@@ -2796,7 +2848,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // dynamic-state key; until it does, no state may claim a
         // sheet the cascade no longer holds.
         foreach (var dynamicState in context.DynamicSheets.Values) dynamicState.AppliedKey = null;
+        // Surface 4: font diagnostics outlive a sheet recollection.
+        // The font pass is not re-run (FontFacesFetched dedup), so a
+        // recollection that dropped them would erase failures the
+        // page still has; the sheet diagnostics below are re-derived
+        // from the re-fetched sheets, while the font entries are
+        // owned by the font pass and restored verbatim.
+        var fontDiagnostics = context.StyleDiagnostics.Where(d => d.StartsWith("@font-face ", StringComparison.Ordinal)).ToList();
         context.StyleDiagnostics.Clear();
+        context.StyleDiagnostics.AddRange(fontDiagnostics);
         var document = context.Document;
         if (document is null) return;
         // Linked sheets are fetched concurrently (bounded), but
@@ -2824,7 +2884,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var slotOrigins = new List<string>();
         var outstanding = new List<WorkHandle<FetchedPage>>();
 
-        async Task<PageContext.SheetResource> FetchSheetResourceLegacyAsync(Uri target, string sheetKey)
+        async Task<PageContext.SheetResource> FetchSheetResourceLegacyAsync(Uri target, string sheetKey, PageScriptCorsMode corsMode)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2833,7 +2893,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 await fetchGate.WaitAsync(cancellationToken);
                 try
                 {
-                    var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
+                    var fetched = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "stylesheet", "stylesheet", cancellationToken);
                     var fetchMs = watch.ElapsedMilliseconds;
                     var resource = await BuildSheetResourceAsync(context, fetched, target, baseUri, sheetKey, cancellationToken);
                     BrowserDebugLog.Log("style", $"stylesheet {target.GetLeftPart(UriPartial.Path)} fetch={fetchMs}ms parse={watch.ElapsedMilliseconds - fetchMs}ms rules={resource.Sheet?.Rules.Count ?? 0}");
@@ -2868,7 +2928,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return (resource.Sheet, null, resource.OwnText, resource.FullText, resource.ImportedSegments);
         }
 
-        async Task<PageContext.SheetResource> FetchSheetResourceScheduledAsync(Uri target, string sheetKey)
+        async Task<PageContext.SheetResource> FetchSheetResourceScheduledAsync(Uri target, string sheetKey, PageScriptCorsMode corsMode)
         {
             var trace = context.Trace.Start($"Stylesheet: {target}", context.TraceRoot);
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -2879,7 +2939,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 Generation = context.Generation,
                 Execution = WorkExecution.AsyncIo,
                 Cancellation = cancellationToken,
-                Run = token => FetchCheckedForContextAsync(context, target, token),
+                Run = token => FetchSubresourceAsync(context, context.Uri, target, corsMode, "stylesheet", "stylesheet", token),
             });
             outstanding.Add(handle);
             try
@@ -2932,7 +2992,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
                 var target = new Uri(baseUri, href);
-                if (!WorkSchedulerEnabled) { slots.Add(SlotFromResourceAsync(GetSheetResourceAsync(context, SheetResourceKey(element.Id, target, baseUri, null), () => FetchSheetResourceLegacyAsync(target, element.Id)), href, target)); slotLinks.Add((element, href)); slotOrigins.Add(element.Id); continue; }
+                // Surface 4: the link's crossorigin state, snapshotted
+                // with the URL (the DS4 rule); a shared resource keeps
+                // its first fetch's mode (the key is per element, whose
+                // attribute is read once here).
+                var corsMode = Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(element.GetAttribute("crossorigin"));
+                if (!WorkSchedulerEnabled) { slots.Add(SlotFromResourceAsync(GetSheetResourceAsync(context, SheetResourceKey(element.Id, target, baseUri, null), () => FetchSheetResourceLegacyAsync(target, element.Id, corsMode)), href, target)); slotLinks.Add((element, href)); slotOrigins.Add(element.Id); continue; }
                 var resourceKey = SheetResourceKey(element.Id, target, baseUri, null);
                 bool resourceCached;
                 lock (context.SheetResources) resourceCached = context.SheetResources.ContainsKey(resourceKey);
@@ -2950,7 +3015,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     }
                     if (context.Token.IsCancellationRequested) return;
                 }
-                slots.Add(SlotFromResourceAsync(GetSheetResourceAsync(context, resourceKey, () => FetchSheetResourceScheduledAsync(target, element.Id)), href, target));
+                slots.Add(SlotFromResourceAsync(GetSheetResourceAsync(context, resourceKey, () => FetchSheetResourceScheduledAsync(target, element.Id, corsMode)), href, target));
                 slotLinks.Add((element, href));
                 slotOrigins.Add(element.Id);
             }
@@ -3092,9 +3157,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// measured rule is that such a sheet is an error and applies nothing,
     /// while the collection parses any completed response -- it parses the
     /// stored text on demand if it reaches this resource first-hand.</summary>
-    private async Task<PageContext.SheetResource> FetchSheetResourceDirectAsync(PageContext context, Uri target, string sheetKey, CancellationToken cancellationToken)
+    private async Task<PageContext.SheetResource> FetchSheetResourceDirectAsync(PageContext context, Uri target, string sheetKey, PageScriptCorsMode corsMode, CancellationToken cancellationToken)
     {
-        var fetched = await FetchCheckedForContextAsync(context, target, cancellationToken);
+        var fetched = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "stylesheet", "stylesheet", cancellationToken);
         if (fetched.StatusCode is < 200 or >= 300)
             return new PageContext.SheetResource { StatusCode = fetched.StatusCode, FinalUri = fetched.FinalUri, OwnText = Decode(fetched), SheetKey = sheetKey };
         return await BuildSheetResourceAsync(context, fetched, target, null, sheetKey, cancellationToken);
@@ -3242,7 +3307,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // fetched here is not fetched again by the
                 // post-script recollection.
                 var resource = await GetSheetResourceAsync(context, SheetResourceKey(node.Id, target, context.Uri, null),
-                    () => FetchSheetResourceDirectAsync(context, target, node.Id, context.Token));
+                    () => FetchSheetResourceDirectAsync(context, target, node.Id,
+                        Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(node.GetAttribute("crossorigin")),
+                        context.Token));
                 if (resource.TransportError is { } transportError) error = transportError;
                 else if (resource.StatusCode is < 200 or >= 300) error = $"HTTP {resource.StatusCode}";
                 else
@@ -3565,8 +3632,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         // in from an @imported sheet keeps that
                         // sheet's URL), the sheet's own BaseUri
                         // stands behind it, and inline sheets
-                        // fall back to the document URL).
-                        var fetched = await FetchCheckedForContextAsync(context, new Uri(item.Face.BaseUri ?? item.Sheet.BaseUri ?? context.Uri, url), cancellationToken);
+                        // fall back to the document URL). Surface 4
+                        // (checklist A8): fonts always fetch CORS
+                        // (css-fonts-4 §4.8.2) with same-origin
+                        // credentials -- cross-origin finals need
+                        // the grant or the source fails here and
+                        // the next source is tried.
+                        var fetched = await FetchSubresourceAsync(context, context.Uri,
+                            new Uri(item.Face.BaseUri ?? item.Sheet.BaseUri ?? context.Uri, url),
+                            PageScriptCorsMode.Anonymous, "font", "font", cancellationToken);
                         if (fetched.StatusCode != 200) { lastError = $"HTTP {fetched.StatusCode}"; continue; }
                         typeface = WebFontDecode.TypefaceFromBytes(fetched.Bytes);
                         if (typeface is null) { lastError = "the font data did not decode"; continue; }
@@ -3815,7 +3889,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var moduleDiscovered = new HashSet<string>(StringComparer.Ordinal);
         var moduleAliases = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        async Task<bool> DiscoverModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri)
+        async Task<bool> DiscoverModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri, PageScriptCorsMode corsMode)
         {
             // Returns false only when the page was replaced mid-walk.
             // `key` is the REQUESTED URL; a fetched module registers
@@ -3829,7 +3903,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             else
             {
                 FetchedPage fetched;
-                try { fetched = await FetchModuleAsync(context, fetchUri!, cancellationToken); }
+                try { fetched = await FetchModuleAsync(context, fetchUri!, corsMode, cancellationToken); }
                 catch (Exception ex) { moduleFailures[key] = $"fetch failed: {ex.Message}"; return true; }
                 if (!ReferenceEquals(current, context)) return false;
                 if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType))
@@ -3858,7 +3932,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 Uri depUri;
                 try { depUri = new Uri(moduleBase, specifier); }
                 catch (Exception ex) { moduleFailures[key] = $"the specifier '{specifier}' does not resolve: {ex.Message}"; moduleSources.Remove(finalKey); return true; }
-                if (!await DiscoverModuleAsync(depUri.AbsoluteUri, depUri, null, depUri)) return false;
+                if (!await DiscoverModuleAsync(depUri.AbsoluteUri, depUri, null, depUri, corsMode)) return false;
                 if (moduleFailures.TryGetValue(depUri.AbsoluteUri, out var depFailure))
                 {
                     moduleFailures[key] = $"dependency {depUri.AbsoluteUri} failed ({depFailure}); the module was not executed";
@@ -3870,21 +3944,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
 
         // A module element's preparation, computed when the walk
-        // reaches the element: its registry key, its base and its
-        // inline source or fetch target. Null when the element
+        // reaches the element: its registry key, its base, its
+        // inline source or fetch target, and its CORS mode (surface
+        // 4: the element's crossorigin attribute, snapshotted as the
+        // classic path snapshots it). Null when the element
         // cannot be prepared -- the diagnostic is recorded here,
         // exactly where the fused path recorded it, and the
         // element never joins the deferred queue.
-        (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri)? PrepareModuleElement(BrowserDocument.Node script, int idx)
+        (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri, PageScriptCorsMode CorsMode)? PrepareModuleElement(BrowserDocument.Node script, int idx)
         {
             if (script.GetAttribute("src") is { Length: > 0 } src)
             {
                 if (context.Uri is null) { diagnostics.Add($"script {idx}: module src not fetched (no base URI): {src}"); return null; }
                 var fetchUri = new Uri(context.Uri, src);
-                return (fetchUri.AbsoluteUri, fetchUri, null, fetchUri);
+                return (fetchUri.AbsoluteUri, fetchUri, null, fetchUri, Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(script.GetAttribute("crossorigin")));
             }
             if (context.Uri is null) { diagnostics.Add($"script {idx}: inline module has no base URI"); return null; }
-            return (context.Uri.AbsoluteUri + "#module-" + idx, context.Uri, TextOf(script), null);
+            return (context.Uri.AbsoluteUri + "#module-" + idx, context.Uri, TextOf(script), null, PageScriptCorsMode.None);
         }
 
         // A queued module's evaluation, in the deferred phase:
@@ -3892,7 +3968,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // the page was replaced mid-discovery -- the pass stops,
         // as the fused path stopped), then the fused path's own
         // remainder, unchanged.
-        async Task<bool> EvaluateModuleElementAsync(BrowserDocument.Node script, int idx, (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri) prep, Task<bool> discovery, TaskCompletionSource<bool> registered)
+        async Task<bool> EvaluateModuleElementAsync(BrowserDocument.Node script, int idx, (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri, PageScriptCorsMode CorsMode) prep, Task<bool> discovery, TaskCompletionSource<bool> registered)
         {
             var key = prep.Key;
             if (!await discovery) return false;
@@ -3967,9 +4043,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // window, in this architecture), and in completion order at
         // the end of the pass.
         var pendingAsync = new List<Task<(int Index, string Src, string? Source, string? Error, BrowserDocument.Node Node)>>();
+        // A parser-inserted classic fetch (surface 4): the element's
+        // crossorigin state, snapshotted when its fetch starts (the
+        // DS4 rule). No CORS mode is the ordinary checked fetch --
+        // no-cors semantics: load and execute whatever arrives. A
+        // CORS mode rides the shared CORS-mode subresource path, so
+        // a cross-origin response without a grant fails here and the
+        // script never executes.
+        Task<FetchedPage> FetchClassicSourceAsync(BrowserDocument.Node node, Uri target, CancellationToken ct)
+        {
+            var corsMode = Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(node.GetAttribute("crossorigin"));
+            return corsMode == PageScriptCorsMode.None
+                ? FetchCheckedForContextAsync(context, target, ct)
+                : FetchCorsModeSubresourceAsync(context, context.Uri, target,
+                    corsMode == PageScriptCorsMode.UseCredentials ? ScriptCredentials.Include : ScriptCredentials.SameOrigin,
+                    credentialedGrant: corsMode == PageScriptCorsMode.UseCredentials,
+                    resourceNoun: "script", useNoun: "source", ct);
+        }
         async Task<(int, string, string?, string?, BrowserDocument.Node)> FetchAsyncScript(BrowserDocument.Node script, int idx, string src)
         {
-            try { var target = new Uri(context.Uri!, src); return (idx, src, Decode(await FetchCheckedForContextAsync(context, target, cancellationToken)), null, script); }
+            try { var target = new Uri(context.Uri!, src); return (idx, src, Decode(await FetchClassicSourceAsync(script, target, cancellationToken)), null, script); }
             catch (Exception ex) { return (idx, src, null, ex.Message, script); }
         }
         async Task<bool> DrainAsync(bool waitForAll)
@@ -4011,7 +4104,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var target = new Uri(context.Uri, src);
                     sourceUrl = target.AbsoluteUri;
-                    var fetchTask = FetchCheckedForContextAsync(context, target, cancellationToken);
+                    var fetchTask = FetchClassicSourceAsync(script, target, cancellationToken);
                     while (!fetchTask.IsCompleted && pendingAsync.Count > 0)
                     {
                         var winner = await Task.WhenAny(fetchTask, Task.WhenAny(pendingAsync));
@@ -4060,11 +4153,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // this: an enumeration-modified exception at the first
         // discovery boundary.)
         var registrationBarrier = Task.FromResult(true);
-        async Task<bool> DiscoverAfter(Task<bool> previous, Task registration, (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri) prep)
+        async Task<bool> DiscoverAfter(Task<bool> previous, Task registration, (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri, PageScriptCorsMode CorsMode) prep)
         {
             if (!await previous) return false;
             await registration;
-            return await DiscoverModuleAsync(prep.Key, prep.BaseUri, prep.InlineSource, prep.FetchUri);
+            return await DiscoverModuleAsync(prep.Key, prep.BaseUri, prep.InlineSource, prep.FetchUri, prep.CorsMode);
         }
 
         int index = 0;
@@ -5380,7 +5473,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 try
                 {
-                    var fetched = await view.FetchModuleAsync(context, target, context.Token);
+                    var fetched = await view.FetchModuleAsync(context, target, PageScriptCorsMode.None, context.Token);
                     view.QueueModuleFetchCompletion(context, completion,
                         new PageModuleFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.Bytes, fetched.CharacterSet, fetched.ContentType), null);
                 }

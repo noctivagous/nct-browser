@@ -40,6 +40,22 @@ public sealed record PageScriptFetchResult(int Status, string FinalUrl, byte[] B
 /// a missing or invalid grant is a resource failure.</summary>
 public enum PageScriptCorsMode { None, Anonymous, UseCredentials }
 
+/// <summary>The one CORS-settings-attribute mapping for every
+/// subresource loader (surface 4): the HTML CORS settings
+/// attribute rule (HTML §2.5.4 — missing value default No CORS;
+/// invalid and empty value default Anonymous; "use-credentials",
+/// ASCII case-insensitive, is Use Credentials; anything else
+/// present is Anonymous), shared by parser-inserted and dynamic
+/// scripts, module scripts, stylesheets and images so no loader
+/// re-derives it.</summary>
+public static class SubresourceCorsMode
+{
+    public static PageScriptCorsMode FromCrossoriginAttribute(string? attribute) =>
+        attribute is null ? PageScriptCorsMode.None
+        : string.Equals(attribute, "use-credentials", StringComparison.OrdinalIgnoreCase) ? PageScriptCorsMode.UseCredentials
+        : PageScriptCorsMode.Anonymous;
+}
+
 /// <summary>One dynamic classic script request as the
 /// coordinator resolved it (DS4): the URL (unresolved -- the
 /// host resolves it against the page, as for Fetch) and the
