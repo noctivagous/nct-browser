@@ -4,6 +4,10 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <!-- Build-time analyzers can take hours and several GB on this large
+         test host. Product projects and live analysis remain enabled; opt
+         in for this build with -p:RunAnalyzersDuringBuild=true. -->
+    <RunAnalyzersDuringBuild>false</RunAnalyzersDuringBuild>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Nct.Browser.Core\Nct.Browser.Core.csproj" />
