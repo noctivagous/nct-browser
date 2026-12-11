@@ -1,0 +1,7 @@
+# Shadow DOM candidate closing report
+
+1. Gates green as found. Candidate browser 7ccb8fcd9f8b36c3260fcc9004ace547e124fe65 and engine 7ea52e6b8bf17c991989260b276508246c19281b: our full Checks run passed 3,845 / 0, including all 46 section 283 checks in the suite; ParityChecks exited 0; the kevlar replay had 1,315 elements and 0 diagnostics. JavaScriptCore.dll SHA-256 was EB2ABB0F3634540AEF2BF766D700EC49C04B2649E0ABAD0C93F40CFF1767DB52 and nctlexbor.dll SHA-256 was 8538FFA3C70C0DD4ED16734D5CD7CE077251459FFCE0D2B06F08C30224B1C595. The programme reports its isolated rerun as Checks 3,845 / 0 with all 46 section 283 checks in the suite, ParityChecks exit 0, and kevlar 1,315 / 0.
+
+2. No error or fix was identified for the 2026-12-09 note saying an error had been found and was being fixed: no follow-up named one, and the candidate histories contain no fix. The record identifies the section 37 abort as an environmental issue: a newer Lexbor binary copied into the output changed quirks detection. That attribution to the candidate was self-diagnosed and retracted; it was not a code fix.
+
+3. The native crash remains open on the crash/lifetime line. Candidate runs intermittently hit access violation 0xC0000005 in Skia text painting during section 82 concurrent paint/mutation stress; it did not reproduce on the pristine base in the attempts made. Its cause and ownership are unattributed. This is distinct from the section 82 managed "Collection was modified" harness failure observed across multiple bases.
