@@ -1597,14 +1597,16 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
         }
         Check(await Result("same") == "ok:200:a-data", "fetch subset: a same-origin fetch resolves with the body");
         Check(await Result("crossPort") == "err", "fetch subset: a cross-origin fetch (distinct port) rejects without a CORS grant");
-        Check(serverB.Requests.Count == 1 && serverB.Requests[0].Cookie is null, "fetch subset: the cross-origin request WAS sent (CORS protects reading) but carried no cookies");
+        Check(serverB.Requests.Any(r => r.Path == "/data" && r.Cookie is null), "fetch subset: the cross-origin request WAS sent (CORS protects reading) but carried no cookies");
         Check(await Result("redirCross") == "err", "fetch subset: a cross-origin redirect target without a grant rejects");
-        Check(serverB.Requests.Count == 1 && serverB.Requests.All(r => r.Cookie is null), "fetch subset: the cross-origin redirect hop is denied BEFORE sending (per-hop CORS is unimplemented — de635ea); only the direct request reached the other origin, credential-free");
+        Check(serverA.Requests.Any(r => r.Path == "/redir-cross"), "fetch subset: the redirect's first hop was sent (surface 3 follows cross-origin chains; the de635ea pre-send denial is corrected)");
         Check(await Result("setCookie") == "ok:200", "fetch subset: the cookie-setting fetch succeeds");
         Check(await Result("redirSame") == "ok:200:a-data", "fetch subset: a same-origin redirect resolves");
         Check(serverA.Requests.Any(r => r.Path == "/data" && r.Cookie is not null && r.Cookie.Contains("sid=abc")),
             "fetch subset: the session cookie rides the same-origin redirect's second request");
         Check(await Result("scheme") == "err", "fetch subset: an https URL on an http origin rejects (scheme is part of the origin)");
+        Check(serverB.Requests.Count(r => r.Path == "/data") == 2 && serverB.Requests.All(r => r.Cookie is null),
+            "fetch subset: both cross-origin hops were sent (the direct fetch and the redirected chain's hop, surface 3) and carried no cookies");
 
         // Cancellation at the transport: a gated request with an
         // already-cancelled token unwinds as cancelled.
@@ -1840,7 +1842,10 @@ else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - dynamic-sta
         Check(await CResult("none") == "err", "cors: no grant rejects");
         Check(corsB.Requests.Any(r => r.Path == "/none"), "cors: the ungranted request WAS sent — CORS protects reading, not sending");
         Check(await CResult("wrong") == "err", "cors: a grant for a different origin rejects");
-        Check(await CResult("redirToA") == "err", "cors: a redirect chain that changes origin rejects before the hop is sent (de635ea restriction, documented in docs/cors-design.md — supersedes the earlier chain-resolves behavior)");
+        Check(await CResult("redirToA") == "err"
+            && corsB.Requests.Any(r => r.Path == "/redir-to-a")
+            && corsA.Requests.Any(r => r.Path == "/data" && r.Method == "GET" && r.Origin == aOrigin),
+            "cors: a cross-origin chain that returns same-origin is followed (de635ea corrected, surface 3) and then fails the final CORS check without a grant — both hops were sent, and the tainted final hop still carries Origin");
         Check(await CResult("crossSet") == "ok:200:set" && await CResult("starAgain") == "ok:200:b-star", "cors: the cross-origin cookie-setting fetch itself resolves under its grant");
         var starRequests = corsB.Requests.Where(r => r.Path == "/star").ToList();
         Check(starRequests.Count == 2 && starRequests.All(r => r.Cookie is null),
@@ -5226,8 +5231,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         == "t2-data|t2-data|true|TypeError", "97: clone reads independently; a consumed body rejects");
     Check(await T2("(async () => { var r = new Response('hi', {status: 201, statusText: 'Created', headers: {'X-R':'1'}}); var e = Response.error(); var rd = Response.redirect('http://127.0.0.1:9/x'); var out = r.status + '|' + r.statusText + '|' + r.ok + '|' + r.headers.get('x-r') + '|' + r.type + '|' + r.url + '|' + e.type + '|' + e.status + '|' + rd.status + '|' + rd.headers.get('Location'); try { e.headers.append('a','b'); } catch (er) { out += '|' + er.name; } try { new Response('x', {status: 204}); } catch (er) { out += '|' + er.name; } try { new Response('x', {status: 99}); } catch (er) { out += '|' + er.name; } window.__t2 = out + '|' + (await r.text()); })().catch(e => window.__t2 = 'err:' + e.name);")
         == "201|Created|true|1|default||error|0|302|http://127.0.0.1:9/x|TypeError|TypeError|RangeError|hi", "97: Response construction, error/redirect statics and guards");
-    Check(await T2("(async () => { var out = ''; try { await fetch('/data', {mode:'no-cors'}); } catch (e) { out += e.name; } try { await fetch('/data', {integrity:'sha256-x'}); } catch (e) { out += e.name; } try { await fetch('/data', {method:'POST', body:'b', duplex:'full'}); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
-        == "TypeErrorTypeErrorTypeError", "97: unsupported members fail closed");
+    Check(await T2("(async () => { var out = ''; var r = await fetch('/data', {mode:'no-cors'}); out += r.type + '|' + (await r.text()) + '|'; try { await fetch('/data', {integrity:'sha256-x'}); } catch (e) { out += e.name; } try { await fetch('/data', {method:'POST', body:'b', duplex:'full'}); } catch (e) { out += e.name; } window.__t2 = out; })().catch(e => window.__t2 = 'err:' + e.name);")
+        == "basic|t2-data|TypeErrorTypeError", "97: same-origin no-cors resolves basic (surface 3 corrects the fail-closed mode); integrity and duplex still fail closed");
     Check(await T2("(async () => { var x = new XMLHttpRequest(); var seq = []; x.onreadystatechange = () => seq.push('rs' + x.readyState); x.onloadstart = () => seq.push('loadstart'); x.onprogress = () => seq.push('progress'); x.onload = () => seq.push('load'); x.onloadend = () => { seq.push('loadend'); window.__t2 = seq.join(',') + '|' + x.status + '|' + x.statusText + '|' + x.responseText + '|' + x.responseURL.endsWith('/data') + '|' + x.getResponseHeader('Content-Type'); }; x.open('GET', '/data'); x.send(); })().catch(e => window.__t2 = 'err:' + e.name);")
         == "rs1,loadstart,rs2,rs3,progress,rs4,load,loadend|200|OK|t2-data|true|text/plain", "97: XHR async GET walks readyState and fires the event order");
     Check(await T2("(async () => { var x = new XMLHttpRequest(); var useq = []; x.upload.addEventListener('loadstart', () => useq.push('uls')); x.upload.addEventListener('progress', () => useq.push('up')); x.upload.onload = () => useq.push('ul'); x.upload.onloadend = () => useq.push('ule'); x.onloadend = () => { window.__t2 = useq.join(',') + '|' + x.status; }; x.open('POST', '/data'); x.setRequestHeader('X-Echo', 'yes'); x.setRequestHeader('Cookie', 'ignored=1'); x.send('payload!'); })().catch(e => window.__t2 = 'err:' + e.name);")
@@ -13496,14 +13501,11 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     // Content-Encoding header follows a same-origin 307: the
     // second hop must carry the header, the ordinary headers
     // and the exact body. The cross-origin redirect control
-    // pins the fetch platform's recorded limitation: cross-
-    // origin fetch redirects are not implemented (the hop is
-    // denied before it is sent -- per-hop CORS checks and
-    // redirected preflights are unbuilt), so the promise
-    // rejects and the target is never contacted; the
-    // transport's author-header strip on a cross-origin hop
-    // is therefore unobservable on this path today and is
-    // recorded in the ledger as such.
+    // pins the corrected platform behaviour (surface 3 builds
+    // redirected preflights): the chain IS followed, the
+    // redirected unsafe hop preflights its own URL, and the
+    // promise rejects on the missing grant — the preflight
+    // reaches the target while the actual request never does.
     {
         var portB164d = 0;
         using var serverA164d = new MiniHttpServer(path => path switch
@@ -13545,10 +13547,13 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
             && System.Text.Encoding.UTF8.GetString(land164[0].Body ?? []) == "probe-body",
             "164D: ordinary author headers and the exact body also survive the redirect hop");
         Check(view164d.Evaluate("window.__d164 && window.__d164.cross") is double cd164 && cd164 == -1,
-            "164D: a fetch POST redirected CROSS-origin rejects (cross-origin fetch redirects are not implemented -- the recorded platform limitation)");
+            "164D: a fetch POST redirected CROSS-origin rejects (the redirected hop's preflight finds no grant)");
         var landx164 = serverB164d.Requests.Where(r => r.Path == "/landingx").ToList();
-        Check(landx164.Count == 0,
-            "164D: the denied cross-origin hop is never sent (the redirect target is not contacted)");
+        Check(landx164.Count == 1 && landx164[0].Method == "OPTIONS"
+            && landx164[0].Headers.TryGetValue("Access-Control-Request-Method", out var acrm164) && acrm164 == "POST",
+            "164D: the redirected unsafe hop preflights its own URL — the OPTIONS reaches the target");
+        Check(!serverB164d.Requests.Any(r => r.Path == "/landingx" && r.Method != "OPTIONS"),
+            "164D: the ungranted actual request is never sent");
     }
 
     Console.WriteLine("DS follow-up checks passed");
@@ -23214,6 +23219,331 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("Browser fetch-api checks passed");
 }
 else Console.WriteLine("297: skipped (no Lexbor/JSC)");
+// ---- 298. The CORS protocol (checklist-fetch-cors.md, live
+// fetch.spec.whatwg.org text 2026-12-09): origin serialisation is
+// PageOrigin (section 35); the Origin emission matrix,
+// CORS-safelisted determination over surface-1 tables, the
+// preflight trigger/cache/validation, the CORS check, the
+// credentials x mode x hop matrix, redirect hop rules, tainting
+// and header exposure, and the no-cors mode — over two loopback
+// origins with the servers' request records as evidence.
+Check(FetchHeaderRules.IsCorsSafelistedMethod("GET")
+    && FetchHeaderRules.IsCorsSafelistedMethod("HEAD")
+    && FetchHeaderRules.IsCorsSafelistedMethod("POST")
+    && !FetchHeaderRules.IsCorsSafelistedMethod("get")
+    && !FetchHeaderRules.IsCorsSafelistedMethod("DELETE")
+    && !FetchHeaderRules.IsCorsSafelistedMethod("PATCH")
+    && !FetchHeaderRules.IsCorsSafelistedMethod("CHICKEN"),
+    "298: CORS-safelisted methods are exactly GET/HEAD/POST, case-sensitively");
+Check(FetchHeaderRules.IsCorsNonWildcardRequestHeaderName("Authorization")
+    && FetchHeaderRules.IsCorsNonWildcardRequestHeaderName("AUTHORIZATION")
+    && !FetchHeaderRules.IsCorsNonWildcardRequestHeaderName("X-Custom"),
+    "298: the CORS non-wildcard request-header name is Authorization");
+Check(FetchHeaderRules.IsRequestBodyHeaderName("Content-Type")
+    && FetchHeaderRules.IsRequestBodyHeaderName("content-encoding")
+    && !FetchHeaderRules.IsRequestBodyHeaderName("X-Custom")
+    && !FetchHeaderRules.IsRequestBodyHeaderName("Authorization"),
+    "298: the request-body-header names stripped on a method rewrite");
+Check(FetchHeaderRules.CorsUnsafeRequestHeaderNames(
+        [new KeyValuePair<string, string>("X-Custom", "1"), new KeyValuePair<string, string>("Accept", "text/html")])
+        .SequenceEqual(["x-custom"])
+    && FetchHeaderRules.CorsUnsafeRequestHeaderNames(
+        [new KeyValuePair<string, string>("Accept", "text/html"), new KeyValuePair<string, string>("Content-Type", "text/plain")]).Count == 0
+    && FetchHeaderRules.CorsUnsafeRequestHeaderNames(
+        [new KeyValuePair<string, string>("X-B", "1"), new KeyValuePair<string, string>("X-A", "1")])
+        .SequenceEqual(["x-a", "x-b"])
+    && FetchHeaderRules.CorsUnsafeRequestHeaderNames(
+        [new KeyValuePair<string, string>("Accept", new string('a', 600)), new KeyValuePair<string, string>("Accept-Language", new string('b', 600))])
+        .SequenceEqual(["accept", "accept-language"]),
+    "298: CORS-unsafe names are the non-safelisted set, sorted lowercase, with the 1024 budget retiring the rest");
+{
+    var cover284 = new CorsPreflightCache();
+    Check(!cover284.CoversMethod("http://a/", "http://a/x", false, "PUT")
+        && !cover284.CoversHeader("http://a/", "http://a/x", false, "x-t"),
+        "298: an empty preflight cache covers nothing");
+    cover284.Store("http://a/", "http://a/x", false, ["PUT"], ["X-T"], 3600);
+    Check(cover284.CoversMethod("http://a/", "http://a/x", false, "PUT")
+        && !cover284.CoversMethod("http://a/", "http://a/x", false, "DELETE")
+        && cover284.CoversHeader("http://a/", "http://a/x", false, "x-t")
+        && cover284.CoversHeader("http://a/", "http://a/x", false, "X-T")
+        && !cover284.CoversHeader("http://a/", "http://a/x", false, "x-u")
+        && !cover284.CoversMethod("http://a/", "http://a/other", false, "PUT")
+        && !cover284.CoversHeader("http://a/", "http://a/x", true, "x-t"),
+        "298: stored method/header entries match per (origin, URL, credentials)");
+    cover284.Store("http://a/", "http://a/y", false, ["*"], ["*"], 3600);
+    Check(cover284.CoversMethod("http://a/", "http://a/y", false, "DELETE")
+        && cover284.CoversHeader("http://a/", "http://a/y", false, "x-any")
+        && !cover284.CoversHeader("http://a/", "http://a/y", false, "authorization"),
+        "298: a star method entry matches all methods; a star header entry matches all but Authorization");
+    cover284.Clear("http://a/", "http://a/x");
+    Check(!cover284.CoversMethod("http://a/", "http://a/x", false, "PUT")
+        && cover284.CoversMethod("http://a/", "http://a/y", false, "DELETE"),
+        "298: clearing drops one (origin, URL) pair and keeps the rest");
+    var exp284 = new CorsPreflightCache();
+    exp284.Store("http://a/", "http://a/z", false, ["PUT"], [], 0);
+    Check(!exp284.CoversMethod("http://a/", "http://a/z", false, "PUT"),
+        "298: a zero max-age entry is already expired");
+    Check(CorsPreflightCache.ParseMaxAge([]) == 5
+        && CorsPreflightCache.ParseMaxAge([new KeyValuePair<string, string>("Access-Control-Max-Age", "60")]) == 60
+        && CorsPreflightCache.ParseMaxAge([new KeyValuePair<string, string>("Access-Control-Max-Age", "xx")]) == 5
+        && CorsPreflightCache.ImposedMaxAgeSeconds == 86400,
+        "298: max-age defaults to 5 when absent or unparseable; the imposed limit is 86400");
+}
+Check(CorsPolicy.EvaluatePreflight(
+        [new KeyValuePair<string, string>("Access-Control-Allow-Origin", "http://a/"),
+         new KeyValuePair<string, string>("Access-Control-Allow-Methods", "PUT"),
+         new KeyValuePair<string, string>("Access-Control-Allow-Headers", "X-Custom")],
+        "http://a/", "POST", ["x-custom"], credentials: false).Ok,
+    "298: a safelisted POST need not be listed in Allow-Methods on a header-triggered preflight");
+Check(!CorsPolicy.EvaluatePreflight(
+        [new KeyValuePair<string, string>("Access-Control-Allow-Origin", "http://a/"),
+         new KeyValuePair<string, string>("Access-Control-Allow-Methods", "PUT")],
+        "http://a/", "DELETE", [], credentials: false).Ok,
+    "298: an unlisted non-safelisted method fails the preflight without a wildcard");
+// __284_WIRE__
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // B's grant headers name A's origin, whose port exists only
+    // once A is constructed; the responder closures read the
+    // variables per request, by which time they are assigned (the
+    // section-34 pattern).
+    string aOrigin284 = "";
+    var aPort284 = 0;
+    var bPort284 = 0;
+    using var fetchB284 = new MiniHttpServer(path => path switch
+    {
+        "/simple" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "b-simple"),
+        "/echo" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-echo"),
+        "/echo-cred" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Credentials: true", "b-cred"),
+        "/echo-nocred" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-nocred"),
+        "/wild" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "b-wild"),
+        "/none" => (200, "Content-Type: text/plain", "b-none"),
+        "/put" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-put"),
+        "/put2" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-put2"),
+        "/put-redir" => (302, $"Location: http://127.0.0.1:{bPort284}/put2", ""),
+        "/pre-nomethod" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-nm"),
+        "/star" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-star"),
+        "/range" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "b-range-0123456789"),
+        "/range-wide" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "b-rangewide"),
+        "/max0" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-max0"),
+        "/pre-fail" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "b-neversent"),
+        "/redir-cross" => (302, $"Location: http://127.0.0.1:{aPort284}/data", ""),
+        "/redir-grant" => (302, $"Location: http://127.0.0.1:{aPort284}/granted", ""),
+        "/redir-cred" => (302, $"Location: http://127.0.0.1:{aPort284}/cred-echo", ""),
+        "/redir-userinfo" => (302, $"Location: http://u:p@127.0.0.1:{aPort284}/seen", ""),
+        "/auth" => (302, $"Location: http://127.0.0.1:{aPort284}/seen", ""),
+        "/nc-redir" => (302, $"Location: http://127.0.0.1:{bPort284}/simple", ""),
+        "/post303" => (303, $"Location: http://127.0.0.1:{bPort284}/sfter", ""),
+        "/sfter" => (200, "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: *", "b-after"),
+        _ => (200, "Content-Type: text/html", "<title>b284</title>"),
+    });
+    using var fetchA284 = new MiniHttpServer(path => path switch
+    {
+        "/data" => (200, "Content-Type: text/plain", "a-data"),
+        "/granted" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "a-granted"),
+        "/seen" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "a-seen"),
+        "/set-same" => (200, "Content-Type: text/plain\r\nSet-Cookie: same=1; Path=/", "set"),
+        "/cred-echo" => (200, $"Content-Type: text/plain\r\nAccess-Control-Allow-Origin: {aOrigin284}", "a-cred"),
+        _ => (200, "Content-Type: text/html", "<title>a284</title>"),
+    });
+    aPort284 = fetchA284.Port;
+    bPort284 = fetchB284.Port;
+    aOrigin284 = $"http://127.0.0.1:{fetchA284.Port}";
+    fetchB284.MethodResponder = (path, method) => (path, method) switch
+    {
+        ("/put", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: X-Token\r\nAccess-Control-Max-Age: 3600", ""),
+        ("/put-redir", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: X-Token", ""),
+        ("/put2", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: X-Token", ""),
+        ("/pre-nomethod", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: X-Custom", ""),
+        ("/star", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: *\r\nAccess-Control-Allow-Headers: *", ""),
+        ("/range-wide", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: Range", ""),
+        ("/max0", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: DELETE\r\nAccess-Control-Max-Age: 0", ""),
+        ("/auth", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: Authorization, X-Custom", ""),
+        ("/post303", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Headers: Content-Type", ""),
+        ("/pre-fail", "OPTIONS") => (403, "Content-Type: text/plain", "denied"),
+        _ => null,
+    };
+    fetchA284.MethodResponder = (path, method) => (path, method) switch
+    {
+        ("/seen", "OPTIONS") => (200, $"Access-Control-Allow-Origin: {aOrigin284}\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Headers: X-Custom", ""),
+        _ => null,
+    };
+    var fetchHtml284 = $$"""
+        <html><head><title>cors protocol tests</title></head><body><script>
+        window.__r284 = {};
+        async function t284(key, fn) { try { window.__r284[key] = await fn(); } catch (e) { window.__r284[key] = 'err:' + (e && e.name); } }
+        window.__run284 = (async () => {
+          var B = 'http://127.0.0.1:{{fetchB284.Port}}';
+          await t284('putOk', async () => { var r = await fetch(B + '/put', { method: 'PUT', headers: { 'X-Token': 'abc' }, body: 'payload' }); return 'ok:' + (await r.text()); });
+          await t284('putAgain', async () => { var r = await fetch(B + '/put', { method: 'PUT', headers: { 'X-Token': 'abc' }, body: 'p2' }); return 'ok:' + (await r.text()); });
+          await t284('max0a', async () => { var r = await fetch(B + '/max0', { method: 'DELETE' }); return 'ok:' + (await r.text()); });
+          await t284('max0b', async () => { var r = await fetch(B + '/max0', { method: 'DELETE' }); return 'ok:' + (await r.text()); });
+          await t284('nomethod', async () => { var r = await fetch(B + '/pre-nomethod', { method: 'POST', headers: { 'X-Custom': '1' }, body: 'x' }); return 'ok:' + (await r.text()); });
+          await t284('star', async () => { var r = await fetch(B + '/star', { method: 'PUT', headers: { 'X-Custom': '1' } }); return 'ok:' + (await r.text()); });
+          await t284('starAuth', async () => { var r = await fetch(B + '/star', { method: 'PUT', headers: { 'Authorization': 'Bearer x' } }); return 'resolved'; });
+          await t284('range', async () => { var r = await fetch(B + '/range', { headers: { 'Range': 'bytes=0-100' } }); return 'ok:' + (await r.text()); });
+          await t284('rangeWide', async () => { var r = await fetch(B + '/range-wide', { headers: { 'Range': 'bytes=0-1,2-3' } }); return 'ok:' + (await r.text()); });
+          await t284('redirCross', async () => { var r = await fetch(B + '/redir-cross'); return 'resolved:' + (await r.text()); });
+          await t284('redirGrant', async () => { var r = await fetch(B + '/redir-grant'); return 's' + r.status + 't' + r.type + ':' + (await r.text()); });
+          await t284('putRedir', async () => { var r = await fetch(B + '/put-redir', { method: 'PUT', headers: { 'X-Token': 'abc' } }); return 'ok:' + (await r.text()); });
+          await t284('authStrip', async () => { var r = await fetch(B + '/auth', { headers: { 'Authorization': 'Bearer x', 'X-Custom': '1' } }); return 'ok:' + (await r.text()); });
+          await t284('post303', async () => { var r = await fetch(B + '/post303', { method: 'POST', headers: { 'Content-Type': 'text/xml' }, body: '<x/>' }); return 'ok:' + (await r.text()); });
+          await t284('credWild', async () => { var r = await fetch(B + '/wild', { credentials: 'include' }); return 'resolved'; });
+          await t284('credEcho', async () => { var r = await fetch(B + '/echo-cred', { credentials: 'include' }); return 'ok:' + (await r.text()); });
+          await t284('credNoCred', async () => { var r = await fetch(B + '/echo-nocred', { credentials: 'include' }); return 'resolved'; });
+          await t284('samePost', async () => { var r = await fetch('/data', { method: 'POST', body: 'x' }); return 'ok:' + (await r.text()); });
+          await t284('samePut', async () => { var r = await fetch('/data', { method: 'PUT', body: 'x' }); return 'ok:' + (await r.text()); });
+          await t284('noRefPost', async () => { var r = await fetch(B + '/simple', { method: 'POST', body: 'x', mode: 'no-cors', referrerPolicy: 'no-referrer' }); return 's' + r.status + 't' + r.type; });
+          await t284('refSame', async () => { var r = await fetch(B + '/echo', { method: 'POST', body: 'x', mode: 'no-cors', referrerPolicy: 'same-origin' }); return 's' + r.status + 't' + r.type; });
+          await t284('samePostSO', async () => { var r = await fetch('/data', { method: 'POST', body: 'x', mode: 'same-origin' }); return 'ok:' + (await r.text()); });
+          await t284('chainSet', async () => { var r = await fetch('/set-same'); return 'ok:' + (await r.text()); });
+          await t284('chainDirect', async () => { var r = await fetch('/cred-echo'); return 'ok:' + (await r.text()); });
+          await t284('chainRedir', async () => { var r = await fetch(B + '/redir-cred'); return 's' + r.status + 't' + r.type + ':' + (await r.text()); });
+          await t284('userinfo', async () => { var r = await fetch(B + '/redir-userinfo'); return 'resolved'; });
+          await t284('ncSame', async () => { var r = await fetch('/data', { mode: 'no-cors' }); return 's' + r.status + 't' + r.type + ':' + (await r.text()); });
+          await t284('ncCross', async () => { var r = await fetch(B + '/simple', { mode: 'no-cors' }); return 's' + r.status + 't' + r.type + 'u' + r.url + ':' + (await r.text()); });
+          await t284('ncPut', async () => { try { new Request(B + '/simple', { method: 'PUT', mode: 'no-cors' }); } catch (e) { return 'err:' + e.name; } return 'resolved'; });
+          await t284('ncHdr', async () => { var q = new Request(B + '/simple', { headers: { 'X-Custom': '1' }, mode: 'no-cors' }); var g = q.headers.get('x-custom'); var r = await fetch(q); return 'g' + g + ':s' + r.status + 't' + r.type; });
+          await t284('ncRange', async () => { var q = new Request(B + '/simple', { headers: { 'Range': 'bytes=0-1' }, mode: 'no-cors' }); return 'range:' + q.headers.get('range'); });
+          await t284('ncManual', async () => { var r = await fetch(B + '/nc-redir', { mode: 'no-cors', redirect: 'manual' }); return 'resolved:' + r.status; });
+          await t284('ncFollow', async () => { var r = await fetch(B + '/nc-redir', { mode: 'no-cors' }); return 's' + r.status + 't' + r.type + ':' + (await r.text()); });
+          await t284('ncCopy', async () => { var b = new Request(B + '/echo', { mode: 'no-cors' }); var c = new Request(b); c.headers.append('X-Custom', '1'); return c.mode + '|' + c.headers.has('x-custom'); });
+          await t284('preFail', async () => { var r = await fetch(B + '/pre-fail', { method: 'PUT', headers: { 'X-Token': 'abc' } }); return 'resolved'; });
+          window.__r284.xhr = 'pending';
+          var x = new XMLHttpRequest();
+          x.onload = function() { window.__r284.xhr = 'ok:' + x.status + ':' + x.responseText; };
+          x.onerror = function() { window.__r284.xhr = 'err'; };
+          x.open('PUT', B + '/put');
+          x.setRequestHeader('X-Token', 'abc');
+          x.send();
+          window.__r284.done = 'yes';
+        })();
+        </script></body></html>
+        """;
+    fetchA284.SetRoot(fetchHtml284);
+    var fetchFetcher284 = new PageFetcher();
+    using var view284 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetchFetcher284), fetchFetcher284, networkGrant);
+    await view284.NavigateAsync(new Uri($"http://127.0.0.1:{fetchA284.Port}/"));
+    async Task<string?> T284(string key)
+    {
+        for (int i = 0; i < 400; i++)
+        {
+            view284.PumpScriptTasks();
+            if (view284.Evaluate($"window.__r284 && window.__r284.{key}") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check(await T284("done") == "yes", "298: the CORS protocol fixture ran to completion");
+    Check(await T284("putOk") == "ok:b-put" && await T284("putAgain") == "ok:b-put",
+        "298: an unsafe PUT resolves, and its repeat is served from the preflight cache");
+    var putOptions284 = fetchB284.Requests.Where(r => r.Path == "/put" && r.Method == "OPTIONS").ToList();
+    Check(putOptions284.Count == 1
+        && putOptions284[0].Headers.TryGetValue("Access-Control-Request-Method", out var acrm284) && acrm284 == "PUT"
+        && putOptions284[0].Headers.TryGetValue("Access-Control-Request-Headers", out var acrh284) && acrh284 == "x-token"
+        && putOptions284[0].Headers.TryGetValue("Accept", out var acc284) && acc284 == "*/*"
+        && putOptions284[0].Origin == aOrigin284,
+        "298: the preflight carries Origin, Accept */*, the method, and the comma-joined unsafe names");
+    Check(fetchB284.Requests.Where(r => r.Method == "OPTIONS").All(r => r.Origin == aOrigin284),
+        "298: every preflight carries the serialised page origin");
+    Check(await T284("max0a") == "ok:b-max0" && await T284("max0b") == "ok:b-max0"
+        && fetchB284.Requests.Count(r => r.Path == "/max0" && r.Method == "OPTIONS") == 2,
+        "298: a zero max-age entry expires at once — two fetches preflight twice");
+    Check(await T284("nomethod") == "ok:b-nm",
+        "298: a header-triggered preflight passes a safelisted POST absent from Allow-Methods");
+    Check(await T284("star") == "ok:b-star",
+        "298: a star allow-list grants an unsafe method and header without credentials");
+    Check((await T284("starAuth"))?.StartsWith("err") == true,
+        "298: Authorization is not covered by a star allow-list");
+    var starOptions284 = fetchB284.Requests.Where(r => r.Path == "/star" && r.Method == "OPTIONS").ToList();
+    Check(starOptions284.Count == 2 && starOptions284[1].Headers.TryGetValue("Access-Control-Request-Headers", out var acrhStar284) && acrhStar284 == "authorization",
+        "298: the failed star preflight clears its entries — the retry preflights again");
+    Check(await T284("range") == "ok:b-range-0123456789"
+        && !fetchB284.Requests.Any(r => r.Path == "/range" && r.Method == "OPTIONS"),
+        "298: a single-range Range header is safelisted — no preflight");
+    Check(await T284("rangeWide") == "ok:b-rangewide"
+        && fetchB284.Requests.Count(r => r.Path == "/range-wide" && r.Method == "OPTIONS") == 1,
+        "298: a multi-range Range header preflights and resolves under its grant");
+    Check((await T284("redirCross"))?.StartsWith("err") == true
+        && fetchB284.Requests.Any(r => r.Path == "/redir-cross")
+        && fetchA284.Requests.Any(r => r.Path == "/data" && r.Method == "GET" && r.Origin == aOrigin284),
+        "298: a cross-origin chain that returns same-origin is followed, then fails the final CORS check — both hops sent, the tainted final hop carrying Origin");
+    Check(await T284("redirGrant") == "s200tcors:a-granted",
+        "298: a returned chain with a final grant resolves as a cors response");
+    Check(await T284("putRedir") == "ok:b-put2"
+        && fetchB284.Requests.Count(r => r.Method == "OPTIONS" && (r.Path == "/put-redir" || r.Path == "/put2")) == 2,
+        "298: a redirected unsafe hop re-preflights its own URL");
+    var seenGets284 = fetchA284.Requests.Where(r => r.Path == "/seen" && r.Method == "GET").ToList();
+    Check(await T284("authStrip") == "ok:a-seen" && seenGets284.Count == 1
+        && seenGets284[0].Headers.TryGetValue("X-Custom", out var xc284) && xc284 == "1"
+        && !seenGets284[0].Headers.ContainsKey("Authorization"),
+        "298: a cross-origin redirect strips Authorization and keeps the other author headers");
+    Check(await T284("post303") == "ok:b-after"
+        && fetchB284.Requests.Count(r => r.Path == "/post303" && r.Method == "POST") == 1
+        && fetchB284.Requests.Where(r => r.Path == "/sfter").ToList() is [{ Method: "GET", ContentType: null }],
+        "298: a 303 rewrites POST to a contentless GET");
+    var postPut284 = fetchB284.Requests.Single(r => r.Path == "/post303" && r.Method == "POST");
+    Check(postPut284.Origin == aOrigin284,
+        "298: an unsafe cors-mode hop carries the full origin");
+    Check((await T284("credWild"))?.StartsWith("err") == true
+        && await T284("credEcho") == "ok:b-cred"
+        && (await T284("credNoCred"))?.StartsWith("err") == true,
+        "298: the credentials matrix — wildcard and missing Allow-Credentials fail under include, echo plus Allow-Credentials resolves");
+    var postData284 = fetchA284.Requests.Where(r => r.Path == "/data" && r.Method == "POST").ToList();
+    Check(await T284("samePost") == "ok:a-data" && await T284("samePostSO") == "ok:a-data"
+        && postData284.Count == 2 && postData284.All(r => r.Origin == aOrigin284),
+        "298: a same-origin POST carries the origin under every mode");
+    Check(await T284("samePut") == "ok:a-data"
+        && !fetchA284.Requests.Any(r => r.Path == "/data" && r.Method == "OPTIONS"),
+        "298: a same-origin unsafe request sends no preflight");
+    var noRefPost284 = fetchB284.Requests.Single(r => r.Path == "/simple" && r.Method == "POST");
+    Check(await T284("noRefPost") == "s0topaque" && noRefPost284.Origin == "null",
+        "298: the no-referrer policy degrades a non-cors Origin to null");
+    Check(await T284("refSame") == "s0topaque"
+        && fetchB284.Requests.Single(r => r.Path == "/echo" && r.Method == "POST").Origin == "null",
+        "298: the same-origin policy degrades a cross-origin non-cors Origin to null");
+    var authOptions284 = fetchB284.Requests.Where(r => r.Path == "/auth" && r.Method == "OPTIONS").ToList();
+    Check(authOptions284.Count == 1
+        && authOptions284[0].Headers.TryGetValue("Access-Control-Request-Headers", out var acrhAuth284) && acrhAuth284 == "authorization,x-custom",
+        "298: the unsafe names join the preflight header in sorted lowercase order");
+    Check(fetchB284.Requests.Count(r => r.Path == "/post303" && r.Method == "OPTIONS") == 1,
+        "298: an unsafe Content-Type preflights the POST it rides on");
+    var credEchos284 = fetchA284.Requests.Where(r => r.Path == "/cred-echo").ToList();
+    Check(await T284("chainSet") == "ok:set" && await T284("chainDirect") == "ok:a-cred"
+        && await T284("chainRedir") == "s200tcors:a-cred"
+        && credEchos284.Count == 2 && credEchos284[0].Cookie?.Contains("same=1") == true && credEchos284[1].Cookie is null,
+        "298: credentials follow the sticky tainting — the returned same-origin hop of a cors-tainted chain sends no cookie");
+    Check((await T284("userinfo"))?.StartsWith("err") == true
+        && fetchA284.Requests.Count(r => r.Path == "/seen" && r.Method == "GET") == 1,
+        "298: a redirect to a credentials-bearing URL fails before the hop is sent");
+    Check(await T284("ncSame") == "s200tbasic:a-data",
+        "298: a same-origin no-cors fetch resolves basic");
+    Check(await T284("ncCross") == "s0topaqueu:",
+        "298: a cross-origin no-cors fetch resolves opaque — status 0, empty url and body");
+    Check(await T284("ncPut") == "err:TypeError",
+        "298: a non-safelisted method with no-cors throws at construction");
+    Check(await T284("ncHdr") == "gnull:s0topaque",
+        "298: init headers are sanitised through request-no-cors — X-Custom is dropped, the fetch resolves opaque");
+    Check(await T284("ncRange") == "range:null",
+        "298: the privileged Range header is removed from a no-cors list");
+    Check((await T284("ncManual"))?.StartsWith("err") == true,
+        "298: no-cors with redirect manual is a network error (nothing is sent — the ncFollow pin below counts the path exactly once)");
+    Check(await T284("ncFollow") == "s0topaque:"
+        && fetchB284.Requests.Count(r => r.Path == "/nc-redir") == 1
+        && fetchB284.Requests.Count(r => r.Path == "/simple" && r.Method == "GET") == 3,
+        "298: a followed no-cors chain still resolves opaque (the three simple GETs are ncHdr, ncCross and this chain's hop)");
+    Check(await T284("ncCopy") == "no-cors|false",
+        "298: a copied no-cors Request keeps its mode and its request-no-cors guard");
+    Check((await T284("preFail"))?.StartsWith("err") == true
+        && fetchB284.Requests.Count(r => r.Path == "/pre-fail") == 1
+        && fetchB284.Requests.Single(r => r.Path == "/pre-fail").Method == "OPTIONS",
+        "298: a failed preflight rejects and the actual request is never sent");
+    Check(await T284("xhr") == "ok:200:b-put"
+        && fetchB284.Requests.Count(r => r.Path == "/put" && r.Method == "OPTIONS") == 1,
+        "298: XHR rides the one CORS path — its unsafe PUT resolves, sharing the page's preflight cache entry");
+    Console.WriteLine("Browser CORS protocol checks passed");
+}
+else Console.WriteLine("298: skipped (no Lexbor/JSC)");
 
 
 
