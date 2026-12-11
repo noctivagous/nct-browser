@@ -736,7 +736,7 @@
 
     <section class="grid intro-block" aria-label="Introduction">
       <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
-      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,238 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,507 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
 
     <section class="grid features" aria-label="Features, by state">
@@ -780,7 +780,7 @@
         </div>
         <div class="fm-row">
           <div class="fm-name">Networking/policy</div>
-          <div class="fm-cell fm-built fm-filled" data-state="Built and working">page network on by default, checked transport, same-origin fetch subset + a CORS slice, private-network gate, session cookies, debug server opt-in with per-launch token</div>
+          <div class="fm-cell fm-built fm-filled" data-state="Built and working">page network on by default, checked transport, fetch with the CORS protocol for page and subresource loads, private-network gate, session cookies, debug server opt-in with per-launch token</div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
@@ -793,7 +793,7 @@
         <div class="fm-row">
           <div class="fm-name">Shadow DOM</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">roots and scoped cascade built; slot distribution was still a design-consultation item, not a landed feature</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">roots, full ShadowOptions, composed events and clonable clone are built, and :host/:host()/:host-context() style the host; slot distribution, ::slotted, slotchange firing and declarative shadow DOM stay out</div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
@@ -818,7 +818,7 @@
         <div class="fm-row">
           <div class="fm-name">Fetch/CORS</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">cross-origin fetch() redirects are not implemented; per-hop preflights unbuilt</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">the fetch() surface is built with per-hop preflights and grant-resolved cross-origin redirects, and subresources honour crossorigin with grant tests; fetch metadata, non-HTTP(S) URL paths and SRI stay out</div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
@@ -855,7 +855,7 @@
         <div class="fm-row">
           <div class="fm-name">Workers</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: dedicated workers run on their own thread with message round-trips, error events and terminate(); module workers, worker-initiated fetch, shared workers and transferables are named gaps, and service workers still have no runtime</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: dedicated workers run on their own thread (loadable from blob:/data: URLs) with message round-trips, error events and terminate(); service workers have a pilot runtime with registration, lifecycle and fetch-event interception but no Cache Storage, and registrations die with the process; module workers, worker-initiated fetch, shared workers and transferables are named gaps</div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
@@ -874,7 +874,7 @@
           <div class="fm-name">Smaller standing items</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">backdrop-filter, shadow-DOM slots / :host / adoptedStyleSheets, cookie persistence, CSP/HSTS</div>
+          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">backdrop-filter, shadow-DOM slots / adoptedStyleSheets, cookie persistence, CSP/HSTS</div>
         </div>
         <div class="fm-row">
           <div class="fm-name">Very long documents</div>
