@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>service workers pilot smoke</title></head><body>
+<p id="status">starting</p>
+<script>
+window.__swsmoke = 'pending';
+try {
+  navigator.serviceWorker.register('/sw.js', { scope: '/smoke/' }).then(function (r) {
+    return fetch('/smoke/data').then(function (res) { return res.text(); }).then(function (t) {
+      document.getElementById('status').textContent = t;
+      window.__swsmoke = t + '|' + r.active.state;
+      return r.unregister();
+    });
+  }, function (e) {
+    document.getElementById('status').textContent = 'error: ' + e.name;
+    window.__swsmoke = 'error:' + e.name;
+  });
+} catch (e) {
+  document.getElementById('status').textContent = 'throw: ' + e.name;
+  window.__swsmoke = 'throw:' + e.name;
+}
+</script>
+</body></html>

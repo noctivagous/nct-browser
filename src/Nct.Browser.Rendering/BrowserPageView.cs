@@ -184,6 +184,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private readonly ConcurrentDictionary<string, WorkerRecord> workers = new();
     private int workerSeq;
+    private readonly ServiceWorkerRegistry serviceWorkerRegistry;
+    private readonly ServiceWorkerBridgeImpl serviceWorkerBridge;
 
     /// <summary>One dedicated worker owned by a page context: the host
     /// fetches its script, evaluates it in a separate script realm on its
@@ -209,6 +211,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             SetViewport(initialViewport.Item1, initialViewport.Item2);
         this.fetcher = fetcher ?? session.ResourceFetcher;
         this.pageCapabilities = pageCapabilities ?? PageCapabilities.None;
+        serviceWorkerRegistry = new ServiceWorkerRegistry(this);
+        serviceWorkerBridge = new ServiceWorkerBridgeImpl(this);
         // The scheduler's TOTAL limits are process-wide: the
         // coordinator is shared across views (the static default),
         // so two views cannot each consume the full budget. The
@@ -499,8 +503,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     // ---- Navigation ----
 
+    /// <summary>User-initiated navigation (the shell path): the one
+    /// navigation pipeline, but its fetch first consults the
+    /// service-worker registry, with the current page's URL as the
+    /// client URL -- the same consult the script-initiated path
+    /// performs. With no current page (the initial navigation)
+    /// there is no client URL and no consult happens. A handler
+    /// that responds supplies the synthesised page; otherwise the
+    /// navigation falls through to the PLAIN transport, keeping
+    /// the user navigation's capability exemption by design.</summary>
     public Task<IReadOnlyList<string>> NavigateAsync(Uri uri, CancellationToken cancellationToken = default)
-        => NavigateCoreAsync(uri, token => fetcher.FetchAsync(uri, token), cancellationToken);
+    {
+        PageContext? client;
+        lock (gate) client = current;
+        return NavigateCoreAsync(uri, token => FetchUserNavigationAsync(client, uri, token), cancellationToken);
+    }
 
     /// <summary>Reloads the current page through the one navigation
     /// pipeline (the shell's reload: the plain, capability-exempt
@@ -514,10 +531,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public Task<IReadOnlyList<string>> ReloadAsync(CancellationToken cancellationToken = default)
     {
         Uri? target;
+        PageContext? client;
         lock (gate)
         {
             if (current is null) return Task.FromResult<IReadOnlyList<string>>([]);
             target = current.Uri;
+            client = current;
             pendingReloadReplace = sessionIndex;
             pendingReloadSerial = publishSerial + 1;
         }
@@ -526,7 +545,35 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             lock (gate) pendingReloadReplace = -1;
             return Task.FromResult<IReadOnlyList<string>>([]);
         }
-        return NavigateCoreAsync(target, token => fetcher.FetchAsync(target, token), cancellationToken);
+        return NavigateCoreAsync(target, token => FetchUserNavigationAsync(client, target, token), cancellationToken);
+    }
+
+    /// <summary>The user navigation's fetch stage: the registry
+    /// consult shared with the script-initiated path (the current
+    /// page's URL is the client URL), with fall-through to the
+    /// PLAIN transport -- never the checked transport, so the
+    /// user navigation keeps its capability exemption by design.
+    /// On reload the current page's URL is both the client URL
+    /// and the target.</summary>
+    private async Task<FetchedPage> FetchUserNavigationAsync(PageContext? client, Uri target, CancellationToken cancellationToken)
+    {
+        if (client is not null && client.Uri is not null && target.Scheme is ("http" or "https")
+            && serviceWorkerRegistry.TryGetHandler(client.Uri, target, out var swNavigation))
+        {
+            var (swResult, swFailure) = await serviceWorkerRegistry.InterceptAsync(client, swNavigation, target, [], cancellationToken).ConfigureAwait(false);
+            if (swFailure is not null)
+                throw new InvalidOperationException(swFailure);
+            if (swResult is not null)
+            {
+                return new FetchedPage(
+                    target,
+                    swResult.Status,
+                    swResult.ContentType,
+                    swResult.CharacterSet,
+                    swResult.Bytes);
+            }
+        }
+        return await fetcher.FetchAsync(target, cancellationToken);
     }
 
     /// <summary>Script-initiated navigation (the location bridge):
@@ -545,6 +592,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private async Task<FetchedPage> FetchScriptNavigationAsync(PageContext fromContext, Uri target, CancellationToken cancellationToken)
     {
+        // Service-worker navigation interception (service-workers pilot):
+        // a GET navigation whose target falls under an active registration
+        // with a fetch handler runs the handler first. Only navigations
+        // from an established page URL consult (the initial navigation has
+        // no client URL to match); the synthesised response is the spec's
+        // own transport bypass, everything else rides the checked
+        // transport below.
+        if (fromContext.Uri is not null && target.Scheme is ("http" or "https")
+            && serviceWorkerRegistry.TryGetHandler(fromContext.Uri, target, out var swNavigation))
+        {
+            var (swResult, swFailure) = await serviceWorkerRegistry.InterceptAsync(fromContext, swNavigation, target, [], cancellationToken).ConfigureAwait(false);
+            if (swFailure is not null)
+                throw new InvalidOperationException(swFailure);
+            if (swResult is not null)
+            {
+                return new FetchedPage(
+                    target,
+                    swResult.Status,
+                    swResult.ContentType,
+                    swResult.CharacterSet,
+                    swResult.Bytes);
+            }
+        }
         using var gateScope = Nct.Browser.Core.PageFetcher.BeginAddressGate(AddressGateFor(fromContext.Uri));
         return await fetcher.FetchCheckedAsync(target, uri => PageNetworkPolicy.CheckNavigation(fromContext, uri), cancellationToken,
             cookieInitiator: fromContext.Uri, cookieKind: CookieJar.RequestKind.TopLevel);
@@ -4468,7 +4538,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts);
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge);
         return context.JsEngine;
     }
 
@@ -4638,6 +4708,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// deterministically.</summary>
     internal int ActiveWorkerCount => workers.Count;
 
+    /// <summary>Test seam (Checks): how many service-worker registrations
+    /// this view currently tracks. Proves unregister and view teardown
+    /// deterministically.</summary>
+    internal int ActiveServiceWorkerCount => serviceWorkerRegistry.Count;
+
     private void TerminateAllWorkers()
     {
         foreach (var pair in workers.ToArray())
@@ -4773,6 +4848,142 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
             }
             catch { /* teardown stays best-effort */ }
+        }
+    }
+
+    // ---- Service workers (service-workers pilot) -------------------------------
+    //
+    // Service-worker registrations are view-wide (scoped, not page-bound):
+    // the registry fetches each script through the checked transport,
+    // evaluates it in an own-thread WorkerScope service realm, and runs
+    // install then activate (each gated by its waitUntil promise) before
+    // the registration controls pages. Worker-to-page promise completions
+    // ride the page engine's queue; nothing from a dead page ever runs.
+
+    /// <summary>A network bridge for service-worker realms: script fetches
+    /// from a worker bypass service-worker interception (a worker's own
+    /// fetch must reach the transport directly, never re-enter the
+    /// registration it belongs to), while keeping the context's
+    /// capability, origin and redirect policy.</summary>
+    internal IPageNetworkBridge WorkerNetworkBridge(PageContext context)
+    {
+        return new PageNetworkBridge(this, context) { SkipServiceWorkers = true };
+    }
+
+    private void QueueSwCompletion(PageContext context, Action completion)
+    {
+        if (context.IsDisposed) return;
+        try { context.JsEngine?.QueueTask(() => { if (!context.IsDisposed) completion(); }); }
+        catch (ObjectDisposedException) { /* the page is gone; its promise never settles */ }
+    }
+
+    private sealed class ServiceWorkerBridgeImpl(BrowserPageView view) : IServiceWorkerBridge
+    {
+        public void Register(string scriptUrl, string scope, Action<WorkerRegistrationInfo?, WorkerBridgeFailure?> completion)
+        {
+            var context = view.current;
+            if (context is null || context.IsDisposed)
+            {
+                completion(null, new WorkerBridgeFailure("InvalidStateError", "No page is loaded."));
+                return;
+            }
+            _ = RunAsync(context);
+
+            async Task RunAsync(PageContext registrationContext)
+            {
+                WorkerRegistrationInfo info;
+                try
+                {
+                    (info, _) = await view.serviceWorkerRegistry.RegisterAsync(registrationContext, scriptUrl, scope, registrationContext.Token).ConfigureAwait(false);
+                }
+                catch (WorkerRegistrationException ex)
+                {
+                    view.QueueSwCompletion(registrationContext, () => completion(null, new WorkerBridgeFailure(ex.ErrorName, ex.Message)));
+                    return;
+                }
+                catch (OperationCanceledException) { return; }
+                catch (Exception ex)
+                {
+                    view.QueueSwCompletion(registrationContext, () => completion(null, new WorkerBridgeFailure("TypeError", ex.Message)));
+                    return;
+                }
+                view.QueueSwCompletion(registrationContext, () => completion(info, null));
+            }
+        }
+
+        public void Update(string scope, Action<WorkerRegistrationInfo?, WorkerBridgeFailure?, bool> completion)
+        {
+            var context = view.current;
+            if (context is null || context.IsDisposed)
+            {
+                completion(null, new WorkerBridgeFailure("InvalidStateError", "No page is loaded."), false);
+                return;
+            }
+            _ = RunAsync(context);
+
+            async Task RunAsync(PageContext updateContext)
+            {
+                WorkerRegistrationInfo info;
+                bool changed;
+                try
+                {
+                    (info, changed) = await view.serviceWorkerRegistry.UpdateAsync(updateContext, scope, updateContext.Token).ConfigureAwait(false);
+                }
+                catch (WorkerRegistrationException ex)
+                {
+                    view.QueueSwCompletion(updateContext, () => completion(null, new WorkerBridgeFailure(ex.ErrorName, ex.Message), false));
+                    return;
+                }
+                catch (OperationCanceledException) { return; }
+                catch (Exception ex)
+                {
+                    view.QueueSwCompletion(updateContext, () => completion(null, new WorkerBridgeFailure("TypeError", ex.Message), false));
+                    return;
+                }
+                view.QueueSwCompletion(updateContext, () => completion(info, null, changed));
+            }
+        }
+
+        public void Unregister(string scope, Action<bool, WorkerBridgeFailure?> completion)
+        {
+            var context = view.current;
+            bool removed;
+            try
+            {
+                removed = view.serviceWorkerRegistry.Unregister(scope);
+            }
+            catch (Exception ex)
+            {
+                if (context is not null) view.QueueSwCompletion(context, () => completion(false, new WorkerBridgeFailure("TypeError", ex.Message)));
+                else completion(false, new WorkerBridgeFailure("TypeError", ex.Message));
+                return;
+            }
+            if (context is not null) view.QueueSwCompletion(context, () => completion(removed, null));
+            else completion(removed, null);
+        }
+
+        public WorkerRegistrationInfo? ControllerFor(string pageUrl)
+        {
+            try { return view.serviceWorkerRegistry.ControllerFor(pageUrl); }
+            catch { return null; }
+        }
+
+        public string? RegistrationState(string scope)
+        {
+            try { return view.serviceWorkerRegistry.RegistrationState(scope); }
+            catch { return null; }
+        }
+
+        public WorkerRegistrationInfo? LookupRegistration(string scope)
+        {
+            try { return view.serviceWorkerRegistry.LookupRegistration(scope); }
+            catch { return null; }
+        }
+
+        public IReadOnlyList<WorkerRegistrationInfo> ListRegistrations()
+        {
+            try { return view.serviceWorkerRegistry.ListRegistrations(); }
+            catch { return []; }
         }
     }
 
@@ -5212,6 +5423,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         /// state, like any other sheet-set change.</summary>
         public void AdoptedStyleSheetsChanged() => view.SyncAdoptedSheets(context);
 
+        /// <summary>Worker realms fetch through this bridge with
+        /// interception disabled: a service worker's own fetch (and a
+        /// dedicated worker's, were it to fetch) must reach the transport
+        /// directly rather than re-entering the registration that may
+        /// cover it.</summary>
+        internal bool SkipServiceWorkers;
+
         public void Fetch(PageFetchRequest request, Action<PageFetchResult?, PageFetchFailure?> completion)
         {
             if (context.Token.IsCancellationRequested) return;
@@ -5253,6 +5471,47 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 try
                 {
+                    // Service-worker interception (service-workers pilot):
+                    // a same-origin GET covered by an active registration
+                    // with a fetch handler runs the handler first. Only GET
+                    // is intercepted, and worker realms bypass (their own
+                    // fetch must reach the checked transport directly, never
+                    // re-enter the registration that may cover it). A
+                    // response (or a handler failure) settles here; no
+                    // response falls through to the checked transport below
+                    // unchanged — every network access stays authoritative
+                    // to the transport.
+                    if (!SkipServiceWorkers
+                        && string.Equals(request.Method, "GET", StringComparison.OrdinalIgnoreCase)
+                        && PageOrigin.SameOrigin(context.Uri, target)
+                        && view.serviceWorkerRegistry.TryGetHandler(context.Uri, target, out var swRegistration))
+                    {
+                        PageFetchResult? swResult;
+                        string? swFailure;
+                        try
+                        {
+                            (swResult, swFailure) = await view.serviceWorkerRegistry.InterceptAsync(context, swRegistration, target, request.Headers, context.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+                        catch (Exception ex)
+                        {
+                            view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("The service worker fetch dispatch failed: " + ex.Message));
+                            return;
+                        }
+                        if (swFailure is not null)
+                        {
+                            view.QueueFetchCompletion(context, completion, null, new PageFetchFailure(swFailure));
+                            return;
+                        }
+                        if (swResult is not null)
+                        {
+                            view.QueueFetchCompletion(context, completion, swResult, null);
+                            return;
+                        }
+                    }
                     // Script fetch (the CORS protocol, surface 3): the
                     // capability/mixed-content check and the
                     // private-network gate run per hop BEFORE each
@@ -7346,6 +7605,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             building = null;
         }
         TerminateAllWorkers();
+        try { serviceWorkerRegistry.Dispose(); }
+        catch { /* teardown stays best-effort */ }
         workScheduler.Dispose();
         measurer.Dispose();
     }
