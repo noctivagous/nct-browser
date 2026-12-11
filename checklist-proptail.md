@@ -1,4 +1,4 @@
-# checklist-proptail: CSS property long tail (section 284 programme)
+# checklist-proptail: CSS property long tail (section 293 programme)
 
 Source of truth: the W3C property index (https://www.w3.org/Style/CSS/all-properties.en.html,
 fetched 2026-12-09; 876 unique property names) and the CSS Snapshot per-property spec boxes.
