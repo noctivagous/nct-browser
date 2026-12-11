@@ -26246,6 +26246,20 @@ internal sealed partial class DomBindings : IDisposable
         && string.Equals(a.Host, b.Host, StringComparison.OrdinalIgnoreCase)
         && a.Port == b.Port;
 
+    // Whether a blob: worker URL may construct: the inner URL (after
+    // "blob:") must be absolute and establish the page's origin. Exact
+    // store membership is decided at load (then a revoked-but-wellformed
+    // URL fails with an error event, per Chrome); only the origin answer
+    // is synchronous here.
+    private static bool IsSameOriginBlobUrl(Uri baseUri, Uri target)
+    {
+        const string prefix = "blob:";
+        var original = target.OriginalString;
+        if (!original.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return false;
+        return Uri.TryCreate(original[prefix.Length..], UriKind.Absolute, out var inner)
+            && SameOriginUrls(baseUri, inner);
+    }
+
     private static IntPtr ConstructWorker(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -26264,9 +26278,30 @@ internal sealed partial class DomBindings : IDisposable
         if (baseUrl is null) { exception = MakeNamedError("TypeError", "Worker requires a page URL."); return JSValueMakeUndefined(context); }
         if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri) || !Uri.TryCreate(baseUri, url, out var target))
         { exception = MakeNamedError("SyntaxError", "Worker script URL does not resolve against the page URL."); return JSValueMakeUndefined(context); }
-        if (target.Scheme is not ("http" or "https"))
-        { exception = MakeNamedError("TypeError", "Only http(s) worker scripts are supported in this subset."); return JSValueMakeUndefined(context); }
-        if (!SameOriginUrls(baseUri, target))
+        if (target.Scheme == "blob")
+        {
+            // Blob workers resolve against this page's own blob store
+            // (the same store behind URL.createObjectURL): a URL whose
+            // inner URL establishes this page's origin constructs, and
+            // the load resolves the bytes or fails with an error event
+            // (a revoked URL behaves like Chrome's: it constructs, then
+            // errors). Any other blob: URL (cross-origin, opaque or
+            // malformed inner) fails closed here like a cross-origin
+            // http(s) script. The load-time membership check lives with
+            // the bridge, next to script fetch's identical rule.
+            if (!IsSameOriginBlobUrl(baseUri, target))
+            { exception = MakeNamedError("SecurityError", "Worker script '" + target.AbsoluteUri + "' cannot be accessed from this page's origin."); return JSValueMakeUndefined(context); }
+        }
+        else if (target.Scheme == "data")
+        {
+            // Data: workers carry their source in the URL itself; the
+            // load decodes it, failing with an error event when the URL
+            // is malformed (per Chrome). No origin check applies: the
+            // page authored the bytes.
+        }
+        else if (target.Scheme is not ("http" or "https"))
+        { exception = MakeNamedError("TypeError", "Only http(s), blob: and data: worker scripts are supported in this subset."); return JSValueMakeUndefined(context); }
+        else if (!SameOriginUrls(baseUri, target))
         { exception = MakeNamedError("SecurityError", "Worker script '" + target.AbsoluteUri + "' is cross-origin with the page."); return JSValueMakeUndefined(context); }
         if (args.Length >= 2 && !JSValueIsUndefined(context, args[1]) && !JSValueIsNull(context, args[1]))
         {

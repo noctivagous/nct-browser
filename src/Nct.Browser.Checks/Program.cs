@@ -21932,6 +21932,88 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 else Console.WriteLine("289: skipped (no Lexbor/JSC)");
 
 
+// ---- 296. Dedicated workers from blob: and data: URLs (OSM map diagnosis:
+// the MapLibre worker is constructed from a blob: URL, which the pilot
+// rejected; the bundle aborted before its namespace assignments and Leaflet
+// never booted). The constructor accepts blob: URLs whose inner URL
+// establishes the page's origin and all data: URLs; the resolved source
+// feeds the existing realm machinery unchanged. Chrome 158 behaviour was
+// measured first and is pinned where it diverges from a throw: revoked
+// blob: URLs construct and then fire an error event (no sync throw).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var w296 = new MiniHttpServer(path => path switch
+    {
+        _ => (200, "Content-Type: text/html", "<title>w296</title><p>w296</p>"),
+    });
+    var w296Fetcher = new PageFetcher();
+    using var w296View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w296Fetcher), w296Fetcher, networkGrant);
+    await w296View.NavigateAsync(new Uri($"http://127.0.0.1:{w296.Port}/"));
+    async Task<string?> W296(string script, int budgetMs = 8000)
+    {
+        w296View.Evaluate("window.__w296 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w296View.PumpScriptTasks();
+            if (w296View.Evaluate("window.__w296") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    void EndWorker296()
+    {
+        try { w296View.Evaluate("try { window.__w296w.terminate(); } catch (e) { } window.__w296w = undefined;"); } catch { }
+        w296View.PumpScriptTasks();
+    }
+
+    Check(await W296("window.__w296w = new Worker(URL.createObjectURL(new Blob([\"void 0;\"], { type: 'text/javascript' }))); window.__w296 = (window.__w296w instanceof Worker) ? 'ctor-ok' : 'not-a-worker';") == "ctor-ok",
+        "296: a blob: worker constructs (saw: " + (w296View.Evaluate("window.__w296") as string ?? "none") + ")");
+    EndWorker296();
+    Check(await W296("window.__w296w = new Worker(URL.createObjectURL(new Blob([\"onmessage = function (e) { postMessage('blob:' + e.data); };\"], { type: 'text/javascript' }))); window.__w296w.onmessage = function (e) { window.__w296 = e.data; }; window.__w296w.postMessage('hi');") == "blob:hi",
+        "296: a blob: worker runs and its message round-trips (saw: " + (w296View.Evaluate("window.__w296") as string ?? "none") + ")");
+    EndWorker296();
+    Check(await W296("window.__w296w = new Worker(URL.createObjectURL(new Blob([\"onmessage = function (e) { postMessage('plain:' + e.data); };\"], { type: 'text/plain' }))); window.__w296w.onmessage = function (e) { window.__w296 = e.data; }; window.__w296w.postMessage('x');") == "plain:x",
+        "296: a blob: worker with a non-JavaScript type still runs (Chrome parity: no MIME gate on blob: loads)");
+    EndWorker296();
+    Check(await W296("window.__w296w = new Worker('data:text/javascript,onmessage = function (e) { postMessage(\\'data:\\' + e.data); };'); window.__w296 = (window.__w296w instanceof Worker) ? 'ctor-ok' : 'not-a-worker';") == "ctor-ok",
+        "296: a data: worker constructs (saw: " + (w296View.Evaluate("window.__w296") as string ?? "none") + ")");
+    EndWorker296();
+    Check(await W296("window.__w296w = new Worker('data:text/javascript,onmessage = function (e) { postMessage(\\'data:\\' + e.data); };'); window.__w296w.onmessage = function (e) { window.__w296 = e.data; }; window.__w296w.postMessage('d');") == "data:d",
+        "296: a data: worker runs and its message round-trips");
+    EndWorker296();
+    Check(await W296("window.__w296w = new Worker('data:text/plain,onmessage = function (e) { postMessage(\\'pt:\\' + e.data); };'); window.__w296w.onmessage = function (e) { window.__w296 = e.data; }; window.__w296w.postMessage('p');") == "pt:p",
+        "296: a data: worker with a non-JavaScript mediatype still runs (Chrome parity)");
+    EndWorker296();
+    Check(await W296("window.__w296w = new Worker('data:,onmessage = function (e) { postMessage(\\'e:\\' + e.data); };'); window.__w296w.onmessage = function (e) { window.__w296 = e.data; }; window.__w296w.postMessage('q');") == "e:q",
+        "296: a data: worker with an empty mediatype still runs (Chrome parity)");
+    EndWorker296();
+    Check(await W296("try { new Worker('file:///x.js'); window.__w296 = 'no-throw'; } catch (e) { window.__w296 = e.name; }") == "TypeError",
+        "296: an unsupported scheme still throws TypeError at construction");
+    Check(await W296("try { new Worker('frob://example/x.js'); window.__w296 = 'no-throw'; } catch (e) { window.__w296 = e.name; }") == "TypeError",
+        "296: an unknown scheme still throws TypeError at construction");
+    Check(await W296("try { new Worker('blob:http://example.test/00000000-0000-4000-8000-000000000000'); window.__w296 = 'no-throw'; } catch (e) { window.__w296 = e.name; }") == "SecurityError",
+        "296: a cross-origin blob: URL throws SecurityError at construction (Chrome parity)");
+    Check(w296View.ActiveWorkerCount == 0, "296: refused constructions leave no worker realm behind");
+    Check(await W296("var u = URL.createObjectURL(new Blob([\"postMessage('revoked-ran');\"], { type: 'text/javascript' })); URL.revokeObjectURL(u); try { window.__w296w = new Worker(u); } catch (e) { window.__w296 = 'ctor-threw:' + e.name; } if (window.__w296w instanceof Worker) { window.__w296w.onerror = function (e) { window.__w296 = e.type; }; }") == "error",
+        "296: a revoked blob: URL constructs (Chrome parity: no sync throw) and then fires an error event without executing (saw: " + (w296View.Evaluate("window.__w296") as string ?? "none") + ")");
+    EndWorker296();
+    Check(await W296("try { window.__w296w = new Worker('data:text/javascript;base64,!!!not-base64!!!'); } catch (e) { window.__w296 = 'ctor-threw:' + e.name; } if (window.__w296w instanceof Worker) { window.__w296w.onerror = function (e) { window.__w296 = e.type; }; }") == "error",
+        "296: a malformed data: URL constructs and then fires an error event without executing (Chrome parity)");
+    Check(w296View.ActiveWorkerCount == 1, "296: the failed load keeps its record until termination");
+    EndWorker296();
+    Check(w296View.ActiveWorkerCount == 0, "296: the failed load leaves no realm behind");
+    Check(await W296("try { window.__ns296 = {}; window.__w296w = new Worker(URL.createObjectURL(new Blob([\"onmessage = function (e) { postMessage('w'); };\"] , { type: 'text/javascript' }))); window.__ns296.store = function () { return 'stored'; }; window.__w296 = 'bundle1-ok'; } catch (e) { window.__w296 = 'bundle1-threw:' + e.name; }") == "bundle1-ok",
+        "296: with the worker constructing, the first bundle runs past it and defines the namespace");
+    Check(w296View.Evaluate("window.__ns296.store()") as string == "stored",
+        "296: the second bundle reads the surviving namespace instead of throwing");
+    EndWorker296();
+    try { w296View.Evaluate("window.__ns296 = undefined;"); } catch { }
+    Check(w296View.ActiveWorkerCount == 0, "296: no worker realms leak past the suite");
+    Console.WriteLine("Browser blob:/data: worker checks passed");
+}
+else Console.WriteLine("296: skipped (no Lexbor/JSC)");
+
+
 // ---------------------------------------------------------------------
 // 290: Fetch Headers surface (checklist-fetch-headers.md, live
 // fetch.spec.whatwg.org text 2026-12-09): the section 5.1 guard model and

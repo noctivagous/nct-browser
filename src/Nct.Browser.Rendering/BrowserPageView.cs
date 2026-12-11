@@ -4395,8 +4395,79 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// the context's policy, enforcing a JavaScript MIME type and decoding
     /// the bytes. Throws WorkerScriptException (surfaced as an error event)
     /// on failure — the script never executes.</summary>
+    /// <summary>Whether a worker script URL may load: http(s) needs the
+    /// page's origin (as before); blob: resolves against the page's own
+    /// store (membership is same-origin by construction, otherwise the
+    /// inner URL must establish the page's origin); data: carries its
+    /// source in the URL. Mirrors the constructor's gate in DomBindings.
+    /// Anything else fails closed.</summary>
+    private static bool WorkerUrlAllowed(PageContext context, Uri target)
+    {
+        if (target.Scheme is ("http" or "https"))
+            return PageOrigin.SameOrigin(context.Uri, target);
+        if (target.Scheme == "blob")
+        {
+            if (((IBlobUrlRegistry)context).TryGet(target.OriginalString, out _, out _))
+                return true;
+            const string prefix = "blob:";
+            var original = target.OriginalString;
+            return original.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+                && Uri.TryCreate(original[prefix.Length..], UriKind.Absolute, out var inner)
+                && PageOrigin.SameOrigin(context.Uri, inner);
+        }
+        return target.Scheme == "data";
+    }
+
+    /// <summary>Decodes a data: URL's bytes per RFC 2397 (percent-decoding
+    /// plus the ;base64 branch, strict alphabet). The mediatype is
+    /// intentionally NOT gated: Chrome runs data: workers of any mediatype
+    /// (measured: text/javascript, text/plain and empty all execute).</summary>
+    private static bool TryDecodeDataUrl(string url, out byte[] bytes, out string? charset)
+    {
+        bytes = [];
+        charset = null;
+        var comma = url.IndexOf(',');
+        if (comma < 0) return false;
+        var meta = url.Substring("data:".Length, comma - "data:".Length);
+        var body = url[(comma + 1)..];
+        var parts = meta.Split(';');
+        var isBase64 = parts.Length > 1 && parts[^1].Equals("base64", StringComparison.OrdinalIgnoreCase);
+        var typeParts = isBase64 ? parts[..^1] : parts;
+        foreach (var part in typeParts)
+        {
+            if (part.StartsWith("charset=", StringComparison.OrdinalIgnoreCase) && part.Length > "charset=".Length)
+                charset = part["charset=".Length..];
+        }
+        string text;
+        try { text = Uri.UnescapeDataString(body); }
+        catch { return false; }
+        if (!isBase64)
+        {
+            bytes = Encoding.UTF8.GetBytes(text);
+            return true;
+        }
+        try { bytes = Convert.FromBase64String(text); }
+        catch (FormatException) { return false; }
+        return true;
+    }
+
     internal async Task<string> FetchWorkerScriptAsync(PageContext context, Uri target, CancellationToken cancellationToken)
     {
+        // Blob: and data: sources resolve without the checked transport
+        // (no MIME gate either: Chrome runs blob:/data: workers of any
+        // mediatype — measured plain blob, text/plain and empty data:).
+        if (target.Scheme == "blob")
+        {
+            if (!((IBlobUrlRegistry)context).TryGet(target.OriginalString, out var blobData, out _))
+                throw new WorkerScriptException("TypeError", "Worker script fetch failed: the blob URL is not known to this page (unknown or revoked).");
+            return TextDecoding.DecodeBytes(blobData, null);
+        }
+        if (target.Scheme == "data")
+        {
+            if (!TryDecodeDataUrl(target.OriginalString, out var dataBytes, out var dataCharset))
+                throw new WorkerScriptException("TypeError", "Worker script fetch failed: the data: URL is malformed.");
+            return TextDecoding.DecodeBytes(dataBytes, dataCharset);
+        }
         FetchedPage fetched;
         try
         {
@@ -4497,8 +4568,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             };
             view.workers[id] = record;
             if (!Uri.TryCreate(scriptUrl, UriKind.Absolute, out var target)
-                || target.Scheme is not ("http" or "https")
-                || !PageOrigin.SameOrigin(context.Uri, target))
+                || !WorkerUrlAllowed(context, target))
             {
                 // The constructor already validated this (fail-closed
                 // re-check): the failure surfaces as an error event, and the
