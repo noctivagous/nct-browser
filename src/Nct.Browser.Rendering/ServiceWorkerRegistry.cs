@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Nct.Browser.Core;
 using Nct.Browser.Core.JavaScript;
 
 namespace Nct.Browser.Rendering;
@@ -11,29 +12,47 @@ internal sealed class WorkerRegistrationException(string errorName, string messa
 }
 
 /// <summary>
-/// The view's service-worker set (service-workers pilot): registrations
-/// are in-memory — they die with the browser process — and keyed by scope,
-/// not by page. Register fetches the script through the checked transport,
-/// evaluates it in an own-thread <see cref="WorkerScope"/> service realm,
-/// and runs the install then activate lifecycle events (each gated by its
-/// waitUntil promise) before the registration becomes controlling. Update
-/// re-fetches and byte-compares: identical bytes resolve unchanged, changed
-/// bytes dispose the old realm and install a new version. Fetch
-/// interception consults the active registration covering a same-origin GET
-/// before the network; anything the handler does not respond to falls
-/// through to the checked transport unchanged. Disposal (with the view)
-/// tears every scope down.
+/// The view's service-worker set (service-workers pilot, lifecycle
+/// remainders): registrations are in-memory — they die with the browser
+/// process — and keyed by scope, not by page. Register fetches the script
+/// through the checked transport, evaluates it in an own-thread
+/// <see cref="WorkerScope"/> service realm, and runs the install then
+/// activate lifecycle events (each gated by its waitUntil promise set)
+/// before the registration becomes controlling. Update re-fetches and
+/// byte-compares: identical bytes resolve unchanged; changed bytes
+/// install a new version that WAITS while the active worker still
+/// controls a client (spec waiting phase — it activates when the last
+/// controlled client goes away, or at once on skipWaiting) and swaps
+/// straight in when nothing is controlled. Fetch interception consults
+/// the active registration covering a same-origin GET before the
+/// network; anything the handler does not respond to falls through to
+/// the checked transport unchanged. Disposal (with the view) tears every
+/// scope down.
 /// </summary>
 internal sealed class ServiceWorkerRegistry : IDisposable
 {
+    /// <summary>One installed version: the realm, its script bytes, its
+    /// lifecycle state, and its skip-waiting flag. A registration holds
+    /// at most one active and one waiting version; both are live realms
+    /// while they are slotted.</summary>
+    internal sealed class VersionRecord
+    {
+        public required WorkerScope Realm;
+        public required string Source;
+        public required string ScriptUrl;
+        public required string State;
+        public required long Version;
+        public bool SkipWaiting;
+    }
+
     internal sealed class Registration
     {
         public required string Scope;
-        public required string ScriptUrl;
-        public required WorkerScope Realm;
-        public required string Source;
-        public required string State;
-        public required long Version;
+        public VersionRecord? Active;
+        public VersionRecord? Waiting;
+        /// <summary>A changed-bytes update is installing. Concurrent
+        /// updates are refused while set (the host serializes updates).</summary>
+        public bool InstallInFlight;
     }
 
     private readonly BrowserPageView view;
@@ -41,6 +60,14 @@ internal sealed class ServiceWorkerRegistry : IDisposable
     private readonly Dictionary<string, Registration> registrations = new(StringComparer.Ordinal);
     private long versionSeq;
     private bool disposed;
+
+    /// <summary>The view's Cache Storage map (Workers Remainder surface
+    /// 1): origin-scoped, in-memory, view-lifetime — the same posture as
+    /// the registration set above. Both the service-worker realms created
+    /// here and the window bindings (threaded through the view) share it;
+    /// it dies with the registry, reclaimed by the GC (no persistence,
+    /// no quota, no explicit zeroing).</summary>
+    internal CacheStore CacheStore { get; } = new();
 
     private static readonly TimeSpan LifecycleBudget = TimeSpan.FromSeconds(10);
 
@@ -53,28 +80,39 @@ internal sealed class ServiceWorkerRegistry : IDisposable
     {
         var (scriptUri, scopeUri) = ValidateScopePair(scriptUrl, scope);
         var source = await view.FetchWorkerScriptAsync(context, scriptUri, cancellationToken).ConfigureAwait(false);
-        var created = await CreateRealmAsync(context, scriptUri, source, cancellationToken).ConfigureAwait(false);
-        var registration = new Registration { Scope = scopeUri.AbsoluteUri, ScriptUrl = scriptUri.AbsoluteUri, Realm = created, Source = source, State = "installing", Version = 0 };
+        var registration = new Registration { Scope = scopeUri.AbsoluteUri };
+        var version = NewVersion(scriptUri, source);
+        var hooks = BindHooks(registration, version);
+        var created = await CreateRealmAsync(context, scriptUri, source, hooks, cancellationToken).ConfigureAwait(false);
+        version.Realm = created;
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            if (registrations.TryGetValue(scopeUri.AbsoluteUri, out var old)) old.Realm.Dispose();
-            registration.Version = ++versionSeq;
+            if (registrations.TryGetValue(scopeUri.AbsoluteUri, out var old))
+            {
+                DisposeVersion(old.Active);
+                DisposeVersion(old.Waiting);
+            }
+            version.Version = ++versionSeq;
+            version.State = "installing";
+            registration.Active = version;
             registrations[scopeUri.AbsoluteUri] = registration;
         }
         try
         {
-            await RunInstallAsync(registration, cancellationToken).ConfigureAwait(false);
-            await RunActivateAsync(registration, cancellationToken).ConfigureAwait(false);
+            await RunInstallAsync(version, cancellationToken).ConfigureAwait(false);
+            await RunActivateAsync(version, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            FailRegistration(registration);
+            // Fresh-register failure: the registration never existed for
+            // the page (built §286 row — the entry is removed entirely).
+            FailRegistration(registration, version);
             throw;
         }
         lock (gate)
         {
-            return (new WorkerRegistrationInfo(registration.Scope, registration.ScriptUrl, "activated", false), true);
+            return (new WorkerRegistrationInfo(registration.Scope, registration.Active?.ScriptUrl ?? version.ScriptUrl, "activated", false, version.Version), true);
         }
     }
 
@@ -86,7 +124,7 @@ internal sealed class ServiceWorkerRegistry : IDisposable
             if (!registrations.TryGetValue(scope, out existing) || existing is null)
                 throw new WorkerRegistrationException("InvalidStateError", "No service worker registration covers '" + scope + "'.");
         }
-        if (!Uri.TryCreate(existing.ScriptUrl, UriKind.Absolute, out var scriptUri))
+        if (!Uri.TryCreate(existing.Active?.ScriptUrl ?? existing.Waiting?.ScriptUrl, UriKind.Absolute, out var scriptUri))
             throw new WorkerRegistrationException("TypeError", "The registered script URL is invalid.");
         var source = await view.FetchWorkerScriptAsync(context, scriptUri, cancellationToken).ConfigureAwait(false);
         lock (gate)
@@ -94,18 +132,31 @@ internal sealed class ServiceWorkerRegistry : IDisposable
             ObjectDisposedException.ThrowIf(disposed, this);
             if (!registrations.TryGetValue(existing.Scope, out var current) || !ReferenceEquals(current, existing))
                 throw new WorkerRegistrationException("InvalidStateError", "The registration covering '" + scope + "' changed during update.");
+            if (existing.InstallInFlight)
+                throw new WorkerRegistrationException("InvalidStateError", "The registration covering '" + scope + "' changed during update.");
         }
-        if (string.Equals(source, existing.Source, StringComparison.Ordinal))
+        if (existing.Active is not null && string.Equals(source, existing.Active.Source, StringComparison.Ordinal))
         {
             lock (gate)
             {
                 if (!registrations.TryGetValue(existing.Scope, out var same) || !ReferenceEquals(same, existing))
                     throw new WorkerRegistrationException("InvalidStateError", "The registration covering '" + scope + "' changed during update.");
-                return (new WorkerRegistrationInfo(same.Scope, same.ScriptUrl, MapState(same.State), false), false);
+                var active = same.Active;
+                return (new WorkerRegistrationInfo(same.Scope, active?.ScriptUrl ?? string.Empty, MapState(active?.State ?? "redundant"), false, active?.Version ?? 0), false);
             }
         }
-        var created = await CreateRealmAsync(context, scriptUri, source, cancellationToken).ConfigureAwait(false);
-        var registration = new Registration { Scope = existing.Scope, ScriptUrl = scriptUri.AbsoluteUri, Realm = created, Source = source, State = "installing", Version = 0 };
+        var version = NewVersion(scriptUri, source);
+        var hooks = BindHooks(existing, version);
+        WorkerScope created;
+        try
+        {
+            created = await CreateRealmAsync(context, scriptUri, source, hooks, cancellationToken).ConfigureAwait(false);
+        }
+        catch (WorkerRegistrationException)
+        {
+            throw;
+        }
+        version.Realm = created;
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
@@ -114,83 +165,293 @@ internal sealed class ServiceWorkerRegistry : IDisposable
                 try { created.Dispose(); } catch { /* best-effort */ }
                 throw new WorkerRegistrationException("InvalidStateError", "The registration covering '" + scope + "' changed during update.");
             }
-            existing.Realm.Dispose();
-            registration.Version = ++versionSeq;
-            registrations[existing.Scope] = registration;
+            existing.InstallInFlight = true;
         }
         try
         {
-            await RunInstallAsync(registration, cancellationToken).ConfigureAwait(false);
-            await RunActivateAsync(registration, cancellationToken).ConfigureAwait(false);
+            await RunInstallAsync(version, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
-            FailRegistration(registration);
+            // Spec Install step 11 with a live predecessor: the failed
+            // version goes redundant and is disposed; the registration
+            // (and its active worker) survives.
+            version.State = "redundant";
+            try { version.Realm.Dispose(); } catch { /* best-effort */ }
+            lock (gate) { existing.InstallInFlight = false; }
             throw;
         }
-        return (new WorkerRegistrationInfo(registration.Scope, registration.ScriptUrl, "activated", false), true);
+        lock (gate)
+        {
+            if (!registrations.TryGetValue(existing.Scope, out var current) || !ReferenceEquals(current, existing))
+            {
+                try { version.Realm.Dispose(); } catch { /* best-effort */ }
+                existing.InstallInFlight = false;
+                throw new WorkerRegistrationException("InvalidStateError", "The registration covering '" + scope + "' changed during update.");
+            }
+            // Spec Install steps 15-16: a live waiting worker is
+            // terminated (redundant) and the new worker takes its place.
+            DisposeVersion(existing.Waiting);
+            version.Version = ++versionSeq;
+            version.State = "installed";
+            existing.Waiting = version;
+            existing.InstallInFlight = false;
+        }
+        // Spec Install step 21: Try Activate (activates at once when no
+        // client is using the registration, else waits). Activation
+        // failure is carried inside (the registration may be left
+        // without an active worker, spec-literal); only an unexpected
+        // throw propagates, with the version already slotted.
+        await TryActivateAsync(existing, cancellationToken).ConfigureAwait(false);
+        lock (gate)
+        {
+            var active = existing.Active;
+            return (new WorkerRegistrationInfo(existing.Scope, active?.ScriptUrl ?? version.ScriptUrl, "activated", true, active?.Version ?? version.Version), true);
+        }
     }
 
-    private async Task RunInstallAsync(Registration registration, CancellationToken cancellationToken)
+    /// <summary>Spec Try Activate: no waiting worker (or an
+    /// activating active worker) → nothing to do. Otherwise activates
+    /// when the active slot is empty, no client is using the
+    /// registration, or the waiting worker's skip-waiting flag is set.
+    /// Returns whether activation ran.</summary>
+    internal async Task<bool> TryActivateAsync(Registration registration, CancellationToken cancellationToken)
     {
-        SetState(registration, "installing");
-        var settled = await registration.Realm.RunLifecycleEventAsync("install", LifecycleBudget, cancellationToken).ConfigureAwait(false);
-        if (!settled) throw new WorkerRegistrationException("TypeError", "Service worker install did not settle.");
-        SetState(registration, "installed");
+        VersionRecord waiting;
+        VersionRecord? old;
+        lock (gate)
+        {
+            if (disposed) return false;
+            if (!registrations.TryGetValue(registration.Scope, out var current) || !ReferenceEquals(current, registration))
+                return false;
+            if (registration.Waiting is null) return false;
+            if (string.Equals(registration.Active?.State, "activating", StringComparison.Ordinal)) return false;
+            if (registration.Active is not null && !registration.Waiting.SkipWaiting && IsUsedLocked(registration))
+                return false;
+            waiting = registration.Waiting;
+            old = registration.Active;
+            registration.Waiting = null;
+            registration.Active = waiting;
+            waiting.State = "activating";
+            if (old is not null) old.State = "redundant";
+        }
+        // Spec Activate steps 1-2: the old worker is terminated (its
+        // realm disposed) before the activate event runs.
+        if (old is not null)
+            try { old.Realm.Dispose(); } catch { /* best-effort */ }
+        bool settled;
+        try
+        {
+            await RunActivateAsync(waiting, cancellationToken).ConfigureAwait(false);
+            settled = true;
+        }
+        catch
+        {
+            settled = false;
+        }
+        bool orphaned = false;
+        lock (gate)
+        {
+            if (registrations.TryGetValue(registration.Scope, out var current) && ReferenceEquals(current, registration) && ReferenceEquals(registration.Active, waiting))
+            {
+                if (settled)
+                {
+                    waiting.State = "activated";
+                }
+                else
+                {
+                    // Spec-literal: the old worker is already gone, so a
+                    // failed activation leaves the registration without an
+                    // active worker (a later update can reinstall).
+                    waiting.State = "redundant";
+                    registration.Active = null;
+                }
+            }
+            else
+            {
+                // A concurrent register replaced the entry mid-flight:
+                // this version belongs to nobody — drop its realm.
+                orphaned = true;
+            }
+        }
+        if (!settled || orphaned)
+            try { waiting.Realm.Dispose(); } catch { /* best-effort */ }
+        if (orphaned) waiting.State = "redundant";
+        try { view.NoteServiceWorkerActivation(registration.Scope); } catch { /* the poke is best-effort */ }
+        return true;
     }
 
-    private async Task RunActivateAsync(Registration registration, CancellationToken cancellationToken)
+    /// <summary>The last-client-unload analogue: called when the view
+    /// publishes a new page (the only point at which the client set can
+    /// have shrunk in this single-page host). Every waiting worker whose
+    /// registration lost its last user is tried for activation.</summary>
+    internal void OnClientSetChanged()
     {
-        SetState(registration, "activating");
-        var settled = await registration.Realm.RunLifecycleEventAsync("activate", LifecycleBudget, cancellationToken).ConfigureAwait(false);
-        if (!settled) throw new WorkerRegistrationException("TypeError", "Service worker activate did not settle.");
-        SetState(registration, "activated");
+        List<Registration> snapshot;
+        lock (gate)
+        {
+            if (disposed) return;
+            snapshot = registrations.Values.Where(r => r.Waiting is not null).ToList();
+        }
+        foreach (var registration in snapshot)
+            _ = ActivateQuiescently(registration);
     }
 
-    private void SetState(Registration registration, string state)
+    private async Task ActivateQuiescently(Registration registration)
+    {
+        try { await TryActivateAsync(registration, CancellationToken.None).ConfigureAwait(false); }
+        catch { /* activation is best-effort from quiescent points */ }
+    }
+
+    /// <summary>Whether any client is using the registration: the view's
+    /// current page is controlled by its active worker. Call with the
+    /// gate held.</summary>
+    private bool IsUsedLocked(Registration registration)
+    {
+        if (registration.Active is null) return false;
+        var url = view.CurrentPageUrl;
+        if (url is null) return false;
+        var controller = ControllerFor(url);
+        return controller is not null && string.Equals(controller.Scope, registration.Scope, StringComparison.Ordinal);
+    }
+
+    /// <summary>Binds a version's realm hooks: skipWaiting sets the
+    /// version's flag and tries to activate; the Clients queries answer
+    /// from the view's client snapshot against this version.</summary>
+    private ServiceWorkerRealmHooks BindHooks(Registration registration, VersionRecord version) => new()
+    {
+        SkipWaiting = () =>
+        {
+            lock (gate) { version.SkipWaiting = true; }
+            _ = ActivateQuiescently(registration);
+        },
+        IsActiveVersion = () =>
+        {
+            lock (gate) { return ReferenceEquals(registration.Active, version) && string.Equals(version.State, "activated", StringComparison.Ordinal); }
+        },
+        MatchAll = (includeUncontrolled, type) => MatchClients(registration, version, includeUncontrolled, type),
+        GetClient = id => GetClientById(registration, id),
+    };
+
+    private IReadOnlyList<ServiceWorkerClientInfo> MatchClients(Registration registration, VersionRecord version, bool includeUncontrolled, string type)
+    {
+        // Only window clients are modeled (dedicated workers are never
+        // service-worker clients here); 'all' therefore matches windows.
+        if (type is "worker" or "sharedworker") return [];
+        lock (gate)
+        {
+            if (disposed) return [];
+            var page = view.GetServiceWorkerClient();
+            if (page is null) return [];
+            // Storage-key equality: the client must share the scope's origin.
+            if (!Uri.TryCreate(page.Value.Url, UriKind.Absolute, out var pageUri)
+                || !Uri.TryCreate(registration.Scope, UriKind.Absolute, out var scopeUri)
+                || !SameOrigin(pageUri, scopeUri))
+                return [];
+            if (!includeUncontrolled)
+            {
+                // Spec matchAll: without the flag, only clients whose
+                // active worker IS the associated (calling) version.
+                if (!ReferenceEquals(registration.Active, version)) return [];
+                var controller = ControllerFor(page.Value.Url);
+                if (controller is null || !string.Equals(controller.Scope, registration.Scope, StringComparison.Ordinal))
+                    return [];
+            }
+            return [new ServiceWorkerClientInfo(page.Value.Id, page.Value.Url, "window", "top-level", "visible", false)];
+        }
+    }
+
+    private ServiceWorkerClientInfo? GetClientById(Registration registration, string id)
     {
         lock (gate)
         {
-            if (registrations.TryGetValue(registration.Scope, out var current) && ReferenceEquals(current, registration))
-                registration.State = state;
+            if (disposed) return null;
+            var page = view.GetServiceWorkerClient();
+            if (page is null || !string.Equals(page.Value.Id, id, StringComparison.Ordinal)) return null;
+            if (!Uri.TryCreate(page.Value.Url, UriKind.Absolute, out var pageUri)
+                || !Uri.TryCreate(registration.Scope, UriKind.Absolute, out var scopeUri)
+                || !SameOrigin(pageUri, scopeUri))
+                return null;
+            return new ServiceWorkerClientInfo(page.Value.Id, page.Value.Url, "window", "top-level", "visible", false);
         }
     }
 
-    private void FailRegistration(Registration registration)
+    private static VersionRecord NewVersion(Uri scriptUri, string source) =>
+        new() { Realm = null!, Source = source, ScriptUrl = scriptUri.AbsoluteUri, State = "installing", Version = 0 };
+
+    private static void DisposeVersion(VersionRecord? version)
+    {
+        if (version is null) return;
+        version.State = "redundant";
+        try { version.Realm.Dispose(); } catch { /* best-effort */ }
+    }
+
+    private async Task RunInstallAsync(VersionRecord version, CancellationToken cancellationToken)
+    {
+        version.State = "installing";
+        var settled = await version.Realm.RunLifecycleEventAsync("install", LifecycleBudget, cancellationToken).ConfigureAwait(false);
+        if (!settled) throw new WorkerRegistrationException("TypeError", "Service worker install did not settle.");
+        version.State = "installed";
+    }
+
+    private async Task RunActivateAsync(VersionRecord version, CancellationToken cancellationToken)
+    {
+        version.State = "activating";
+        var settled = await version.Realm.RunLifecycleEventAsync("activate", LifecycleBudget, cancellationToken).ConfigureAwait(false);
+        if (!settled) throw new WorkerRegistrationException("TypeError", "Service worker activate did not settle.");
+        version.State = "activated";
+    }
+
+    private void FailRegistration(Registration registration, VersionRecord version)
     {
         lock (gate)
         {
             if (registrations.TryGetValue(registration.Scope, out var current) && ReferenceEquals(current, registration))
             {
-                registration.State = "redundant";
+                version.State = "redundant";
                 registrations.Remove(registration.Scope);
             }
         }
-        try { registration.Realm.Dispose(); } catch { /* best-effort */ }
+        try { version.Realm.Dispose(); } catch { /* best-effort */ }
     }
 
     internal bool Unregister(string scope)
     {
+        List<VersionRecord> doomed = [];
         lock (gate)
         {
             if (!registrations.Remove(scope, out var existing)) return false;
-            existing.Realm.Dispose();
-            return true;
+            if (existing.Active is not null) doomed.Add(existing.Active);
+            if (existing.Waiting is not null) doomed.Add(existing.Waiting);
         }
+        foreach (var version in doomed)
+            try { version.Realm.Dispose(); } catch { /* teardown stays best-effort */ }
+        return true;
     }
 
     internal WorkerRegistrationInfo? LookupRegistration(string scope)
     {
         lock (gate)
             return registrations.TryGetValue(scope, out var existing)
-                ? new WorkerRegistrationInfo(existing.Scope, existing.ScriptUrl, MapState(existing.State), false)
+                ? new WorkerRegistrationInfo(existing.Scope, existing.Active?.ScriptUrl ?? existing.Waiting?.ScriptUrl ?? string.Empty, MapState(existing.Active?.State ?? "redundant"), false, existing.Active?.Version ?? 0)
                 : null;
+    }
+
+    internal WorkerRegistrationInfo? WaitingFor(string scope)
+    {
+        lock (gate)
+        {
+            if (!registrations.TryGetValue(scope, out var existing) || existing.Waiting is null)
+                return null;
+            var waiting = existing.Waiting;
+            return new WorkerRegistrationInfo(existing.Scope, waiting.ScriptUrl, "installed", false, waiting.Version);
+        }
     }
 
     internal string? RegistrationState(string scope)
     {
         lock (gate)
-            return registrations.TryGetValue(scope, out var existing) ? existing.State : null;
+            return registrations.TryGetValue(scope, out var existing) ? existing.Active?.State ?? "redundant" : null;
     }
 
     internal IReadOnlyList<WorkerRegistrationInfo> ListRegistrations()
@@ -198,15 +459,20 @@ internal sealed class ServiceWorkerRegistry : IDisposable
         lock (gate)
             return registrations.Values
                 .OrderBy(r => r.Scope, StringComparer.Ordinal)
-                .Select(r => new WorkerRegistrationInfo(r.Scope, r.ScriptUrl, MapState(r.State), false))
+                .Select(r => new WorkerRegistrationInfo(r.Scope, r.Active?.ScriptUrl ?? r.Waiting?.ScriptUrl ?? string.Empty, MapState(r.Active?.State ?? "redundant"), false, r.Active?.Version ?? 0))
                 .ToList();
     }
 
     /// <summary>Test seam (Checks): how many service realms the view
-    /// currently tracks. Proves teardown deterministically.</summary>
+    /// currently tracks — every slotted active and waiting version.
+    /// Proves teardown deterministically.</summary>
     internal int Count
     {
-        get { lock (gate) return registrations.Count; }
+        get
+        {
+            lock (gate)
+                return registrations.Values.Sum(r => (r.Active is null ? 0 : 1) + (r.Waiting is null ? 0 : 1));
+        }
     }
 
     private static string MapState(string state) => state switch
@@ -228,12 +494,12 @@ internal sealed class ServiceWorkerRegistry : IDisposable
             Registration? best = null;
             foreach (var registration in registrations.Values)
             {
-                if (!string.Equals(registration.State, "activated", StringComparison.Ordinal)) continue;
+                if (registration.Active is null || !string.Equals(registration.Active.State, "activated", StringComparison.Ordinal)) continue;
                 if (!Uri.TryCreate(registration.Scope, UriKind.Absolute, out var scopeUri)) continue;
                 if (!SameOrigin(page, scopeUri) || !UnderScope(page, scopeUri)) continue;
                 if (best is null || registration.Scope.Length > best.Scope.Length) best = registration;
             }
-            return best is null ? null : new WorkerRegistrationInfo(best.Scope, best.ScriptUrl, "activated", false);
+            return best?.Active is { } active ? new WorkerRegistrationInfo(best.Scope, active.ScriptUrl, "activated", false, active.Version) : null;
         }
     }
 
@@ -246,8 +512,8 @@ internal sealed class ServiceWorkerRegistry : IDisposable
             Registration? best = null;
             foreach (var candidate in registrations.Values)
             {
-                if (!string.Equals(candidate.State, "activated", StringComparison.Ordinal)) continue;
-                if (!candidate.Realm.HasListener("fetch")) continue;
+                if (candidate.Active is null || !string.Equals(candidate.Active.State, "activated", StringComparison.Ordinal)) continue;
+                if (!candidate.Active.Realm.HasListener("fetch")) continue;
                 if (!Uri.TryCreate(candidate.Scope, UriKind.Absolute, out var scopeUri)) continue;
                 if (!UnderScope(target, scopeUri)) continue;
                 if (best is null || candidate.Scope.Length > best.Scope.Length) best = candidate;
@@ -265,9 +531,16 @@ internal sealed class ServiceWorkerRegistry : IDisposable
     internal async Task<(PageFetchResult? Result, string? Failure)> InterceptAsync(PageContext context, Registration registration, Uri target, IReadOnlyList<KeyValuePair<string, string>> headers, CancellationToken cancellationToken)
     {
         WorkerScope.WorkerFetchInterception interception;
+        VersionRecord? active;
+        lock (gate)
+        {
+            if (!registrations.TryGetValue(registration.Scope, out var current) || !ReferenceEquals(current, registration) || current.Active is null)
+                return (null, null);
+            active = current.Active;
+        }
         try
         {
-            interception = await registration.Realm.InterceptFetchAsync(target.AbsoluteUri, "GET", headers, cancellationToken).ConfigureAwait(false);
+            interception = await active.Realm.InterceptFetchAsync(target.AbsoluteUri, "GET", headers, cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -300,15 +573,20 @@ internal sealed class ServiceWorkerRegistry : IDisposable
     /// <summary>Creates and evaluates the service realm. Lifecycle
     /// (install/activate with waitUntil gating) runs separately per
     /// version so transitional states are observable mid-flight.</summary>
-    private async Task<WorkerScope> CreateRealmAsync(PageContext context, Uri scriptUri, string source, CancellationToken cancellationToken)
+    private async Task<WorkerScope> CreateRealmAsync(PageContext context, Uri scriptUri, string source, ServiceWorkerRealmHooks hooks, CancellationToken cancellationToken)
     {
         WorkerScope scope;
         try
         {
+            // Surface 6: the same synchronous importScripts fetch as the
+            // dedicated realm (one host function serves both globals).
             scope = WorkerScope.CreateServiceWorker(
                 scriptUri.AbsoluteUri,
                 PageOrigin.Serialize(scriptUri) ?? "null",
-                view.WorkerNetworkBridge(context));
+                view.WorkerNetworkBridge(context),
+                CacheStore,
+                hooks,
+                view.ImportScriptFetcher(context));
         }
         catch (Exception ex)
         {
@@ -396,7 +674,7 @@ internal sealed class ServiceWorkerRegistry : IDisposable
         {
             if (disposed) return;
             disposed = true;
-            scopes = registrations.Values.Select(r => r.Realm).ToList();
+            scopes = registrations.Values.SelectMany(r => new[] { r.Active, r.Waiting }).Where(v => v is not null).Select(v => v!.Realm).ToList();
             registrations.Clear();
         }
         foreach (var scope in scopes)

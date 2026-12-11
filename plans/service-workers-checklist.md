@@ -65,9 +65,11 @@ algorithms). Each row is built, or returned as a NAMED remainder.
       onfetch/oninstall/onactivate + addEventListener, timers,
       queueMicrotask, structuredClone, Request/Response/Headers, fetch,
       location/navigator/performance. No postMessage/close on the SW global.
-- [x] `importScripts` throws the explicit Error (same async-transport gap
-      as the dedicated pilot — sync classic import cannot ride the checked
-      transport).
+- [x] `importScripts` runs the same synchronous classic import as the
+      dedicated realm (Workers Remainder surface 6, Checks §291: one host
+      function serves both globals; the delegate is wired into
+      `CreateServiceWorker`). The dedicated pilot's old explicit-Error
+      row is closed with it.
 - [x] Registrations are IN-MEMORY: they die with the browser process,
       matching NCT's session-only storage posture.
 
