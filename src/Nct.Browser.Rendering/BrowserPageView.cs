@@ -163,6 +163,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private readonly ConcurrentDictionary<string, WorkerRecord> workers = new();
     private int workerSeq;
+    /// <summary>Outbox for worker-to-page completions (worker messages and
+    /// errors, surface 6 lock-ordering fix): a worker thread reports while
+    /// holding the worker gate, and the page thread can hold the page gate
+    /// while waiting for that same worker gate (terminate() from page
+    /// script → Close). Posting the report through QueueTask there would
+    /// ABBA-deadlock, so reports go through TryQueueTask and, when the page
+    /// gate is momentarily held, park here for the page pump to re-post.
+    /// The handoff never blocks the worker thread. Per-worker order holds:
+    /// older outboxed items always post before newer direct ones.</summary>
+    private readonly ConcurrentQueue<(PageContext context, JavaScriptCoreEngine engine, Action task)> workerCompletions = new();
+    private int workerCompletionDrain;
     private readonly ServiceWorkerRegistry serviceWorkerRegistry;
     private readonly ServiceWorkerBridgeImpl serviceWorkerBridge;
 
@@ -4304,6 +4315,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (OwnerPumpEnabled && context.ExecutionOwner is { } owner)
         {
             PulseFrameIfRequested(context);
+            DrainWorkerCompletions();
             owner.Signal();
             if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } ownerDoc && ownerDoc.Version != context.ImageDiscoveryVersion)
                 StartImageCollection(context, context.Uri, postScript: true);
@@ -4311,6 +4323,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         var pumpWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         PulseFrameIfRequested(context);
+        DrainWorkerCompletions();
         var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
         if (pumpWatch is not null) WheelTrace.Log($"pump ran {count} task(s) in {pumpWatch.ElapsedMilliseconds}ms");
         if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
@@ -4331,11 +4344,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (OwnerPumpEnabled && context.ExecutionOwner is { } ownerSignal)
         {
             PulseFrameIfRequested(context);
+            DrainWorkerCompletions();
             ownerSignal.Signal();
             return 0;
         }
         if (context.JsEngine is not { } engine) return 0;
         PulseFrameIfRequested(context);
+        DrainWorkerCompletions();
         if (!engine.TryRunTasks(maxTasks, out var count))
         {
             WheelTrace.Log("pump skipped: gate busy");
@@ -4464,21 +4479,56 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static string SerializePageOrigin(PageContext context) =>
         PageOrigin.Serialize(context.Uri) ?? "null";
 
+    /// <summary>Posts a worker-to-page completion (a message or an error
+    /// report) onto the page engine's queue without ever blocking the
+    /// caller on the page gate. The caller is a worker thread holding its
+    /// worker gate; the page thread may hold the page gate while blocked
+    /// on that same worker gate (terminate → Close), so a blocking post
+    /// here would ABBA-deadlock (surface-6 terminate-during-import hang).
+    /// The fast path posts directly when the page gate is free (today's
+    /// timing); otherwise the completion parks in the lock-free outbox for
+    /// the page pump to re-post. Never throws; a torn-down page drops.</summary>
+    private void PostWorkerCompletion(PageContext context, JavaScriptCoreEngine engine, Action task)
+    {
+        DrainWorkerCompletions();
+        if (engine.TryQueueTask(task)) return;
+        if (context.IsDisposed) return;
+        workerCompletions.Enqueue((context, engine, task));
+        DrainWorkerCompletions();
+    }
+
+    /// <summary>Re-posts parked worker completions in order, without ever
+    /// blocking on the page gate: stops at the first completion whose gate
+    /// is still held (it stays parked for a later pump) and drops
+    /// completions whose page is gone. Single drainer (atomic flag); safe
+    /// from any thread, including a worker thread holding its worker gate.</summary>
+    private void DrainWorkerCompletions()
+    {
+        if (workerCompletions.IsEmpty) return;
+        if (Interlocked.Exchange(ref workerCompletionDrain, 1) != 0) return;
+        try
+        {
+            while (workerCompletions.TryPeek(out var pending))
+            {
+                if (pending.context.IsDisposed) { workerCompletions.TryDequeue(out _); continue; }
+                if (!pending.engine.TryQueueTask(pending.task)) break;
+                workerCompletions.TryDequeue(out _);
+            }
+        }
+        finally { Interlocked.Exchange(ref workerCompletionDrain, 0); }
+    }
+
     private void OnWorkerMessage(PageContext context, string id, string? dataJson, string origin)
     {
         if (context.IsDisposed) return;
         var engine = context.JsEngine;
         if (engine is null) return;
-        try
+        PostWorkerCompletion(context, engine, () =>
         {
-            engine.QueueTask(() =>
-            {
-                if (context.IsDisposed) return;
-                try { engine.DispatchWorkerMessage(id, dataJson, origin); }
-                catch { /* a dead page never receives the message */ }
-            });
-        }
-        catch (ObjectDisposedException) { /* the page is gone; the message is dropped */ }
+            if (context.IsDisposed) return;
+            try { engine.DispatchWorkerMessage(id, dataJson, origin); }
+            catch { /* a dead page never receives the message */ }
+        });
     }
 
     private void FireWorkerError(PageContext context, string id, string message, string filename)
@@ -4486,16 +4536,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.IsDisposed) return;
         var engine = context.JsEngine;
         if (engine is null) return;
-        try
+        PostWorkerCompletion(context, engine, () =>
         {
-            engine.QueueTask(() =>
-            {
-                if (context.IsDisposed) return;
-                try { engine.DispatchWorkerError(id, message, filename, 0, 0); }
-                catch { /* a dead page never receives the error */ }
-            });
-        }
-        catch (ObjectDisposedException) { /* the page is gone; the error is dropped */ }
+            if (context.IsDisposed) return;
+            try { engine.DispatchWorkerError(id, message, filename, 0, 0); }
+            catch { /* a dead page never receives the error */ }
+        });
     }
 
     private void TerminateWorkersFor(PageContext context)

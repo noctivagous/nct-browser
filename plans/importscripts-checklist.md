@@ -112,7 +112,7 @@ The one deliberate divergence is the exception NAME (below): the spec's
   the classic implementation to leak into; the checklist module row
   keeps its explicit-error shape per the brief.
 
-## 5. §291 pins (Checks section 291, stub-transport delay via Gated server)
+## 5. §291 pins (Checks section 291, stub-transport delay via Gated server) — FINAL: all 17 checks green
 
 1. Multi-script in-order evaluation: three libs append a/b/c plus a
    final marker; pin exact order `a,b,c,marker`; imported globals
@@ -126,8 +126,15 @@ The one deliberate divergence is the exception NAME (below): the spec's
 4. `terminate()` during a slow import (Gated `/i-slow.js`, token-aware
    transport): `ActiveWorkerCount` returns to 0; the slow script's
    effects never appear; no error event fires after termination;
-   teardown completes promptly (elapsed pinned in ms against the 5 s
-   join worst case; no ReleaseGate needed to unblock).
+   teardown completes promptly (terminate took 1 ms vs the 5 s join
+   worst case; no ReleaseGate needed to unblock). FIX SESSION: this
+   pin hung the build (ABBA deadlock, page gate vs worker gate — the
+   cancelled import's decided-TypeError report blocked in
+   `FireWorkerError → QueueTask` while the page thread waited in
+   `Close`; see stop-report-importscripts-build.md §5–§6). Fixed by a
+   lock-ordering correction: worker→page completions post via
+   `TryQueueTask` with a lock-free pump-drained outbox
+   (`BrowserPageView.cs` only).
 5. Transport-refusal mapping: non-JS MIME import throws the decided
    `TypeError` shape (same family as §285's `/plain-worker.js` row) —
    NAMED for the TypeError decision (see §2).
@@ -136,10 +143,12 @@ The one deliberate divergence is the exception NAME (below): the spec's
 7. After-close: `importScripts` on a closed scope returns `undefined`
    (CallHostFunction closed guard, code path) and evaluates nothing
    (the gated-never URL is never fetched; no error event; clean
-   terminate afterwards).
+   terminate afterwards); the closed worker leaves no realm behind.
 8. Service-worker wiring: a SW whose top-level script runs
    `importScripts` registers and intercepts with the imported binding
-   (proves the OQ3 delegate wiring into `CreateServiceWorker`).
+   (proves the OQ3 delegate wiring into `CreateServiceWorker`); no
+   worker realms leak past the suite; one service realm tracked after
+   the import registration.
 
 ## 6. Named remainders (not built — do not improvise)
 
