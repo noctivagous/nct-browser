@@ -4438,6 +4438,29 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return TextDecoding.DecodeBytes(fetched.Bytes, fetched.CharacterSet);
     }
 
+    /// <summary>The surface-6 importScripts fetch capability for one page
+    /// context: the same checked `FetchWorkerScriptAsync` the initial
+    /// load uses, bound so the worker thread can block on it directly
+    /// (Option B). The page context token joins the scope's import CTS so
+    /// page teardown abandons a parked import exactly like terminate does.
+    /// A host refusal crosses the Core boundary as
+    /// <see cref="WorkerImportException"/> with the main-load refusal name
+    /// preserved (the decided `TypeError`, user ruling 2026-12-09); the
+    /// importing URL joins the message because imports have no
+    /// error-event filename channel to carry it.</summary>
+    internal Func<Uri, CancellationToken, Task<string>> ImportScriptFetcher(PageContext context) => async (Uri target, CancellationToken importToken) =>
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(context.Token, importToken);
+        try
+        {
+            return await FetchWorkerScriptAsync(context, target, linked.Token).ConfigureAwait(false);
+        }
+        catch (WorkerScriptException ex)
+        {
+            throw new WorkerImportException(ex.ErrorName, ex.Message + " (importing '" + target.AbsoluteUri + "').");
+        }
+    };
+
     private static string SerializePageOrigin(PageContext context) =>
         PageOrigin.Serialize(context.Uri) ?? "null";
 
@@ -4565,7 +4588,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     // Dedicated-worker fetch (surface 5): the realm rides
                     // the host's SkipServiceWorkers bridge — a worker's
                     // own fetch reaches the checked transport directly.
-                    scope = WorkerScope.CreateDedicatedWorker(scriptTarget.AbsoluteUri, SerializePageOrigin(context), view.WorkerNetworkBridge(context));
+                    // Surface 6 threads the synchronous importScripts
+                    // fetch beside it: the same checked worker-script
+                    // load the initial fetch uses, bound to this page
+                    // context (one host function serves both globals).
+                    scope = WorkerScope.CreateDedicatedWorker(scriptTarget.AbsoluteUri, SerializePageOrigin(context), view.WorkerNetworkBridge(context), view.ImportScriptFetcher(context));
                 }
                 catch (Exception ex)
                 {

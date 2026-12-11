@@ -578,12 +578,15 @@ internal sealed class ServiceWorkerRegistry : IDisposable
         WorkerScope scope;
         try
         {
+            // Surface 6: the same synchronous importScripts fetch as the
+            // dedicated realm (one host function serves both globals).
             scope = WorkerScope.CreateServiceWorker(
                 scriptUri.AbsoluteUri,
                 PageOrigin.Serialize(scriptUri) ?? "null",
                 view.WorkerNetworkBridge(context),
                 CacheStore,
-                hooks);
+                hooks,
+                view.ImportScriptFetcher(context));
         }
         catch (Exception ex)
         {

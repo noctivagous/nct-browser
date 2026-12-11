@@ -4,6 +4,17 @@ namespace Nct.Browser.Core.JavaScript;
 /// (the DOMException name the bindings raise).</summary>
 public sealed record WorkerBridgeFailure(string Name, string Message);
 
+/// <summary>A worker-script import the host refused, in page-visible terms
+/// (the DOMException name the bindings raise). The boundary carrier for
+/// the importScripts delegate (surface 6): the Rendering-side binding
+/// maps its (Rendering-internal) worker-script failure onto this,
+/// preserving the refusal name, so the host-agnostic scope can raise the
+/// matching JS error without seeing the host's exception type.</summary>
+public sealed class WorkerImportException(string errorName, string message) : Exception(message)
+{
+    public string ErrorName { get; } = errorName;
+}
+
 /// <summary>Page-side information about a service-worker registration,
 /// as the view resolved it (scope identity, script URL, lifecycle state).
 /// Changed marks an update that installed a new version (fires updatefound).

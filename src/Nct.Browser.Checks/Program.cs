@@ -20866,8 +20866,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "285: a cyclic message now clones and is delivered (surface 3 supersedes the JSON-subset DataCloneError)");
     EndWorker();
     Check(await W285("window.__w = new Worker('/import-worker.js'); window.__w.onerror = function (e) { window.__w285 = e.message; };") is { } w285imp
-        && w285imp.Contains("importScripts"),
-        "285: importScripts fails closed with an explicit error event");
+        && w285imp.Contains("/x.js"),
+        "285: importScripts resolves through the checked transport (surface 6 closes the old explicit-error row; the refused import's report carries its URL)");
     EndWorker();
     Check(await W285("window.__w = new Worker('/plain-worker.js'); window.__w.onerror = function (e) { window.__w285 = e.type + ':' + e.message; }; window.__w.postMessage('go');", 6000) is { } w285mime
         && w285mime.StartsWith("error:", StringComparison.Ordinal) && w285mime.Contains("MIME"),
@@ -21691,6 +21691,137 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser worker-realm fetch checks passed");
 }
 else Console.WriteLine("290: skipped (no Lexbor/JSC)");
+
+// ---- 291. importScripts(): synchronous classic-script import (Workers
+// Remainder surface 6, Option B with A's cancellation discipline). The
+// worker thread blocks on the host's checked worker-script fetch Task
+// per URL in argument order, evaluating on the worker thread; the
+// per-scope import CTS (cancelled by Close before the gate) releases a
+// parked import on terminate. Refusals map to the decided TypeError
+// (user ruling 2026-12-09), NOT the spec's NetworkError DOMException —
+// the MIME rule itself is spec-aligned (webappapis "fetch a classic
+// worker-imported script" MIME-checks), only the name diverges.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    const string ImportMainJs =
+        "var order = []; importScripts('/i-a.js','/i-b.js','/i-c.js'); order.push('marker'); postMessage(order.join(',') + '|' + (globalThis.gA + globalThis.gB + globalThis.gC));";
+    const string ImportMidJs =
+        "var order = []; try { importScripts('/i-1.js','/i-404.js','/i-3.js'); order.push('no-throw'); } catch (e) { order.push('threw:' + e.name + ':' + e.message); } order.push('done'); postMessage(order.join(','));";
+    const string ImportParseMainJs =
+        "var order = []; try { importScripts('/i-1.js','/i-broken.js','/i-3.js'); order.push('no-throw'); } catch (e) { order.push('threw:' + e.name); } order.push('done'); postMessage(order.join(','));";
+    const string ImportHandlerMainJs =
+        "onmessage = function (e) { importScripts('/i-h.js'); postMessage('h:' + globalThis.H + ':' + e.data); };";
+    const string ImportSlowMainJs =
+        "importScripts('/i-slow.js'); postMessage('imported');";
+    const string ImportMimeMainJs =
+        "try { importScripts('/i-plain.txt'); postMessage('no-throw'); } catch (e) { postMessage('mime:' + e.name); }";
+    const string ImportNestedMainJs =
+        "var order = []; importScripts('/i-outer.js'); order.push('main-after'); postMessage(order.join(','));";
+    const string ImportCloseMainJs =
+        "onmessage = function (e) { postMessage('closing'); close(); var r = importScripts('/i-never.js'); };";
+    const string ImportSwJs =
+        "importScripts('/i-swlib.js'); onfetch = function (e) { if (e.request.url.indexOf('/swi/probe') >= 0) { e.respondWith(new Response('sw:' + globalThis.SWL)); } };";
+    using var w291 = new MiniHttpServer(path =>
+    {
+        if (path == "/i-slow.js") return MiniHttpServer.Gated;
+        return path switch
+        {
+            "/import-main.js" => (200, "Content-Type: application/javascript", ImportMainJs),
+            "/i-a.js" => (200, "Content-Type: application/javascript", "order.push('a'); globalThis.gA = '1';"),
+            "/i-b.js" => (200, "Content-Type: application/javascript", "order.push('b'); globalThis.gB = '2';"),
+            "/i-c.js" => (200, "Content-Type: application/javascript", "order.push('c'); globalThis.gC = '3';"),
+            "/import-mid.js" => (200, "Content-Type: application/javascript", ImportMidJs),
+            "/i-1.js" => (200, "Content-Type: application/javascript", "order.push('A');"),
+            "/i-404.js" => (404, "Content-Type: application/javascript", "missing"),
+            "/i-3.js" => (200, "Content-Type: application/javascript", "order.push('C');"),
+            "/import-pmain.js" => (200, "Content-Type: application/javascript", ImportParseMainJs),
+            "/i-broken.js" => (200, "Content-Type: application/javascript", "this is ((not valid;"),
+            "/import-hmain.js" => (200, "Content-Type: application/javascript", ImportHandlerMainJs),
+            "/i-h.js" => (200, "Content-Type: application/javascript", "globalThis.H = 42;"),
+            "/import-slowmain.js" => (200, "Content-Type: application/javascript", ImportSlowMainJs),
+            "/import-mimemain.js" => (200, "Content-Type: application/javascript", ImportMimeMainJs),
+            "/i-plain.txt" => (200, "Content-Type: text/plain", "globalThis.X = 1;"),
+            "/import-nmain.js" => (200, "Content-Type: application/javascript", ImportNestedMainJs),
+            "/i-outer.js" => (200, "Content-Type: application/javascript", "order.push('outer-before'); importScripts('/i-inner.js'); order.push('outer-after');"),
+            "/i-inner.js" => (200, "Content-Type: application/javascript", "order.push('inner');"),
+            "/import-cmain.js" => (200, "Content-Type: application/javascript", ImportCloseMainJs),
+            "/i-never.js" => (200, "Content-Type: application/javascript", "postMessage('never-ran');"),
+            "/import-sw.js" => (200, "Content-Type: application/javascript", ImportSwJs),
+            "/i-swlib.js" => (200, "Content-Type: application/javascript", "globalThis.SWL = 'lib-ok';"),
+            _ => (200, "Content-Type: text/html", "<title>w291</title><p>w291</p>"),
+        };
+    });
+    var w291Fetcher = new PageFetcher();
+    using var w291View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w291Fetcher), w291Fetcher, networkGrant);
+    await w291View.NavigateAsync(new Uri($"http://127.0.0.1:{w291.Port}/"));
+    async Task<string?> W291(string script, int budgetMs = 8000)
+    {
+        w291View.Evaluate("window.__w291 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w291View.PumpScriptTasks();
+            if (w291View.Evaluate("window.__w291") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    void EndWorker291()
+    {
+        try { w291View.Evaluate("try { window.__w.terminate(); } catch (e) { } window.__w = undefined;"); } catch { }
+        w291View.PumpScriptTasks();
+    }
+    Check(await W291("window.__w = new Worker('/import-main.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };") == "a,b,c,marker|123",
+        "291: multi-script in-order evaluation pins exact order a,b,c,marker, with imported globals visible to later worker code (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    var w291Mid = await W291("window.__w = new Worker('/import-mid.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };");
+    Check(w291Mid is not null && w291Mid.StartsWith("A,threw:TypeError", StringComparison.Ordinal) && w291Mid.Contains("/i-404.js") && w291Mid.EndsWith(",done", StringComparison.Ordinal) && !w291Mid.Contains("no-throw") && !w291Mid.Contains(",C,"),
+        "291: the 404 middle import throws TypeError (the decided mapping, not NetworkError); script1's effect stands, script3 never ran, the report carries script2's URL (saw: " + (w291Mid ?? "none") + ")");
+    Check(w291.Requests.Any(r => r.Path == "/i-404.js") && !w291.Requests.Any(r => r.Path == "/i-3.js"),
+        "291: the failing import was fetched, the later one never was");
+    EndWorker291();
+    var w291Parse = await W291("window.__w = new Worker('/import-pmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };");
+    Check(w291Parse == "A,threw:SyntaxError,done" && !w291.Requests.Any(r => r.Path == "/i-3.js"),
+        "291: the parse-error middle import throws the original SyntaxError with the same ordering guarantees (saw: " + (w291Parse ?? "none") + ")");
+    EndWorker291();
+    Check(await W291("window.__w = new Worker('/import-hmain.js'); var seen = []; window.__w.onmessage = function (e) { seen.push(e.data); if (seen.length === 2) window.__w291 = seen.join(','); }; window.__w.postMessage('m1'); window.__w.postMessage('m2');") == "h:42:m1,h:42:m2",
+        "291: importScripts from a message handler round-trips the imported value, preserving order with the second posted message (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    w291View.Evaluate("window.__w291 = 'pending'; window.__w291e = 'none'; window.__w = new Worker('/import-slowmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; }; window.__w.onerror = function (e) { window.__w291e = 'err:' + e.message; };");
+    for (int i = 0; i < 200 && !w291.Requests.Any(r => r.Path == "/i-slow.js"); i++) { w291View.PumpScriptTasks(); await Task.Delay(25); }
+    Check(w291.Requests.Any(r => r.Path == "/i-slow.js"), "291: the slow import reaches the transport before termination");
+    var w291TermWatch = System.Diagnostics.Stopwatch.StartNew();
+    w291View.Evaluate("try { window.__w.terminate(); } catch (e) { } window.__w = undefined;");
+    w291View.PumpScriptTasks();
+    w291TermWatch.Stop();
+    var w291TermMs = w291TermWatch.ElapsedMilliseconds;
+    Check(w291View.ActiveWorkerCount == 0 && w291TermMs < 5000,
+        "291: terminate() during a slow import drops the realm (count back to 0; terminate took " + w291TermMs + "ms, vs the 5 s join worst case)");
+    Check((w291View.Evaluate("window.__w291") as string ?? "none") == "pending",
+        "291: the slow script's effects never appear (no 'imported' posted)");
+    Check((w291View.Evaluate("window.__w291e") as string ?? "none") == "none",
+        "291: no error event fires after termination during a slow import");
+    w291.ReleaseGate();
+    for (int i = 0; i < 20; i++) { w291View.PumpScriptTasks(); await Task.Delay(25); }
+    Check((w291View.Evaluate("window.__w291") as string ?? "none") == "pending" && (w291View.Evaluate("window.__w291e") as string ?? "none") == "none" && w291View.ActiveWorkerCount == 0,
+        "291: the late import completion stays silent (observed terminate settle: " + w291TermMs + "ms)");
+    Check(await W291("window.__w = new Worker('/import-mimemain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };") == "mime:TypeError",
+        "291: non-JS MIME import throws the decided TypeError shape (same family as 285's /plain-worker.js row), not a hang or silent skip (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    Check(await W291("window.__w = new Worker('/import-nmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };") == "outer-before,inner,outer-after,main-after",
+        "291: nested import evaluates the nested script in place, in order (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    Check(await W291("window.__w = new Worker('/import-cmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; }; window.__w.postMessage('go');") == "closing"
+        && !w291.Requests.Any(r => r.Path == "/i-never.js"),
+        "291: importScripts on a closed scope returns undefined via the closed guard and evaluates nothing (no fetch for the never-URL; saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    Check(w291View.ActiveWorkerCount == 0, "291: the closed worker leaves no realm behind");
+    Check(await W291("navigator.serviceWorker.register('/import-sw.js', { scope: '/swi/' }).then(function () { return fetch('/swi/probe').then(function (r) { return r.text(); }); }).then(function (t) { window.__w291 = t; }, function (e) { window.__w291 = 'rejected:' + e.name; });") == "sw:lib-ok",
+        "291: a service worker whose top-level script runs importScripts registers and intercepts with the imported binding (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    Check(w291View.ActiveWorkerCount == 0, "291: no worker realms leak past the suite");
+    Check(w291View.ActiveServiceWorkerCount == 1, "291: one service realm tracked after the import registration");
+    Console.WriteLine("Browser worker importScripts checks passed");
+}
+else Console.WriteLine("291: skipped (no Lexbor/JSC)");
 
 
 

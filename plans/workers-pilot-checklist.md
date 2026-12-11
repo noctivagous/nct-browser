@@ -47,11 +47,20 @@ port lands: `[x]` built in this pilot, `[ ]` named remainder.
 
 ## Named remainders (not built — do not improvise)
 
-- [ ] §10.3.1 `importScripts()`: synchronous classic-script import cannot ride
-      the asynchronous checked transport; the worker global throws `Error`
-      naming the gap. A sync bridge would have to guarantee: in-order classic
-      evaluation into the worker global, the fetch/evaluation error surface,
-      and termination-mid-fetch semantics.
+- [x] §10.3.1 `importScripts()`: synchronous classic-script import over
+      the checked transport (Workers Remainder surface 6, Checks §291):
+      per URL in argument order, resolve against the worker script URL,
+      fetch via the host delegate (Option B — the worker thread blocks on
+      the fetch `Task`), evaluate on the worker thread. Resolution failure
+      → `SyntaxError`; fetch refusals → the decided `TypeError` (user
+      ruling 2026-12-09, pilot-uniform, not the spec's `NetworkError`);
+      evaluation failure propagates the original thrown JS value. The
+      per-scope import CTS (cancelled by `Close()`) releases a parked
+      import on terminate. MIME parity checked against the living
+      standard (webappapis "fetch a classic worker-imported script"
+      MIME-checks): reusing the main-script JS-MIME gate is spec-aligned.
+      Module workers stay a named not-supported (no module realm exists
+      for the classic implementation to leak into).
 - [ ] Module workers (`type: "module"`): named not-supported error (see above).
 - [ ] `WorkerOptions` beyond the classic default: named per checklist row.
 - [ ] Shared workers (§10.2.1.3 / §10.2.6.4): no implementation.

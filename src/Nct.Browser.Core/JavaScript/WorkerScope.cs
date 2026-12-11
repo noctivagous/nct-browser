@@ -31,10 +31,14 @@ namespace Nct.Browser.Core.JavaScript;
 /// Standard and the fetch-api reference (guards, method normalisation,
 /// iteration); bodies stay whole byte[] and AbortSignal, Request clone
 /// and Response statics are named remainders.
-/// Not implemented: importScripts (synchronous script fetch cannot ride the
-/// asynchronous checked transport; the global throws an explicit Error),
-/// worker-side Blob/File (a page-sent Blob surfaces as messageerror),
-/// SharedArrayBuffer, and worker-to-worker nesting.
+/// `importScripts` (surface 6) blocks the worker thread on the host's
+/// fetch `Task` directly (Option B): per URL in argument order, resolve
+/// against the worker script URL, fetch via the host delegate, evaluate
+/// on this thread; the per-scope import CTS (cancelled by Close/Dispose)
+/// releases a parked import on terminate. Refusals surface as the decided
+/// `TypeError` (user ruling 2026-12-09), not the spec's `NetworkError`.
+/// Not implemented: worker-side Blob/File (a page-sent Blob surfaces as
+/// messageerror), SharedArrayBuffer, and worker-to-worker nesting.
 /// </summary>
 public sealed class WorkerScope : IDisposable
 {
@@ -51,6 +55,17 @@ public sealed class WorkerScope : IDisposable
     /// claim gate, Clients queries). Null only for dedicated workers,
     /// whose global never exposes the Clients surface.</summary>
     private readonly ServiceWorkerRealmHooks? serviceHooks;
+    /// <summary>The host's synchronous-bridge script fetch (surface 6):
+    /// resolves an absolute worker-relative URL to its source text through
+    /// the checked transport. Null only on the bridgeless ctor, where
+    /// `importScripts` keeps the explicit-error row.</summary>
+    private readonly Func<Uri, CancellationToken, Task<string>>? importFetch;
+    /// <summary>Per-scope import CTS (surface 6): cancelled by
+    /// <see cref="Close"/> before it takes the worker gate, so a worker
+    /// thread parked in a synchronous import fetch releases promptly on
+    /// terminate instead of holding the gate until the fetch settles.
+    /// Never disposed (Close/Dispose may race; Cancel is idempotent).</summary>
+    private readonly CancellationTokenSource importCts = new();
     private readonly System.Diagnostics.Stopwatch clock = System.Diagnostics.Stopwatch.StartNew();
     private volatile bool closed;
     private volatile bool disposed;
@@ -100,7 +115,7 @@ public sealed class WorkerScope : IDisposable
     private bool teardownDone;
 
     public WorkerScope(string scriptUrl, string pageOrigin)
-        : this(scriptUrl, pageOrigin, serviceWorker: false, network: null, cacheStore: null)
+        : this(scriptUrl, pageOrigin, serviceWorker: false, network: null, cacheStore: null, importFetch: null)
     {
     }
 
@@ -109,10 +124,10 @@ public sealed class WorkerScope : IDisposable
     /// and Request/Response/Headers ride the host's SkipServiceWorkers
     /// bridge (a worker's own fetch reaches the checked transport
     /// directly, never re-entering a service-worker registration).</summary>
-    public static WorkerScope CreateDedicatedWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network)
+    public static WorkerScope CreateDedicatedWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network, Func<Uri, CancellationToken, Task<string>>? importFetch = null)
     {
         ArgumentNullException.ThrowIfNull(network);
-        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: false, network: network, cacheStore: null);
+        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: false, network: network, cacheStore: null, importFetch: importFetch);
     }
 
     /// <summary>Creates a service-worker realm: same own-thread machinery,
@@ -124,14 +139,14 @@ public sealed class WorkerScope : IDisposable
     /// belongs to). The cache store is the registry-owned origin map the
     /// realm's caches global binds against. The hooks bind the realm to
     /// its own version (skipWaiting, claim gate, Clients queries).</summary>
-    public static WorkerScope CreateServiceWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network, CacheStore cacheStore, ServiceWorkerRealmHooks? hooks = null)
+    public static WorkerScope CreateServiceWorker(string scriptUrl, string pageOrigin, IPageNetworkBridge network, CacheStore cacheStore, ServiceWorkerRealmHooks? hooks = null, Func<Uri, CancellationToken, Task<string>>? importFetch = null)
     {
         ArgumentNullException.ThrowIfNull(network);
         ArgumentNullException.ThrowIfNull(cacheStore);
-        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: true, network: network, cacheStore: cacheStore, hooks: hooks);
+        return new WorkerScope(scriptUrl, pageOrigin, serviceWorker: true, network: network, cacheStore: cacheStore, hooks: hooks, importFetch: importFetch);
     }
 
-    private WorkerScope(string scriptUrl, string pageOrigin, bool serviceWorker, IPageNetworkBridge? network, CacheStore? cacheStore, ServiceWorkerRealmHooks? hooks = null)
+    private WorkerScope(string scriptUrl, string pageOrigin, bool serviceWorker, IPageNetworkBridge? network, CacheStore? cacheStore, ServiceWorkerRealmHooks? hooks = null, Func<Uri, CancellationToken, Task<string>>? importFetch = null)
     {
         this.scriptUrl = scriptUrl;
         this.pageOrigin = pageOrigin;
@@ -139,6 +154,7 @@ public sealed class WorkerScope : IDisposable
         this.network = network;
         this.cacheStore = cacheStore;
         this.serviceHooks = hooks;
+        this.importFetch = importFetch;
         workerThread = new Thread(ThreadProc) { IsBackground = true, Name = (serviceWorker ? "NctServiceWorker:" : "NctWorker:") + scriptUrl };
         workerThread.Start();
         // Engine creation happens on the worker thread; surface a broken
@@ -283,6 +299,12 @@ public sealed class WorkerScope : IDisposable
     /// (via <c>close()</c>).</summary>
     public void Close()
     {
+        // Surface 6: cancel the import CTS BEFORE taking the worker gate.
+        // A worker thread parked in a synchronous import fetch holds the
+        // gate while blocked, so a cancel issued under the gate could
+        // never release it; cancelling first lets the parked GetResult
+        // throw, unwind the task, and free the gate for the section below.
+        try { importCts.Cancel(); } catch { /* teardown stays best-effort */ }
         var created = engine;
         if (created is null) { closed = true; Signal(); return; }
         lock (created.SyncRoot)
@@ -1365,7 +1387,7 @@ public sealed class WorkerScope : IDisposable
             "removeEventListener" => scope.RemoveEventListenerFn(args),
             "postMessage" => scope.WorkerPostMessage(args, out exception),
             "close" => scope.WorkerClose(),
-            "importScripts" => scope.ImportScripts(out exception),
+            "importScripts" => scope.ImportScripts(args, out exception),
             "skipWaiting" => scope.RequestSkipWaiting(),
             "clientsClaim" => scope.ClaimClients(),
             "clientsMatchAll" => scope.MatchAllClients(args),
@@ -1484,10 +1506,87 @@ public sealed class WorkerScope : IDisposable
         return JSValueMakeUndefined(ctx);
     }
 
-    private IntPtr ImportScripts(out IntPtr exception)
+    /// <summary>Synchronous classic-script import (surface 6, Option B):
+    /// per URL in argument order, resolve against the worker script URL,
+    /// fetch via the host delegate (blocking this worker thread on the
+    /// fetch `Task`), and evaluate on this thread. Earlier scripts'
+    /// effects stand; the failing call throws; later URLs never fetch.
+    /// A cancelled fetch (Close/Dispose tore the scope down mid-import)
+    /// abandons the import without evaluating, like a cleared queue.</summary>
+    private IntPtr ImportScripts(IntPtr[] args, out IntPtr exception)
     {
-        exception = MakeNamedError("Error", "importScripts is not supported in this slice: worker scripts must be self-contained.");
+        exception = IntPtr.Zero;
+        var fetch = importFetch;
+        if (fetch is null)
+        {
+            exception = MakeNamedError("Error", "importScripts is not supported in this slice: worker scripts must be self-contained.");
+            return JSValueMakeUndefined(ctx);
+        }
+        // An empty call imports nothing (spec §10.3.1: if urls is empty, return).
+        if (args.Length == 0) return JSValueMakeUndefined(ctx);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(importCts.Token);
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (closed || disposed) return JSValueMakeUndefined(ctx);
+            var text = ToManagedString(args[i]);
+            if (!Uri.TryCreate(scriptUrl, UriKind.Absolute, out var baseUri)
+                || !Uri.TryCreate(baseUri, text, out var resolved))
+            {
+                exception = MakeNamedError("SyntaxError", "importScripts URL does not resolve: '" + text + "'.");
+                return JSValueMakeUndefined(ctx);
+            }
+            string source;
+            try
+            {
+                source = fetch(resolved, linked.Token).GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException)
+            {
+                // Terminate during import: the import CTS (or the host's
+                // linked page token) fired. Abandon without evaluating.
+                return JSValueMakeUndefined(ctx);
+            }
+            catch (WorkerImportException ex)
+            {
+                // The decided TypeError mapping (user ruling 2026-12-09):
+                // the host preserves the main-load refusal name; the
+                // message already carries the importing URL (there is no
+                // error-event filename channel for imports).
+                exception = MakeNamedError(ex.ErrorName, ex.Message);
+                return JSValueMakeUndefined(ctx);
+            }
+            catch (Exception ex)
+            {
+                exception = MakeNamedError("Error", "importScripts failed: " + ex.Message);
+                return JSValueMakeUndefined(ctx);
+            }
+            if (closed || disposed) return JSValueMakeUndefined(ctx);
+            EvaluateImportedScript(source, resolved.AbsoluteUri, out exception);
+            if (exception != IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        }
         return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Evaluates one fetched import on the worker thread, with
+    /// the resolved URL as the source URL. An evaluation failure assigns
+    /// the original thrown JS value to the host function's `exception`
+    /// out-param — never re-wrapped — so the call throws exactly what
+    /// the imported script threw (spec §10.3.1 rethrow).</summary>
+    private void EvaluateImportedScript(string source, string sourceUrl, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var sourceRef = JSStringCreateWithUTF8CString(source);
+        var urlRef = JSStringCreateWithUTF8CString(sourceUrl);
+        try
+        {
+            JSEvaluateScript(ctx, sourceRef, IntPtr.Zero, urlRef, 1, out var ex);
+            if (ex != IntPtr.Zero) exception = ex;
+        }
+        finally
+        {
+            JSStringRelease(sourceRef);
+            JSStringRelease(urlRef);
+        }
     }
 
     private IntPtr EnqueueMicrotask(IntPtr[] args, out IntPtr exception)
