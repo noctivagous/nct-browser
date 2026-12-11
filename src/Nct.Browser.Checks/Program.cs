@@ -22662,6 +22662,182 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("293: skipped (no Lexbor/JSC)");
 
+// Section 280: HTML rendering UA sheet + presentational hints (checklist-ua15.md).
+// WHATWG rendering.html (fetched 2026-12-09) 15.3/15.4/15.5.5/15.5.13-16/15.6-15.9.
+// Every pin below was spot-verified against Chrome for Testing 158.0.8127.88
+// (headless --dump-dom with an in-page getComputedStyle/box serializer; quirks
+// page without doctype): the message cites Chrome, and disagreements are named
+// (SPEC wins per the section mandate; UNRESOLVABLE = engine has no system colors;
+// G-01..G-22 = checklist named gaps). NCT values that differ from Chrome only by
+// serialization (unresolved em, raw color keywords, "" for unbridged properties)
+// pin the NCT actual. Box pins use the 278/279 Near/Box pattern.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    bool Near280(double actual, double expected) => Math.Abs(actual - expected) <= 0.75;
+    async Task<BrowserPageView> Load280(string page)
+    {
+        var fetch = new StorageFetcher();
+        var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch), fetch, networkGrant);
+        await view.LoadBytesAsync(Encoding.UTF8.GetBytes(page));
+        view.Relayout(1280, 800);
+        return view;
+    }
+    string Cs280(BrowserPageView view, string id, string prop) => (string)view.Evaluate($"getComputedStyle(document.getElementById('{id}')).getPropertyValue('{prop}')");
+    (double X, double Y, double W, double H) Box280(BrowserPageView view, string id)
+    {
+        var node = view.Document!.Descendants(view.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = view.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return (box.X, box.Y, box.Width, box.Height);
+    }
+    var ua280Page = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"></head>
+        <body id="bdtest" marginheight="0" marginwidth="5" text="red">
+        <address id="a1">x</address><cite id="c1">x</cite><big id="b1">x</big><small id="s1">x</small><sub id="sub1">x</sub><mark id="m1">x</mark>
+        <abbr id="ab1" title="t">x</abbr><nobr id="nb1">x</nobr>
+        <hr id="hr1"><hr id="hr2" align="left"><hr id="hr3" color="red"><hr id="hr4" size="4"><hr id="hr5" size="4" color="red">
+        <search id="se1">x</search><slot id="sl1">x</slot>
+        <dialog id="dg1">x</dialog><div id="hid1" hidden>x</div><div id="hid2" hidden="until-found">x</div>
+        <embed id="em1" hidden><input id="hi1" type="hidden">
+        <details id="dt1"><summary id="sm1">s</summary><p>t</p></details>
+        <marquee id="mq1">x</marquee><meter id="mt1" value="0.5">x</meter><progress id="pr1" value="0.5">x</progress>
+        <select id="sel1"><option id="op1">o</option><optgroup id="og1" label="g"><option>o2</option></optgroup></select>
+        <textarea id="ta1">x</textarea><input id="in1" type="text" value="x"><button id="bu1">x</button>
+        <video id="vi1"></video><iframe id="fr1"></iframe>
+        <bdo id="bdo1">x</bdo><bdi id="bdi1">x</bdi><div id="dir1" dir="rtl">x</div><input id="tel1" type="tel" dir="ltr" value="x">
+        <table id="t1"><caption id="cap1">c</caption><thead id="th1"><tr id="tr1"><th id="thc1">h</th><td id="tdc1">d</td></tr></thead></table>
+        <table id="t2" align="center"><tr><td id="tda1" align="right">x</td></tr></table>
+        <table id="t3"><tr><td id="tdn1" nowrap>x</td></tr></table>
+        <img id="im1" src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" width="10" height="20" hspace="7" border="3">
+        <img id="sz1" src="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==" sizes="auto" srcset="data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw== 1x">
+        <ol id="ol1" type="a"><li>x</li></ol><ul id="ul1" type="circle"><li>x</li></ul>
+        <pre id="pre1" wrap>x</pre><center id="ce1">x</center><div id="dal1" align="right">x</div>
+        </body></html>
+        """;
+    using var ua280View = await Load280(ua280Page);
+    Check(Cs280(ua280View, "hid1", "display") == "none",
+        $"280: [hidden] computes none (Chrome none; got {Cs280(ua280View, "hid1", "display")})");
+    Check(Cs280(ua280View, "hid2", "display") == "block" && Cs280(ua280View, "hid2", "content-visibility") == "hidden",
+        $"280: hidden=until-found stays rendered with content-visibility hidden (Chrome block/hidden; got {Cs280(ua280View, "hid2", "display")}/{Cs280(ua280View, "hid2", "content-visibility")})");
+    Check(Cs280(ua280View, "em1", "display") == "inline" && Cs280(ua280View, "em1", "width") == "0",
+        $"280: embed[hidden] is inline 0x0 (Chrome inline/0px -- px serialization differs; got {Cs280(ua280View, "em1", "display")}/{Cs280(ua280View, "em1", "width")})");
+    Check(Cs280(ua280View, "hi1", "display") == "inline-block" && Near280(Box280(ua280View, "hi1").W, 0) && Near280(Box280(ua280View, "hi1").H, 0),
+        $"280: G-24 -- input[type=hidden] keeps its (zero-size) engine box instead of display:none (Chrome none; got {Cs280(ua280View, "hi1", "display")}, box {Box280(ua280View, "hi1").W}x{Box280(ua280View, "hi1").H})");
+    Check(Cs280(ua280View, "a1", "font-style") == "italic" && Cs280(ua280View, "c1", "font-style") == "italic",
+        $"280: address/cite compute italic (Chrome italic; got {Cs280(ua280View, "a1", "font-style")}/{Cs280(ua280View, "c1", "font-style")})");
+    Check(Cs280(ua280View, "b1", "font-size") == "19.2px",
+        $"280: big computes larger=19.2px (Chrome 19.2px; got {Cs280(ua280View, "b1", "font-size")})");
+    Check(Cs280(ua280View, "s1", "font-size") == "13.333333333333334px",
+        $"280: small computes smaller (Chrome 13.3333px -- float serialization differs; got {Cs280(ua280View, "s1", "font-size")})");
+    Check(Cs280(ua280View, "sub1", "vertical-align") == "sub",
+        $"280: sub computes vertical-align sub (Chrome sub; got {Cs280(ua280View, "sub1", "vertical-align")})");
+    Check(Cs280(ua280View, "m1", "background-color") == "yellow" && Cs280(ua280View, "m1", "color") == "black",
+        $"280: mark keeps yellow/black keywords (Chrome rgb(255,255,0)/rgb(0,0,0) -- NCT returns unresolved keywords; got {Cs280(ua280View, "m1", "background-color")}/{Cs280(ua280View, "m1", "color")})");
+    Check(Cs280(ua280View, "ab1", "text-decoration") == "dotted underline",
+        $"280: abbr[title] computes dotted underline (Chrome 'underline dotted' -- token order differs; got {Cs280(ua280View, "ab1", "text-decoration")})");
+    Check(Cs280(ua280View, "nb1", "white-space") == "nowrap",
+        $"280: nobr computes nowrap (Chrome nowrap; got {Cs280(ua280View, "nb1", "white-space")})");
+    Check(Cs280(ua280View, "hr1", "display") == "block" && Cs280(ua280View, "hr1", "border-top-style") == "inset" && Cs280(ua280View, "hr1", "border-top-width") == "1px",
+        $"280: hr base is block/inset/1px (Chrome same; got {Cs280(ua280View, "hr1", "display")}/{Cs280(ua280View, "hr1", "border-top-style")}/{Cs280(ua280View, "hr1", "border-top-width")})");
+    Check(Cs280(ua280View, "hr1", "margin-top") == "0.5em" && Cs280(ua280View, "hr1", "color") == "gray",
+        $"280: hr margins/colors stay unresolved (Chrome 8px/rgb(128,128,128); got {Cs280(ua280View, "hr1", "margin-top")}/{Cs280(ua280View, "hr1", "color")})");
+    Check(Cs280(ua280View, "hr2", "margin-left") == "0" && Cs280(ua280View, "hr2", "margin-right") == "auto",
+        $"280: hr[align=left] hint zeroes the left margin (Chrome 0px/0px -- auto unresolvable; got {Cs280(ua280View, "hr2", "margin-left")}/{Cs280(ua280View, "hr2", "margin-right")})");
+    Check(Cs280(ua280View, "hr3", "border-top-style") == "solid",
+        $"280: hr[color] flips the border solid (Chrome solid; got {Cs280(ua280View, "hr3", "border-top-style")})");
+    Check(Cs280(ua280View, "hr4", "height") == "2px" && Cs280(ua280View, "hr4", "border-top-style") == "inset",
+        $"280: hr[size=4] keeps inset borders with height size-2 (Chrome 2px/inset; got {Cs280(ua280View, "hr4", "height")}/{Cs280(ua280View, "hr4", "border-top-style")})");
+    Check(Cs280(ua280View, "hr5", "border-top-width") == "2px",
+        $"280: hr[size=4][color] border is size/2=2px per spec (Chrome 1px -- SPEC WINS, recorded disagreement; got {Cs280(ua280View, "hr5", "border-top-width")})");
+    Check(Cs280(ua280View, "se1", "display") == "block" && Cs280(ua280View, "sl1", "display") == "contents",
+        $"280: search is block, slot is contents (Chrome same; got {Cs280(ua280View, "se1", "display")}/{Cs280(ua280View, "sl1", "display")})");
+    Check(Cs280(ua280View, "dg1", "display") == "none" && Cs280(ua280View, "dg1", "position") == "absolute",
+        $"280: closed dialog is display:none with absolute position (Chrome none/absolute; got {Cs280(ua280View, "dg1", "display")}/{Cs280(ua280View, "dg1", "position")})");
+    Check(Cs280(ua280View, "dg1", "background-color") == "Canvas",
+        $"280: dialog background transcribes Canvas verbatim (Chrome rgb(255,255,255) -- UNRESOLVABLE system color, recorded; got {Cs280(ua280View, "dg1", "background-color")})");
+    Check(Cs280(ua280View, "sm1", "display") == "list-item" && Cs280(ua280View, "sm1", "list-style-type") == "disclosure-closed",
+        $"280: summary is a closed disclosure marker (Chrome same; got {Cs280(ua280View, "sm1", "display")}/{Cs280(ua280View, "sm1", "list-style-type")})");
+    Check(Cs280(ua280View, "mq1", "display") == "inline-block" && Cs280(ua280View, "mq1", "overflow") == "hidden",
+        $"280: marquee keeps inline-block/hidden (Chrome same; got {Cs280(ua280View, "mq1", "display")}/{Cs280(ua280View, "mq1", "overflow")})");
+    Check(Cs280(ua280View, "mt1", "appearance") == "auto" && Cs280(ua280View, "pr1", "appearance") == "auto",
+        $"280: meter/progress transcribe appearance auto (Chrome auto; got {Cs280(ua280View, "mt1", "appearance")}/{Cs280(ua280View, "pr1", "appearance")})");
+    Check(Cs280(ua280View, "op1", "display") == "block" && Cs280(ua280View, "og1", "display") == "block",
+        $"280: option/optgroup are block (Chrome block; got {Cs280(ua280View, "op1", "display")}/{Cs280(ua280View, "og1", "display")})");
+    Check(Cs280(ua280View, "og1", "font-weight") == "bolder",
+        $"280: optgroup keeps bolder verbatim (Chrome 700 -- serialization differs; got {Cs280(ua280View, "og1", "font-weight")})");
+    Check(Cs280(ua280View, "ta1", "white-space") == "pre-wrap",
+        $"280: textarea is pre-wrap (Chrome pre-wrap; got {Cs280(ua280View, "ta1", "white-space")})");
+    Check(Cs280(ua280View, "in1", "display") == "inline-block" && Cs280(ua280View, "in1", "overflow") == "clip",
+        $"280: text input is inline-block with clipped overflow (Chrome same; got {Cs280(ua280View, "in1", "display")}/{Cs280(ua280View, "in1", "overflow")})");
+    Check(Cs280(ua280View, "in1", "text-align") == "",
+        $"280: input text-align:initial has no bridged computed value (Chrome start -- bridge gap, recorded; got empty)");
+    Check(Cs280(ua280View, "bu1", "display") == "" && Cs280(ua280View, "bu1", "text-align") == "center",
+        $"280: button keeps engine-default display (Chrome inline-block -- G-10 button-layout gap; inline-block collapsed child margins in section 162; got empty) but centers text like Chrome (got {Cs280(ua280View, "bu1", "text-align")})");
+    Check(Cs280(ua280View, "vi1", "object-fit") == "contain",
+        $"280: video is object-fit contain (Chrome contain; got {Cs280(ua280View, "vi1", "object-fit")})");
+    Check(Cs280(ua280View, "fr1", "border-top-width") == "2px" && Cs280(ua280View, "fr1", "border-top-style") == "inset",
+        $"280: iframe keeps its 2px inset border (Chrome same; got {Cs280(ua280View, "fr1", "border-top-width")}/{Cs280(ua280View, "fr1", "border-top-style")})");
+    Check(Cs280(ua280View, "dir1", "direction") == "rtl" && Cs280(ua280View, "tel1", "direction") == "ltr",
+        $"280: dir/bidi direction mapping (Chrome same; got {Cs280(ua280View, "dir1", "direction")}/{Cs280(ua280View, "tel1", "direction")})");
+    Check(Cs280(ua280View, "bdo1", "unicode-bidi") == "isolate-override" && Cs280(ua280View, "bdi1", "unicode-bidi") == "isolate",
+        $"280: bidi isolation mapping (Chrome same; got {Cs280(ua280View, "bdo1", "unicode-bidi")}/{Cs280(ua280View, "bdi1", "unicode-bidi")})");
+    Check(Cs280(ua280View, "thc1", "text-align") == "center",
+        $"280: th centers against an initial parent (Chrome center; got {Cs280(ua280View, "thc1", "text-align")})");
+    Check(Cs280(ua280View, "thc1", "font-weight") == "bold",
+        $"280: th stays bold (Chrome 700 -- serialization differs; got {Cs280(ua280View, "thc1", "font-weight")})");
+    Check(Cs280(ua280View, "tdc1", "vertical-align") == "middle" && Cs280(ua280View, "tr1", "vertical-align") == "middle" && Cs280(ua280View, "th1", "vertical-align") == "middle",
+        $"280: table rows/cells inherit middle (Chrome middle; got {Cs280(ua280View, "tdc1", "vertical-align")}/{Cs280(ua280View, "tr1", "vertical-align")}/{Cs280(ua280View, "th1", "vertical-align")})");
+    Check(Cs280(ua280View, "t1", "border-collapse") == "separate" && Cs280(ua280View, "t1", "box-sizing") == "border-box",
+        $"280: table box model (Chrome same; got {Cs280(ua280View, "t1", "border-collapse")}/{Cs280(ua280View, "t1", "box-sizing")})");
+    Check(Cs280(ua280View, "tdn1", "white-space") == "nowrap",
+        $"280: td[nowrap] hint survives the UA inherit rule (Chrome nowrap; got {Cs280(ua280View, "tdn1", "white-space")})");
+    Check(Cs280(ua280View, "tda1", "text-align") == "right",
+        $"280: td[align=right] hint reads right per spec (Chrome -webkit-right -- SPEC WINS, recorded; got {Cs280(ua280View, "tda1", "text-align")})");
+    Check(Cs280(ua280View, "cap1", "text-align") == "center",
+        $"280: caption centers per spec (Chrome -webkit-center -- SPEC WINS, recorded; got {Cs280(ua280View, "cap1", "text-align")})");
+    Check(Cs280(ua280View, "t2", "margin-left") == "auto" && Cs280(ua280View, "t2", "margin-right") == "auto",
+        $"280: table[align=center] hint centers via auto margins (Chrome 362.5px -- auto unresolvable; got {Cs280(ua280View, "t2", "margin-left")}/{Cs280(ua280View, "t2", "margin-right")})");
+    Check(Near280(Box280(ua280View, "t2").X, 633) && Near280(Box280(ua280View, "t2").W, 14),
+        $"280: the centered table actually centers (NCT box x/w {Box280(ua280View, "t2").X}/{Box280(ua280View, "t2").W}; Chrome centers its wider table too)");
+    Check(Cs280(ua280View, "im1", "margin-left") == "7px" && Cs280(ua280View, "im1", "border-top-width") == "3px" && Cs280(ua280View, "im1", "width") == "10px",
+        $"280: img hspace/border/width hints (Chrome same; got {Cs280(ua280View, "im1", "margin-left")}/{Cs280(ua280View, "im1", "border-top-width")}/{Cs280(ua280View, "im1", "width")})");
+    Check(Cs280(ua280View, "im1", "aspect-ratio") == "auto 10 / 20",
+        $"280: img aspect-ratio from dimensions (Chrome 'auto 10 / 20' -- exact; got {Cs280(ua280View, "im1", "aspect-ratio")})");
+    Check(Near280(Box280(ua280View, "im1").W, 16) && Near280(Box280(ua280View, "im1").H, 26),
+        $"280: the bordered image box is 16x26 (Chrome 16x26; got {Box280(ua280View, "im1").W}/{Box280(ua280View, "im1").H})");
+    Check(Cs280(ua280View, "ol1", "list-style-type") == "lower-alpha" && Cs280(ua280View, "ul1", "list-style-type") == "circle",
+        $"280: list type hints (Chrome same; got {Cs280(ua280View, "ol1", "list-style-type")}/{Cs280(ua280View, "ul1", "list-style-type")})");
+    Check(Cs280(ua280View, "pre1", "white-space") == "pre-wrap",
+        $"280: pre[wrap] hint beats the UA pre rule (Chrome pre-wrap; got {Cs280(ua280View, "pre1", "white-space")})");
+    Check(Cs280(ua280View, "dal1", "text-align") == "right" && Cs280(ua280View, "ce1", "text-align") == "-webkit-center",
+        $"280: div[align=right] reads right (Chrome -webkit-right -- SPEC WINS) and center keeps -webkit-center (Chrome same; got {Cs280(ua280View, "dal1", "text-align")}/{Cs280(ua280View, "ce1", "text-align")})");
+    Check(Cs280(ua280View, "bdtest", "margin-top") == "0px" && Cs280(ua280View, "bdtest", "margin-left") == "5px" && Cs280(ua280View, "bdtest", "color") == "red",
+        $"280: body margin/text hints (Chrome 0px/5px/rgb(255,0,0) -- color keyword raw; got {Cs280(ua280View, "bdtest", "margin-top")}/{Cs280(ua280View, "bdtest", "margin-left")}/{Cs280(ua280View, "bdtest", "color")})");
+    Check(Cs280(ua280View, "sel1", "display") == "",
+        $"280: select display has no computed value (Chrome inline-block -- G-17 display-mode gap, recorded; got empty)");
+    Check(Near280(Box280(ua280View, "hr1").H, 2),
+        $"280: the hr box stands 2px tall (Chrome 2; got {Box280(ua280View, "hr1").H})");
+    Check(Cs280(ua280View, "sz1", "contain") == "size" && Cs280(ua280View, "sz1", "contain-intrinsic-size") == "300px 150px",
+        $"280: img[sizes=auto] containment (Chrome same; got {Cs280(ua280View, "sz1", "contain")}/{Cs280(ua280View, "sz1", "contain-intrinsic-size")})");
+    var pt280Page = """
+        <!DOCTYPE html><html><head><meta charset="utf-8"></head>
+        <body><pre id="out">x</pre><plaintext id="pt1">x</plaintext></body></html>
+        """;
+    using var pt280View = await Load280(pt280Page);
+    Check(Cs280(pt280View, "pt1", "display") == "block" && Cs280(pt280View, "pt1", "white-space") == "pre" && Cs280(pt280View, "pt1", "font-family") == "monospace",
+        $"280: plaintext is block/pre/monospace (Chrome same; got {Cs280(pt280View, "pt1", "display")}/{Cs280(pt280View, "pt1", "white-space")}/{Cs280(pt280View, "pt1", "font-family")})");
+    var quirks280Page = """
+        <html><head><meta charset="utf-8"></head>
+        <body><p id="qp1">first</p><p>second</p><table><tr><td><p id="qp2">cell-first</p><p id="qp3">cell-last</p></td></tr></table></body></html>
+        """;
+    using var quirks280View = await Load280(quirks280Page);
+    Check(Cs280(quirks280View, "qp1", "margin-top") == "1em" && Cs280(quirks280View, "qp1", "margin-bottom") == "1em",
+        $"280: quirks computed margins stay 1em like Chrome's 16px (got {Cs280(quirks280View, "qp1", "margin-top")}/{Cs280(quirks280View, "qp1", "margin-bottom")})");
+    Check(Cs280(quirks280View, "qp2", "margin-top") == "1em" && Cs280(quirks280View, "qp3", "margin-bottom") == "1em",
+        $"280: cell-edge computed margins stay 1em like Chrome's 16px (got {Cs280(quirks280View, "qp2", "margin-top")}/{Cs280(quirks280View, "qp3", "margin-bottom")})");
+    Check(Near280(Box280(quirks280View, "qp2").Y, 95),
+        $"280: G-09 -- the td-first-child margin quirk is NOT implemented: the paragraph keeps its margin (NCT y 95; Chrome 79; got {Box280(quirks280View, "qp2").Y})");
+}
+else Console.WriteLine("280: skipped (native engines unavailable)");
 
 
 
