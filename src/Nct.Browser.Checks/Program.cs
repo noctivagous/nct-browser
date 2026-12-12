@@ -688,6 +688,23 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
             "viewport prefix: " + name + " logs its bail");
         Check(Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').offsetHeight")) == 42,
             "viewport prefix: " + name + " keeps the geometry fence functional");
+        using (var singlePassView = new BrowserPageView(new BrowserSession(new LexborHtmlParser())))
+        {
+            singlePassView.SetViewport(400, 768);
+            await singlePassView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+                "<style>body{margin:0} #top{width:100px;height:40px;border:3px solid}</style>" + markup +
+                "<div id='top'></div>" + blocks + "<div id='bottom' style='height:42px'></div>"));
+            using var bailedSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            using var singleSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            prefixFenceView.Paint(bailedSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            singlePassView.Paint(singleSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            using var bailedImage = bailedSurface.Snapshot();
+            using var singleImage = singleSurface.Snapshot();
+            using var bailedData = bailedImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            using var singleData = singleImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            Check(bailedData.ToArray().SequenceEqual(singleData.ToArray()),
+                "viewport prefix: " + name + " fallback matches a single-pass viewport");
+        }
         prefixFenceView.Evaluate("document.getElementById('prefix-bail').remove()");
         prefixFenceView.Relayout(400, 768);
     }
@@ -20489,7 +20506,15 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     await oView.LoadBytesAsync(Encoding.UTF8.GetBytes(overflowPage));
     oView.Relayout(800, 600);
     using var oSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
-    oView.Paint(oSurface.Canvas, 800);
+    // This fixture asserts live clipping. Snapshot paint intentionally
+    // omits the live-document overflow plan while the engine is busy.
+    var overflowSavedSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
+        BrowserPageView.SnapshotPaintEnabled = false;
+        oView.Paint(oSurface.Canvas, 800);
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = overflowSavedSnapshotPaint; }
     oSurface.Canvas.Flush();
     using var oSnapshot = oSurface.Snapshot();
     using var oBitmap = SkiaSharp.SKBitmap.FromImage(oSnapshot);
@@ -20500,8 +20525,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         return oBitmap.GetPixel((int)(box.X + dx), (int)(box.Y + dy));
     }
     bool ONear(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 10 && Math.Abs(px.Green - g) <= 10 && Math.Abs(px.Blue - b) <= 10;
-    Check(ONear(OPx("ov1", 150, 30), 192, 57, 43) && ONear(OPx("ov1", 350, 50), 255, 255, 255),
-        "274: an overflow-x:auto rail paints inside its card and clips at the right padding edge (investigation (l) arm G2)");
+    var railInside = OPx("ov1", 150, 30);
+    var railOutside = OPx("ov1", 350, 50);
+    Check(ONear(railInside, 192, 57, 43) && ONear(railOutside, 255, 255, 255),
+        $"274: an overflow-x:auto rail paints inside its card and clips at the right padding edge (investigation (l) arm G2; inside={railInside}, outside={railOutside})");
     Check(ONear(OPx("ov2", 50, 30), 40, 116, 166) && ONear(OPx("ov2", 250, 100), 255, 255, 255),
         "274: overflow:hidden clips a tall child at the padding box's bottom edge");
     Check(ONear(OPx("ov4", 2, 2), 255, 255, 255) && ONear(OPx("ov4", 30, 30), 30, 132, 73),
