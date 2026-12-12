@@ -4790,7 +4790,11 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     pmView.PumpScriptTasks();
     Check(await PW("window.__msg.join(',')", "42@https://api.test@true,2@https://api.test@true"), "89: a mismatched targetOrigin drops silently; '/' delivers");
     Check(PProbe("postMessage({}, 'not a url')") == "ERR:SyntaxError", "89: a malformed targetOrigin is a SyntaxError");
-    Check(PProbe("(function(){ var o = {}; o.self = o; postMessage(o, '*'); })()") == "ERR:DataCloneError", "89: cyclic data is a DataCloneError");
+    // Surface 3 SUPERSEDES the JSON subset here (deliberate): cyclic data
+    // now clones with identity instead of throwing DataCloneError.
+    pmView.Evaluate("window.__cyc = null; window.addEventListener('message', e => { if (e.data && e.data.marker === 7) window.__cyc = (e.data.self === e.data) ? 'cyclic-ok' : 'flat'; }); var o = { marker: 7 }; o.self = o; postMessage(o, '*');");
+    pmView.PumpScriptTasks();
+    Check(await PW("window.__cyc", "cyclic-ok"), "89: cyclic data now clones with identity (surface 3 supersedes the JSON-subset DataCloneError)");
     pmView.Dispose();
 }
 else Console.WriteLine("89: skipped (no Lexbor/JSC)");
@@ -21909,12 +21913,15 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(await W289("window.__w = new Worker('/echo-worker.js'); try { window.__w.postMessage('x', { transfer: [{}] }); window.__w289 = 'no-throw'; } catch (e) { window.__w289 = e.name; }") == "DataCloneError",
         "289: a non-empty transfer list fails closed with DataCloneError");
     EndWorker();
-    Check(await W289("window.__w = new Worker('/echo-worker.js'); var o = {}; o.self = o; try { window.__w.postMessage(o); window.__w289 = 'no-throw'; } catch (e) { window.__w289 = e.name; }") == "DataCloneError",
-        "289: an unserializable message fails closed with DataCloneError");
+    // Surface 3 SUPERSEDES the JSON subset here (deliberate): a cyclic
+    // message now clones (and the echo worker answers it) instead of
+    // failing closed with DataCloneError.
+    Check(await W289("window.__w = new Worker('/echo-worker.js'); window.__w.onmessage = function (e) { window.__w289 = e.data; }; window.__w.onerror = function (e) { window.__w289 = 'worker-error:' + e.message; }; var o = {}; o.self = o; try { window.__w.postMessage(o); } catch (e) { window.__w289 = 'threw:' + e.name; }") == "echo:[object Object]",
+        "289: a cyclic message now clones and is delivered (surface 3 supersedes the JSON-subset DataCloneError)");
     EndWorker();
     Check(await W289("window.__w = new Worker('/import-worker.js'); window.__w.onerror = function (e) { window.__w289 = e.message; };") is { } w289imp
-        && w289imp.Contains("importScripts"),
-        "289: importScripts fails closed with an explicit error event");
+        && w289imp.Contains("/x.js"),
+        "289: importScripts resolves through the checked transport (surface 6 closes the old explicit-error row; the refused import's report carries its URL)");
     EndWorker();
     Check(await W289("window.__w = new Worker('/plain-worker.js'); window.__w.onerror = function (e) { window.__w289 = e.type + ':' + e.message; }; window.__w.postMessage('go');", 6000) is { } w289mime
         && w289mime.StartsWith("error:", StringComparison.Ordinal) && w289mime.Contains("MIME"),
@@ -23927,7 +23934,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser service-worker pilot checks passed");
 }
 else Console.WriteLine("300: skipped (no Lexbor/JSC)");
-// ---- 301. IndexedDB 3 (W3C), pinned index.bs f9f83f1: first the
+// ---- 306. IndexedDB 3 (W3C), pinned index.bs f9f83f1: first the
 // storage foundation on its own (key ordering, the SQLite store;
 // unguarded so it runs everywhere SQLite loads), then the script
 // surface (factory, open/versionchange, transactions, records,
@@ -23935,27 +23942,27 @@ else Console.WriteLine("300: skipped (no Lexbor/JSC)");
 // plans/indexeddb-checklist.md; this section pins the behavior.
 if (Winsqlite.IsAvailable)
 {
-    Check(IdbKey.Compare(IdbKey.FromNumber(1), IdbKey.FromNumber(2)) < 0, "301: numbers order numerically");
-    Check(IdbKey.Compare(IdbKey.FromNumber(double.NegativeInfinity), IdbKey.FromDate(0)) < 0, "301: every number orders below every date");
-    Check(IdbKey.Compare(IdbKey.FromString("a"), IdbKey.FromBinary(new byte[] { 0 })) < 0, "301: every string orders below every binary key");
-    Check(IdbKey.Compare(IdbKey.FromArray([]), IdbKey.FromString("z")) > 0, "301: every array orders above every string");
-    Check(IdbKey.Compare(IdbKey.FromNumber(-0.0), IdbKey.FromNumber(0.0)) == 0, "301: -0 and +0 compare equal (one encoding serves both)");
-    Check(IdbKey.Compare(IdbKey.FromString("a"), IdbKey.FromString("aa")) < 0, "301: a string prefix orders first");
-    Check(IdbKey.Compare(IdbKey.FromArray([IdbKey.FromNumber(1)]), IdbKey.FromArray([IdbKey.FromNumber(1), IdbKey.FromNumber(2)])) < 0, "301: an array prefix orders first");
+    Check(IdbKey.Compare(IdbKey.FromNumber(1), IdbKey.FromNumber(2)) < 0, "306: numbers order numerically");
+    Check(IdbKey.Compare(IdbKey.FromNumber(double.NegativeInfinity), IdbKey.FromDate(0)) < 0, "306: every number orders below every date");
+    Check(IdbKey.Compare(IdbKey.FromString("a"), IdbKey.FromBinary(new byte[] { 0 })) < 0, "306: every string orders below every binary key");
+    Check(IdbKey.Compare(IdbKey.FromArray([]), IdbKey.FromString("z")) > 0, "306: every array orders above every string");
+    Check(IdbKey.Compare(IdbKey.FromNumber(-0.0), IdbKey.FromNumber(0.0)) == 0, "306: -0 and +0 compare equal (one encoding serves both)");
+    Check(IdbKey.Compare(IdbKey.FromString("a"), IdbKey.FromString("aa")) < 0, "306: a string prefix orders first");
+    Check(IdbKey.Compare(IdbKey.FromArray([IdbKey.FromNumber(1)]), IdbKey.FromArray([IdbKey.FromNumber(1), IdbKey.FromNumber(2)])) < 0, "306: an array prefix orders first");
     var order301 = new List<IdbKey> { IdbKey.FromString("a"), IdbKey.FromNumber(2), IdbKey.FromDate(1000), IdbKey.FromNumber(double.NegativeInfinity), IdbKey.FromBinary([0x61]), IdbKey.FromArray([]) }
         .OrderBy(k => k, Comparer<IdbKey>.Create(static (a, b) => IdbKey.Compare(a, b))).ToList();
     var blobs301 = order301.Select(IdbKey.ToSortBlob).ToList();
     bool blobsOrdered301 = true;
     for (int i = 1; i < blobs301.Count; i++)
         if (blobs301[i - 1].AsSpan().SequenceCompareTo(blobs301[i].AsSpan()) > 0) blobsOrdered301 = false;
-    Check(blobsOrdered301, "301: the sort blob orders exactly as Compare orders (the layer's key-ordering answer)");
+    Check(blobsOrdered301, "306: the sort blob orders exactly as Compare orders (the layer's key-ordering answer)");
     using (var mem283 = new SqliteIdbStore(":memory:"))
     {
         mem283.CreateDatabase("db1", 1);
         var store283 = mem283.CreateStore("db1", "s", null, false);
         var key283 = IdbKey.FromString("k");
         mem283.PutRecord(store283.Id, IdbKey.ToSortBlob(key283), key283.ToCanonicalJson(), "{}");
-        Check(mem283.CountRange(store283.Id, null, false, null, false) == 1, "301: the memory store round-trips one record");
+        Check(mem283.CountRange(store283.Id, null, false, null, false) == 1, "306: the memory store round-trips one record");
     }
     Console.WriteLine("Browser IndexedDB foundation checks passed");
 }
@@ -23980,11 +23987,11 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         return "timeout";
     }
     Check(B283("(function(){return (typeof indexedDB === 'object' && indexedDB !== null && indexedDB.constructor.name === 'IDBFactory' && indexedDB instanceof IDBFactory && typeof indexedDB.open === 'function' && typeof indexedDB.deleteDatabase === 'function' && typeof indexedDB.databases === 'function' && typeof indexedDB.cmp === 'function')?'yes':'no';})()"),
-        "301: indexedDB is an IDBFactory with open/deleteDatabase/databases/cmp");
+        "306: indexedDB is an IDBFactory with open/deleteDatabase/databases/cmp");
     Check(B283("(function(){return (typeof IDBRequest === 'function' && typeof IDBOpenDBRequest === 'function' && typeof IDBDatabase === 'function' && typeof IDBTransaction === 'function' && typeof IDBObjectStore === 'function' && typeof IDBIndex === 'function' && typeof IDBKeyRange === 'function' && typeof IDBCursor === 'function' && typeof IDBCursorWithValue === 'function' && typeof IDBRecord === 'function')?'yes':'no';})()"),
-        "301: every IDB interface constructor exists");
+        "306: every IDB interface constructor exists");
     Check(B283("(function(){try{IDBRequest(); return 'no';}catch(e){return (e instanceof TypeError && e.message === 'Illegal constructor')?'yes':'no';}})()"),
-        "301: IDB constructors throw Illegal constructor");
+        "306: IDB constructors throw Illegal constructor");
     view283.Evaluate("""
         window.__log283 = [];
         (function(){
@@ -24002,7 +24009,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         })();
         """);
     Check(await Wait283("window.__log283.join('|').indexOf('ok:') >= 0 ? window.__log283.join('|') : 'pending'") == "up:0->1:true:true|stores:1:items|ok:1:done:true",
-        "301: open(1) fires upgradeneeded (0->1) then success; the store and unique index are created in upgrade");
+        "306: open(1) fires upgradeneeded (0->1) then success; the store and unique index are created in upgrade");
     view283.Evaluate("""
         window.__logB = [];
         function reqDoneB(rq, tag, fmt) {
@@ -24036,7 +24043,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runB();
         """);
     Check(await Wait283("window.__logB.indexOf('done') >= 0 ? window.__logB.join('|') : 'pending'", 200) == "put1:ok:1|get1:ok:a:1|addDup:err:ConstraintError|addAuto:ok:2|count:ok:2|getAll:ok:2:a,auto|del:ok:undefined|getGone:ok:undefined|badKey:err:DataError|putBack:ok:1|getAllKeys:ok:1,2|getKey:ok:2|done",
-        "301: records: put/get/add/duplicate-ConstraintError/autoIncrement/count/getAll/delete/get-missing-undefined/bad-key-DataError/getAllKeys/getKey");
+        "306: records: put/get/add/duplicate-ConstraintError/autoIncrement/count/getAll/delete/get-missing-undefined/bad-key-DataError/getAllKeys/getKey");
     view283.Evaluate("""
         window.__logC = [];
         function reqDoneC(rq, tag, fmt) {
@@ -24099,7 +24106,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runC();
         """);
     Check(await Wait283("window.__logC.indexOf('done') >= 0 ? window.__logC.join('|') : 'pending'", 200) == "p1:ok:1|p2:ok:2|pDup:err:ConstraintError|ixGet:ok:2|ixMiss:ok:undefined|meGetAll:ok:1,2|meCount:ok:2|cursor:ok:1=a,2=b|cu:ok:done|afterUpd:ok:a2|done",
-        "301: indexes and cursors: unique-enforcement, index get/miss, multiEntry getAll/count, store cursor walk, cursor update");
+        "306: indexes and cursors: unique-enforcement, index get/miss, multiEntry getAll/count, store cursor walk, cursor update");
     view283.Evaluate("""
         window.__logD = [];
         function reqDoneD(rq, tag, fmt) {
@@ -24146,7 +24153,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runD();
         """);
     Check(await Wait283("window.__logD.indexOf('done') >= 0 ? window.__logD.join('|') : 'pending'", 200) == "w0:ok:1|w1:ok:2|w2:ok:3|w3:ok:a|w4:ok:1,2|w5:ok:isdate|bound:ok:2|boundOpen:ok:0|lower:ok:5|upperOpen:ok:1|only:ok:1:s|all:ok:6|countR:ok:3|cmp1:-1|cmp2:1|cmp3:0|cmp4:1|cmp5:1|cmp6:-1|cmpBad:DataError|rangeBad:DataError|rangeInv:DataError|nanKey:DataError|holeKey:DataError|roWrite:ReadOnlyError|noStore:NotFoundError|done",
-        "301: key ranges and comparison: bound/open/lower/upper/only/getAll/count, cross-type cmp order, invalid key/range/readonly/missing-store errors");
+        "306: key ranges and comparison: bound/open/lower/upper/only/getAll/count, cross-type cmp order, invalid key/range/readonly/missing-store errors");
     view283.Evaluate("""
         window.__logE = [];
         window.__runE = async function(){
@@ -24205,7 +24212,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runE();
         """);
     Check(await Wait283("window.__logE.indexOf('done') >= 0 ? window.__logE.join('|') : 'pending'", 200) == "v1:1|ev:vc:1->2,up:1->2|v2:2|dbs:dbE@2|aborted:undefined|committed:cc|afterDel:0|done",
-        "301: lifecycle: versionchange-then-upgrade with sync close (no blocked), databases(), abort rolls back, explicit commit, deleteDatabase");
+        "306: lifecycle: versionchange-then-upgrade with sync close (no blocked), databases(), abort rolls back, explicit commit, deleteDatabase");
     view283.Evaluate("""
         window.__logF = [];
         function reqDoneF(rq, tag, fmt) {
@@ -24273,7 +24280,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runF();
         """);
     Check(await Wait283("window.__logF.indexOf('done') >= 0 ? window.__logF.join('|') : 'pending'", 240) == "w_d:ok:stored|w_n0:ok:stored|w_inf:ok:stored|w_ninf:ok:stored|w_u:ok:stored|w_nul:ok:stored|w_nest:ok:stored|w_buf:ok:stored|w_view:ok:stored|w_dv:ok:stored|w_bi:ok:stored|w_re:ok:stored|w_blob:ok:stored|r_d:ok:true:123456789|r_n0:ok:true:true|r_inf:ok:true|r_ninf:ok:true|r_u:ok:undefined|r_nul:ok:null|r_nest:ok:{\"a\":[1,{\"b\":\"x\"}],\"c\":{\"d\":true}}|r_buf:ok:1,2,250|r_view:ok:true:1000,2000|r_dv:ok:true:9,8|r_bi:ok:bigint:10|r_re:ok:true:ab+c:gi|r_blob:ok:blob:true:5:text/plain|fn:DataCloneError|sym:DataCloneError|recs:ok:1:true:d:true|kc:ok:bi:bi,blob:blob,buf:buf,d:d,dv:dv,inf:inf,n0:n0,nest:nest,ninf:ninf,nul:nul,re:re,u:u,view:view|done",
-        "301: structured clone: Date/-0/Infinity/undefined/null/nested/buffers/views/BigInt/RegExp/Blob round-trip, function+symbol DataCloneError, IDBRecord shape, key cursor order");
+        "306: structured clone: Date/-0/Infinity/undefined/null/nested/buffers/views/BigInt/RegExp/Blob round-trip, function+symbol DataCloneError, IDBRecord shape, key cursor order");
     view283.Evaluate("""
         window.__logG = [];
         window.__runG = async function(){
@@ -24368,7 +24375,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runG();
         """);
     Check(await Wait283("window.__logG.indexOf('done') >= 0 ? window.__logG.join('|') : 'pending'", 240) == "fwd:ok:1,2,3,4|rev:ok:4,3,2,1|adv:ok:3|ck:ok:3|cdel:ok:done|gone:ok:undefined|del:ok:vc,blocked|stale:InvalidStateError|abortDone:InvalidStateError|commitDone:TransactionInactiveError|mode:TypeError|late:InvalidStateError|done",
-        "301: cursor movement and errors: forward/reverse walk, advance, continue(key), cursor delete, delete-blocked with open connection, finished-tx/abort/commit/mode/schema errors");
+        "306: cursor movement and errors: forward/reverse walk, advance, continue(key), cursor delete, delete-blocked with open connection, finished-tx/abort/commit/mode/schema errors");
     view283.Evaluate("""
         window.__logH = [];
         function reqDoneH(rq, tag, fmt) {
@@ -24428,7 +24435,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runH();
         """);
     Check(await Wait283("window.__logH.indexOf('done') >= 0 ? window.__logH.join('|') : 'pending'", 240) == "stores:s|indexes:byName|kp:id:false|ixkp:name:false:false|dupIx:ConstraintError|badKp:SyntaxError|delMiss:NotFoundError|afterDel:|dupStore:ConstraintError|delStoreMiss:NotFoundError|finalStores:s|ixAll:ok:1,2,3|limit:ok:2|ixRecs:ok:1=a,2=b,3=c|ixKeys:ok:1,2,3|ixcur:ok:3:c,2:b,1:a|dir:TypeError|done",
-        "301: schema surface: store/index names, keyPath flags, dup/bad-keypath/missing schema errors, index delete/recreate, index reads incl. records and reverse index cursor, getAll limit, bad direction");
+        "306: schema surface: store/index names, keyPath flags, dup/bad-keypath/missing schema errors, index delete/recreate, index reads incl. records and reverse index cursor, getAll limit, bad direction");
     view283.Evaluate("""
         window.__logI = [];
         window.__runI = async function(){
@@ -24478,7 +24485,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runI();
         """);
     Check(await Wait283("window.__logI.indexOf('done') >= 0 ? window.__logI.join('|') : 'pending'", 240) == "inc1:true|inc2:false|inc3:false|inc4:true|incBad:DataError|v:2|low:VersionError|zero:TypeError|cpk:ok:1,2,3|done",
-        "301: key range includes, lower-version VersionError, version-0 sync TypeError, continuePrimaryKey over duplicate index keys");
+        "306: key range includes, lower-version VersionError, version-0 sync TypeError, continuePrimaryKey over duplicate index keys");
     view283.Evaluate("""
         window.__logJ = [];
         function reqDoneJ(rq, tag, fmt) {
@@ -24539,10 +24546,817 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         window.__runJ();
         """);
     Check(await Wait283("window.__logJ.indexOf('done') >= 0 ? window.__logJ.join('|') : 'pending'", 240) == "ixKeys:ok:2,1,3,4,5|ixGetKey:ok:1|ixGet:ok:1|meKeys:ok:3,3,2,1,1,3|symPut:ok:6|symGet:ok:id,v|mut:ok:1,2,3,4,5,6,7|kc:val:undefined|done",
-        "301: Chrome-158 deltas: index getAllKeys/getKey yield primary keys, multiEntry scalar/nested/invalid leniency, symbol-keyed props dropped, concurrent-add cursor visit, key-cursor value undefined");
+        "306: Chrome-158 deltas: index getAllKeys/getKey yield primary keys, multiEntry scalar/nested/invalid leniency, symbol-keyed props dropped, concurrent-add cursor visit, key-cursor value undefined");
     Console.WriteLine("Browser IndexedDB smoke checks passed");
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - IndexedDB script checks not run");
+
+
+// A fetch event's Request must remain usable as input to worker fetch.
+// Exercise the subresource and first-navigation paths independently of
+// the worker's registration page after navigation has disposed it.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var directServer = new MiniHttpServer(path => path switch
+    {
+        "/direct-sw.js" => (200, "Content-Type: application/javascript", "onfetch = function(e) { if (e.request.url.indexOf('/direct/resource') >= 0 && (e.request.mode !== 'same-origin' || e.request.headers.get('x-probe') !== 'preserved')) e.respondWith(new Response('bad-request')); else if (e.request.url.indexOf('/direct/') >= 0) e.respondWith(fetch(e.request)); };"),
+        "/direct/resource" => (200, "Content-Type: text/plain", "direct-resource"),
+        "/direct/navigation" => (200, "Content-Type: text/html", "<title>direct-navigation</title>"),
+        _ => (200, "Content-Type: text/html", "<title>registration</title>"),
+    });
+    var directFetcher = new PageFetcher();
+    using var directView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), directFetcher), directFetcher, networkGrant);
+    var directBase = $"http://127.0.0.1:{directServer.Port}";
+    await directView.NavigateAsync(new Uri(directBase + "/direct/start"));
+    directView.Evaluate("window.__direct = 'pending'; navigator.serviceWorker.register('/direct-sw.js', {scope:'/direct/'}).then(function() { return fetch('/direct/resource', {headers: {'X-Probe': 'preserved'}}); }).then(function(r) { return r.text(); }).then(function(t) { window.__direct = t; }, function(e) { window.__direct = 'error:' + e.name; });");
+    for (var i = 0; i < 480 && (directView.Evaluate("window.__direct") as string) == "pending"; i++)
+    {
+        directView.PumpScriptTasks();
+        await Task.Delay(25);
+    }
+    Check((directView.Evaluate("window.__direct") as string) == "direct-resource" && directServer.Requests.Any(r => r.Path == "/direct/resource" && r.Headers.TryGetValue("X-Probe", out var value) && value == "preserved"),
+        "300: fetch(event.request) preserves the subresource URL, mode and header");
+    await directView.NavigateAsync(new Uri(directBase + "/direct/navigation"));
+    Check((directView.Evaluate("document.title") as string) == "direct-navigation" && directServer.Requests.Any(r => r.Path == "/direct/navigation"),
+        "300: fetch(event.request) forwards a navigation to its original URL");
+}
+
+
+// ---- 301. Cache Storage: realm Cache/CacheStorage (window + service
+// worker) over a host origin-scoped in-memory store, with the spec's
+// match semantics (ignoreSearch/ignoreMethod/ignoreVary, Vary rules)
+// and add/addAll riding the checked transport. Page-direct pins drive
+// window caches; worker-mediated pins synthesise through a fetch handler
+// (the SW global has no postMessage); the shared-map and end-to-end pins
+// prove one name-to-cache map across realms that outlives the realm.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var c287V2 = false;
+    const string c287SwV1 = "var c287v = 1; addEventListener('install', function (e) { e.waitUntil(caches.open('install-cache').then(function (c) { return c.put('/c/data', new Response('<title>cached</title><p>cached-body</p>', { headers: { 'content-type': 'text/html' } })); })); }); onfetch = function (e) { if (e.request.url.indexOf('/c/double') >= 0) { e.respondWith(caches.match('/c/data').then(function (r) { return r.text().then(function (t1) { return caches.match('/c/data').then(function (r2) { return r2.text().then(function (t2) { return new Response(t1 + '|' + t2); }); }); }); })); } else { caches.match(e.request).then(function (r) { if (r) e.respondWith(r); }); } };";
+    const string c287SwV2 = "var c287v = 2; /* byte-changed update: no install work, cache must persist */ onfetch = function (e) { if (e.request.url.indexOf('/c/double') >= 0) { e.respondWith(caches.match('/c/data').then(function (r) { return r.text().then(function (t1) { return caches.match('/c/data').then(function (r2) { return r2.text().then(function (t2) { return new Response(t1 + '|' + t2); }); }); }); })); } else { caches.match(e.request).then(function (r) { if (r) e.respondWith(r); }); } };";
+    using var c287 = new MiniHttpServer(path =>
+    {
+        if (path == "/c-sw.js") return (200, "Content-Type: application/javascript", c287V2 ? c287SwV2 : c287SwV1);
+        return path switch
+        {
+            "/shape-sw.js" => (200, "Content-Type: application/javascript",
+                "var shapeCache = null; caches.open('shape-cache').then(function (c) { shapeCache = c; }); onfetch = function (e) { var f = ['open','has','delete','keys','match'].map(function (k) { return typeof caches[k]; }).join(','); e.respondWith(new Response(f + '|' + (typeof Cache !== 'undefined') + '|' + (typeof CacheStorage !== 'undefined') + '|' + (shapeCache instanceof Cache) + '|' + (caches instanceof CacheStorage))); };"),
+            "/c/upstream.txt" => (200, "Content-Type: text/plain", "upstream-body"),
+            "/c/404" => (404, "Content-Type: text/plain", "nope"),
+            "/c/star" => (200, "Content-Type: text/plain\r\nVary: *", "star-body"),
+            "/c/206" => (206, "Content-Type: text/plain", "partial"),
+            "/c/vary.txt" => (200, "Content-Type: text/plain", "vary-body"),
+            "/c/data" => (200, "Content-Type: text/plain", "network-data"),
+            "/c/other" => (200, "Content-Type: text/html", "<title>other</title><p>other</p>"),
+            "/o/other" => (200, "Content-Type: text/html", "<title>other</title><p>other</p>"),
+            "/c/app" => (200, "Content-Type: text/html", "<title>c287</title><p>c287</p>"),
+            _ => (200, "Content-Type: text/plain", "default-body"),
+        };
+    });
+    var c287Fetcher = new PageFetcher();
+    using var c287View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), c287Fetcher), c287Fetcher, networkGrant);
+    await c287View.NavigateAsync(new Uri($"http://127.0.0.1:{c287.Port}/c/app"));
+    string CBase() => $"http://127.0.0.1:{c287.Port}";
+    async Task<string?> C287(string script, int budgetMs = 15000)
+    {
+        c287View.Evaluate("window.__c287 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            c287View.PumpScriptTasks();
+            if (c287View.Evaluate("window.__c287") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check(await C287("var f = ['open','has','delete','keys','match'].map(function (k) { return typeof caches[k]; }).join(','); window.__c287 = (typeof caches !== 'undefined' ? f : 'no-caches');") == "function,function,function,function,function",
+        "301: window caches exposes open/has/delete/keys/match (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.open('ctor-probe').then(function (c) { window.__c287 = (typeof Cache !== 'undefined') + '|' + (typeof CacheStorage !== 'undefined') + '|' + (c instanceof Cache) + '|' + (caches instanceof CacheStorage); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "true|true|true|true",
+        "301: Cache and CacheStorage constructors are present — open mints Cache instances and caches is the Storage instance, like the tree's Request/Response constructors (ctor objects report typeof object on this build, Checks section 83; saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("try { new Cache(); window.__c287 = 'no-throw'; } catch (e) { window.__c287 = e.name; }") == "TypeError",
+        "301: direct Cache construction throws TypeError");
+    Check(await C287("try { new CacheStorage(); window.__c287 = 'no-throw'; } catch (e) { window.__c287 = e.name; }") == "TypeError",
+        "301: direct CacheStorage construction throws TypeError");
+    Check(await C287("navigator.serviceWorker.register('/shape-sw.js', { scope: '/shape/' }).then(function () { window.__c287 = 'reg-ok'; }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "reg-ok",
+        "301: the shape-probe worker registers (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("fetch('/shape/probe').then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "function,function,function,function,function|true|true|true|true",
+        "301: SW-global caches exposes the same five functions with present Cache/CacheStorage constructors and instanceof wrappers (synthesised through the fetch handler; saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.open('ord-a').then(function () { return caches.open('ord-b'); }).then(function () { return caches.keys(); }).then(function (k) { window.__c287 = k.slice(-2).join(','); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "ord-a,ord-b",
+        "301: storage keys list in creation order (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.has('ord-a').then(function (h) { window.__c287 = h ? 'has-true' : 'has-false'; }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "has-true",
+        "301: has answers true for a known cache");
+    Check(await C287("caches.has('ord-nope').then(function (h) { window.__c287 = h ? 'has-true' : 'has-false'; }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "has-false",
+        "301: has answers false for an unknown cache");
+    Check(await C287("var c4x, c4y; caches.open('shared-4').then(function (c) { c4x = c; return caches.open('shared-4'); }).then(function (c) { c4y = c; return c4x.put('/c/s4', new Response('shared-body')); }).then(function () { return c4y.match('/c/s4'); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "shared-body",
+        "301: open is idempotent — two wrappers share one list (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("navigator.serviceWorker.register('/c-sw.js', { scope: '/c/' }).then(function () { window.__c287 = 'reg-ok'; }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "reg-ok",
+        "301: the cache worker registers (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.match('/c/data').then(function (r) { return r ? r.text() : 'none'; }).then(function (t) { window.__c287 = (t.indexOf('cached-body') >= 0) ? 'shared-ok' : t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "shared-ok",
+        "301: the worker's install-time put is readable from window caches — one name-to-cache map across realms (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("var rc; caches.open('rt-6').then(function (c) { rc = c; return c.put('/c/rt', new Response('rt-body')); }).then(function () { return rc.match('/c/rt'); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "rt-body",
+        "301: put + match round trip by string URL (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("var rc; caches.open('rt-6').then(function (c) { rc = c; return c.put(new Request('/c/rt2'), new Response('rt2-body')); }).then(function () { return rc.match(new Request('/c/rt2')); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "rt2-body",
+        "301: put + match round trip by Request (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.open('rt-6').then(function (c) { return c.match('/c/missing'); }).then(function (r) { window.__c287 = String(r); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "undefined",
+        "301: match misses resolve undefined");
+    Check(await C287("var mc; caches.open('m-7').then(function (c) { mc = c; return c.put('/c/m1', new Response('one')); }).then(function () { return mc.put('/c/m2', new Response('two')); }).then(function () { return mc.put('/c/m3', new Response('three')); }).then(function () { return mc.matchAll(); }).then(function (rs) { var out = []; var p = Promise.resolve(); rs.forEach(function (r) { p = p.then(function () { return r.text().then(function (t) { out.push(t); }); }); }); return p.then(function () { window.__c287 = out.join('|'); }); }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "one|two|three",
+        "301: matchAll without a request returns every response in insertion order (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.open('m-7').then(function (c) { return c.matchAll('/c/m2'); }).then(function (rs) { window.__c287 = String(rs.length); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "1",
+        "301: matchAll with a request filters to hits");
+    Check(await C287("var sc; caches.open('s-8').then(function (c) { sc = c; return c.put('/c/item', new Response('item-body')); }).then(function () { return sc.match('/c/item?x=1'); }).then(function (r) { window.__c287 = String(r); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "undefined",
+        "301: match without ignoreSearch misses on a query difference");
+    Check(await C287("caches.open('s-8').then(function (c) { return c.match('/c/item?x=1', { ignoreSearch: true }); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "item-body",
+        "301: match with ignoreSearch hits across the query (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("var sc; caches.open('m-9').then(function (c) { sc = c; return c.put('/c/m9', new Response('m9-body')); }).then(function () { return sc.put(new Request('/c/m9post', { method: 'POST' }), new Response('x')); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: put with a non-GET request rejects TypeError");
+    Check(await C287("caches.open('m-9').then(function (c) { return c.match(new Request('/c/m9', { method: 'POST' })); }).then(function (r) { window.__c287 = String(r); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "undefined",
+        "301: a POST-constructed query matches nothing without ignoreMethod");
+    Check(await C287("caches.open('m-9').then(function (c) { return c.match(new Request('/c/m9', { method: 'POST' }), { ignoreMethod: true }); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "m9-body",
+        "301: the same POST query hits with ignoreMethod (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("var dc; caches.open('m-9').then(function (c) { dc = c; return c.delete(new Request('/c/m9', { method: 'POST' })); }).then(function (d) { window.__c287 = String(d); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "false",
+        "301: delete with a POST query answers false without ignoreMethod");
+    Check(await C287("caches.open('m-9').then(function (c) { return c.delete(new Request('/c/m9', { method: 'POST' }), { ignoreMethod: true }); }).then(function (d) { window.__c287 = String(d); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "true",
+        "301: delete with a POST query answers true with ignoreMethod");
+    Check(await C287("var vc; caches.open('v-10').then(function (c) { vc = c; return c.put(new Request('/c/vary', { headers: { 'Accept-Language': 'en' } }), new Response('vary-body', { headers: { 'Vary': 'Accept-Language' } })); }).then(function () { return vc.match(new Request('/c/vary', { headers: { 'Accept-Language': 'en' } })); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "vary-body",
+        "301: Vary named-field hit — same header value matches (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.open('v-10').then(function (c) { return c.match(new Request('/c/vary', { headers: { 'Accept-Language': 'fr' } })); }).then(function (r) { window.__c287 = String(r); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "undefined",
+        "301: Vary named-field mismatch — a different header value misses");
+    Check(await C287("caches.open('v-10').then(function (c) { return c.match(new Request('/c/vary', { headers: { 'Accept-Language': 'fr' } }), { ignoreVary: true }); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "vary-body",
+        "301: the Vary mismatch hits with ignoreVary (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("var sc; caches.open('s-11').then(function (c) { sc = c; return sc.put('/c/s11', new Response('x', { headers: { 'Vary': '*' } })); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: put with Vary:* rejects TypeError");
+    Check(await C287("caches.open('s-11').then(function (c) { return c.put('/c/s11b', new Response('x', { headers: { 'Vary': 'Accept-Language, *' } })); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: put with a multi-value Vary containing * rejects TypeError");
+    Check(await C287("var ac; caches.open('a-12').then(function (c) { ac = c; return c.add('/c/upstream.txt'); }).then(function () { return ac.match('/c/upstream.txt'); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "upstream-body",
+        "301: add fetches through the transport and stores the bytes (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(c287.Requests.Any(r => r.Path == "/c/upstream.txt" && r.Method == "GET"),
+        "301: the add above rode the checked transport (a GET for /c/upstream.txt reached the stub)");
+    Check(await C287("caches.open('a-12').then(function (c) { return c.add('/c/404'); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: add of a 404 URL rejects TypeError (transport supremacy — the refusal is not cached)");
+    var c287UpstreamBefore = c287.Requests.Count(r => r.Path == "/c/upstream.txt");
+    Check(await C287("caches.open('a-12').then(function (c) { return c.add(new Request('/c/upstream.txt', { method: 'POST' })); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: add with a non-GET Request rejects TypeError");
+    Check(c287.Requests.Count(r => r.Path == "/c/upstream.txt") == c287UpstreamBefore,
+        "301: the refused add above attempted no fetch (stub count unchanged)");
+    Check(await C287("var tc; caches.open('t-13').then(function (c) { tc = c; return c.addAll(['/c/upstream.txt', '/c/404']); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: addAll with one good and one 404 URL rejects");
+    Check(await C287("caches.open('t-13').then(function (c) { return c.match('/c/upstream.txt'); }).then(function (r) { window.__c287 = String(r); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "undefined",
+        "301: addAll atomicity — the good URL was stored nowhere");
+    Check(await C287("caches.open('t-14').then(function (c) { return c.addAll(['/c/upstream.txt', '/c/star']); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: addAll with a Vary:* response rejects");
+    Check(await C287("caches.open('t-14').then(function (c) { return c.match('/c/upstream.txt'); }).then(function (r) { window.__c287 = String(r); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "undefined",
+        "301: the Vary:* addAll stored nothing");
+    Check(await C287("caches.open('t-14').then(function (c) { return c.addAll(['/c/206']); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: addAll with a 206 response rejects");
+    Check(await C287("var pc; caches.open('p-16').then(function (c) { pc = c; return pc.put(new Request('/c/p16', { method: 'POST' }), new Response('x')); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: put with a POST Request rejects TypeError");
+    Check(await C287("caches.open('p-16').then(function (c) { return c.put('ftp://example.test/x', new Response('x')); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: put with a non-http(s) URL rejects TypeError");
+    Check(await C287("caches.open('p-16').then(function (c) { return c.add('data:text/plain,hi'); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: add with a data: URL rejects TypeError");
+    Check(await C287("caches.open('p-16').then(function (c) { return c.put('/c/p16', new Response('x', { status: 206 })); }).then(function () { window.__c287 = 'no-throw'; }, function (e) { window.__c287 = e.name; });") == "TypeError",
+        "301: put with a 206 Response rejects TypeError at the cache layer (the subset constructor accepts 206; the cache does not)");
+    Check(await C287("var ec; caches.open('e-17').then(function (c) { ec = c; return c.put('/c/e17', new Response('e')); }).then(function () { return ec.delete('/c/e17'); }).then(function (d) { window.__c287 = String(d); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "true",
+        "301: delete answers true for a stored entry");
+    Check(await C287("caches.open('e-17').then(function (c) { return c.delete('/c/e17'); }).then(function (d) { window.__c287 = String(d); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "false",
+        "301: delete answers false on repeat");
+    Check(await C287("caches.delete('zz-unknown-17').then(function (d) { window.__c287 = String(d); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "false",
+        "301: CacheStorage.delete answers false for an unknown name");
+    Check(await C287("caches.open('gone-17').then(function () { return caches.delete('gone-17'); }).then(function (d) { return caches.has('gone-17').then(function (h) { window.__c287 = String(d) + ':' + String(h); }); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "true:false",
+        "301: CacheStorage.delete answers true for a known name and has is false after");
+    Check(await C287("var fc; caches.open('f-18').then(function (c) { fc = c; return c.put('/c/f18', new Response('fresh-bytes')); }).then(function () { return fc.match('/c/f18'); }).then(function (r) { return r.text().then(function (t1) { return fc.match('/c/f18').then(function (r2) { return r2.text().then(function (t2) { window.__c287 = t1 + '|' + t2; }); }); }); }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "fresh-bytes|fresh-bytes",
+        "301: fresh-Response-on-match — consuming one match body leaves the next match whole (page-direct; saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    const string c287CachedHtml = "<title>cached</title><p>cached-body</p>";
+    Check(await C287("fetch('/c/double').then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == c287CachedHtml + "|" + c287CachedHtml,
+        "301: fresh-Response-on-match through the worker realm — the handler consumes one match and serves the next (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("var kc; caches.open('k-19').then(function (c) { kc = c; return c.put('/c/k1', new Response('a')); }).then(function () { return kc.put('/c/k2?a=1', new Response('b')); }).then(function () { return kc.put(new Request('/c/k3', { method: 'POST' }).url, new Response('c')); }).then(function () { return kc.keys(); }).then(function (rs) { window.__c287 = rs.map(function (r) { return r.url; }).join(','); }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == CBase() + "/c/k1," + CBase() + "/c/k2?a=1," + CBase() + "/c/k3",
+        "301: keys returns request snapshots in insertion order (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.open('k-19').then(function (c) { return c.keys('/c/k2?a=1'); }).then(function (rs) { window.__c287 = String(rs.length); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "1",
+        "301: keys with a request filters to exact hits");
+    Check(await C287("caches.open('k-19').then(function (c) { return c.keys('/c/k2', { ignoreSearch: true }); }).then(function (rs) { window.__c287 = String(rs.length); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "1",
+        "301: keys with a query-only difference filters to hits under ignoreSearch");
+    Check(await C287("caches.open('k-19').then(function (c) { return c.keys(new Request('/c/k1', { method: 'POST' })); }).then(function (rs) { window.__c287 = String(rs.length); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "0",
+        "301: keys with a non-GET query answers []");
+    Check(await C287("caches.open('k-19').then(function (c) { return c.keys(new Request('/c/k1', { method: 'POST' }), { ignoreMethod: true }); }).then(function (rs) { window.__c287 = String(rs.length); }, function (e) { window.__c287 = 'rejected:' + e.name; });") == "1",
+        "301: keys with a non-GET query and ignoreMethod answers the URL hit");
+    Check(await C287("var xa, xb; caches.open('x-a').then(function (c) { xa = c; return caches.open('x-b'); }).then(function (c) { xb = c; return xa.put('/c/x', new Response('A-body')); }).then(function () { return xb.put('/c/x', new Response('B-body')); }).then(function () { return caches.match('/c/x'); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "A-body",
+        "301: cross-cache match honours creation order — the first cache wins (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.open('cn-2').then(function (c) { return c.put('/c/x', new Response('CN2-body')); }).then(function () { return caches.match('/c/x', { cacheName: 'cn-2' }); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "CN2-body",
+        "301: CacheStorage.match with cacheName targets that cache (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("caches.delete('x-a').then(function () { return caches.match('/c/x'); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "B-body",
+        "301: after deleting the first cache the next cache answers (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    Check(await C287("var dw; caches.open('det-22').then(function (c) { dw = c; return c.put('/c/dw', new Response('detached')); }).then(function () { return caches.delete('det-22'); }).then(function () { return dw.match('/c/dw'); }).then(function (r) { return r.text(); }).then(function (t) { window.__c287 = t; }, function (e) { window.__c287 = 'rejected:' + (e && e.name); });") == "detached",
+        "301: detached wrappers keep working after CacheStorage.delete (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    await c287View.NavigateAsync(new Uri(CBase() + "/c/data"));
+    Check(c287View.Evaluate("document.title") as string == "cached",
+        "301: end-to-end — install-time cache entry serves the navigation (title: " + (c287View.Evaluate("document.title") as string ?? "none") + ")");
+    await c287View.NavigateAsync(new Uri(CBase() + "/o/other"));
+    Check(c287View.Evaluate("document.title") as string == "other",
+        "301: end-to-end — an uncached navigation falls through to the network (title: " + (c287View.Evaluate("document.title") as string ?? "none") + ")");
+    await c287View.NavigateAsync(new Uri(CBase() + "/c/other"));
+    Check(c287View.Evaluate("document.title") as string == "other",
+        "301: end-to-end — an uncached in-scope navigation falls through the silent handler to the network (title: " + (c287View.Evaluate("document.title") as string ?? "none") + ")");
+    await c287View.NavigateAsync(new Uri(CBase() + "/c/app"));
+    c287V2 = true;
+    Check(await C287("navigator.serviceWorker.getRegistration('/c/').then(function (r) { return r.update().then(function () { window.__c287 = 'updated'; }, function (e) { window.__c287 = 'update-rejected:' + e.name; }); }, function (e) { window.__c287 = 'no-reg:' + e.name; });") == "updated",
+        "301: the byte-changed update reinstalls (saw: " + (c287View.Evaluate("window.__c287") as string ?? "none") + ")");
+    await c287View.NavigateAsync(new Uri(CBase() + "/c/data"));
+    Check(c287View.Evaluate("document.title") as string == "cached",
+        "301: the update keeps serving the cache — the store outlives the realm (title: " + (c287View.Evaluate("document.title") as string ?? "none") + ")");
+    Console.WriteLine("Browser Cache Storage checks passed");
+}
+else Console.WriteLine("301: skipped (no Lexbor/JSC)");
+
+// ---- 302. Service-worker lifecycle remainders: the waiting phase,
+// skipWaiting, async waitUntil capture, and clients.matchAll/get. The
+// waiting worker is reached through a worker-side timer (the only
+// channel into a waiting realm — the SW global has no postMessage):
+// v2 self-skips 8s after its evaluation, so the waiting pins run first
+// and the activation pins poll after. Navigations stay out of scope or
+// unintercepted (the navigation-kill base property in
+// stop-report-cache-build.md still holds).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var wV2 = false;
+    var wcV2 = false;
+    const string wSkipTimer = "setTimeout(function () { try { skipWaiting().then(function (v) { self.__skipret = (v === undefined) ? 'undef' : 'other'; }, function (err) { self.__skipret = 'rejected:' + err.name; }); } catch (err) { self.__skipret = 'threw:' + err.name; } }, 8000);";
+    const string wFetchRoutes = "onfetch = function (e) { var u = e.request.url;"
+        + " if (u.indexOf('/w/waiting-rec') >= 0) { e.respondWith(new Response((self.__wrec || 'pending') + ';skipret=' + (self.__skipret || 'pending'))); return; }"
+        + " if (u.indexOf('/w/shape') >= 0) { e.respondWith(new Response('shape:' + (typeof skipWaiting) + ':' + (typeof clients.claim) + ':' + (typeof clients.matchAll) + ':' + (typeof clients.get))); return; }"
+        + " if (u.indexOf('/w/skip') >= 0) { var r = skipWaiting(); e.respondWith(Promise.resolve(r).then(function (v) { return new Response('skip:' + (v === undefined ? 'undef' : typeof v)); })); return; }"
+        + " if (u.indexOf('/w/data') >= 0) { e.respondWith(new Response('w:' + wv)); return; }"
+        + " if (u.indexOf('/w/clients-u') >= 0) { e.respondWith(clients.matchAll({ includeUncontrolled: true }).then(function (cs) { return new Response(cs.length + ':' + (cs[0] ? cs[0].id + '|' + cs[0].url + '|' + cs[0].type : 'none')); })); return; }"
+        + " if (u.indexOf('/w/clients-w') >= 0) { e.respondWith(clients.matchAll({ type: 'worker' }).then(function (cs) { return new Response(String(cs.length)); })); return; }"
+        + " if (u.indexOf('/w/clients') >= 0) { e.respondWith(clients.matchAll().then(function (cs) { return new Response(cs.length + ':' + (cs[0] ? cs[0].id + '|' + cs[0].url + '|' + cs[0].type : 'none')); })); return; }"
+        + " if (u.indexOf('/w/client-get') >= 0) { e.respondWith(clients.matchAll({ includeUncontrolled: true }).then(function (cs) { var id = cs[0] ? cs[0].id : 'no-id'; return clients.get(id).then(function (c) { return clients.get('no-such-client').then(function (m) { return new Response('get=' + (c ? c.url : 'none') + ';miss=' + String(m)); }); }); })); return; }"
+        + " if (u.indexOf('/w/claim') >= 0) { e.respondWith(clients.claim().then(function () { return new Response('claim:resolved'); }, function (err) { return new Response('claim:rejected:' + err.name); })); return; }"
+        + " };";
+    const string wV1Script = "var wv = 1; addEventListener('install', function (e) { }); addEventListener('activate', function (e) { }); " + wSkipTimer + " " + wFetchRoutes;
+    const string wV2Script = "var wv = 2; var __wrec = 'pending'; var __skipret = 'pending';"
+        + " addEventListener('install', function (e) { var rec = []; e.waitUntil(Promise.all(["
+        + " clients.matchAll().then(function (cs) { rec.push('dflt=' + cs.length); }),"
+        + " clients.matchAll({ includeUncontrolled: true }).then(function (cs) { rec.push('unctrl=' + cs.length + ':' + (cs[0] ? cs[0].id + '|' + cs[0].url + '|' + cs[0].type : 'none')); }),"
+        + " clients.matchAll({ type: 'worker' }).then(function (cs) { rec.push('worker=' + cs.length); }),"
+        + " clients.get('no-such-client').then(function (c) { rec.push('get-miss=' + String(c)); }),"
+        + " clients.claim().then(function () { rec.push('claim=no-throw'); }, function (err) { rec.push('claim=' + err.name); })"
+        + " ]).then(function () { __wrec = rec.join(';'); })); });"
+        + " addEventListener('activate', function (e) { }); " + wSkipTimer + " " + wFetchRoutes;
+    const string wcV1Script = "var wcv = 1; onfetch = function (e) { if (e.request.url.indexOf('/wc/data') >= 0) e.respondWith(new Response('wc:' + wcv)); };";
+    const string wcV2Script = "var wcv = 2; onfetch = function (e) { if (e.request.url.indexOf('/wc/data') >= 0) e.respondWith(new Response('wc:' + wcv)); };";
+    const string wuScript = "var __late = 'pending';"
+        + " addEventListener('install', function (e) {"
+        + " var p1 = new Promise(function (res) { setTimeout(res, 400); }); e.waitUntil(p1);"
+        + " var chained = p1.then(function () { var p2 = new Promise(function (res) { setTimeout(res, 400); }); e.waitUntil(p2); return p2; });"
+        + " e.waitUntil(chained);"
+        + " chained.then(function () { try { e.waitUntil(Promise.resolve()); __late = 'no-throw'; } catch (err) { __late = err.name; } });"
+        + " });"
+        + " onfetch = function (e) { if (e.request.url.indexOf('/wu/late') >= 0) e.respondWith(new Response(__late)); };";
+    using var w288 = new MiniHttpServer(path =>
+    {
+        if (path == "/w-flip") { wV2 = true; return (200, "Content-Type: text/plain", "flipped"); }
+        if (path == "/w-sw.js") return (200, "Content-Type: application/javascript", wV2 ? wV2Script : wV1Script);
+        if (path == "/wc-flip") { wcV2 = true; return (200, "Content-Type: text/plain", "flipped"); }
+        if (path == "/wc-sw.js") return (200, "Content-Type: application/javascript", wcV2 ? wcV2Script : wcV1Script);
+        return path switch
+        {
+            "/wu-sw.js" => (200, "Content-Type: application/javascript", wuScript),
+            "/w/app" => (200, "Content-Type: text/html", "<title>w288</title><p>w288</p>"),
+            "/wc/app" => (200, "Content-Type: text/html", "<title>wc288</title><p>wc288</p>"),
+            "/wu/app" => (200, "Content-Type: text/html", "<title>wu288</title><p>wu288</p>"),
+            _ => (200, "Content-Type: text/html", "<title>w288</title><p>w288</p>"),
+        };
+    });
+    var w288Fetcher = new PageFetcher();
+    using var w288View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w288Fetcher), w288Fetcher, networkGrant);
+    await w288View.NavigateAsync(new Uri($"http://127.0.0.1:{w288.Port}/w/app"));
+    string WBase() => $"http://127.0.0.1:{w288.Port}";
+    async Task<string?> SW288(string script, int budgetMs = 12000)
+    {
+        w288View.Evaluate("window.__sw288 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w288View.PumpScriptTasks();
+            if (w288View.Evaluate("window.__sw288") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    Check(await SW288("window.__cc288 = 'none'; navigator.serviceWorker.oncontrollerchange = function () { window.__cc288 = 'fired'; }; navigator.serviceWorker.register('/w-sw.js', { scope: '/w/' }).then(function (r) { window.__sw288 = r.scope + '|' + r.active.state + '|' + (r.waiting === null ? 'wait-null' : 'wait-some'); });") == WBase() + "/w/|activated|wait-null",
+        "302: fresh register resolves activated with no waiting worker (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/shape').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "shape:function:function:function:function",
+        "302: the worker realm exposes skipWaiting/clients.claim/matchAll/get (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
+        "302: the first version intercepts with its own state");
+    var wId = await SW288("fetch('/w/clients').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });");
+    Check(wId is not null && wId.StartsWith("1:client-", StringComparison.Ordinal) && wId.EndsWith("|" + WBase() + "/w/app|window", StringComparison.Ordinal),
+        "302: matchAll returns the controlled client with id, url and type (saw: " + (wId ?? "none") + ")");
+    var wIdOnly = wId is null ? "no-id" : wId.Substring(2).Split('|')[0];
+    Check(await SW288("fetch('/w/clients-u').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == wId,
+        "302: matchAll with includeUncontrolled agrees on the controlled client");
+    Check(await SW288("fetch('/w/clients-w').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "0",
+        "302: matchAll with type worker answers [] (no worker clients modeled)");
+    Check(await SW288("fetch('/w/client-get').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "get=" + WBase() + "/w/app;miss=undefined",
+        "302: get round-trips a matched id and resolves unknown ids undefined (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/claim').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "claim:resolved",
+        "302: claim from the active worker resolves (attachment is the live controller model)");
+    Check(await SW288("window.__cc288 = 'none'; fetch('/w/skip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t + '|' + window.__cc288; });") == "skip:undef|none",
+        "302: skipWaiting with nothing waiting resolves undefined and fires no controllerchange (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
+        "302: the no-op skip leaves the active version in place");
+    Check(await SW288("fetch('/w-flip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "flipped",
+        "302: the stub script changes bytes (flip control)");
+    var wUpdate = await SW288("window.__uf288 = 'none'; navigator.serviceWorker.getRegistration('/w/').then(function (r) { r.onupdatefound = function () { window.__uf288 = 'fired'; }; return r.update().then(function (u) { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some:' + u.waiting.state) + '|' + u.active.state + '|' + window.__uf288; }); });");
+    Check(wUpdate == "wait-some:installed|activated|fired",
+        "302: update with changed bytes installs a waiting worker (installed) while active stays activated, firing updatefound (saw: " + (wUpdate ?? "none") + ")");
+    Check(await SW288("fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "w:1",
+        "302: fetches are still answered by the active first version while v2 waits");
+    Check(w288View.ActiveServiceWorkerCount == 2,
+        "302: two live realms while waiting (active + waiting) — count: " + w288View.ActiveServiceWorkerCount);
+    var wActivated = await SW288("function poll288() { fetch('/w/data').then(function (r) { return r.text(); }).then(function (t) { if (t == 'w:2') window.__sw288 = 'v2|' + window.__cc288; else setTimeout(poll288, 100); }); } poll288();", 20000);
+    Check(wActivated == "v2|fired",
+        "302: the waiting worker self-skips into active with the client open; controllerchange fires (saw: " + (wActivated ?? "none") + ")");
+    Check(await SW288("navigator.serviceWorker.getRegistration('/w/').then(function (r) { window.__sw288 = (r.waiting === null ? 'wait-null' : 'wait-some') + '|' + r.active.state; });") == "wait-null|activated",
+        "302: after activation no worker waits and the new version is active");
+    Check(w288View.ActiveServiceWorkerCount == 1,
+        "302: the old realm is disposed on activation — count: " + w288View.ActiveServiceWorkerCount);
+    var wRec = await SW288("function pollRec288() { fetch('/w/waiting-rec').then(function (r) { return r.text(); }).then(function (t) { if (t.indexOf('skipret=') >= 0) window.__sw288 = t; else setTimeout(pollRec288, 100); }); } pollRec288();", 20000);
+    Check(wRec == "dflt=0;unctrl=1:" + wIdOnly + "|" + WBase() + "/w/app|window;worker=0;get-miss=undefined;claim=InvalidStateError;skipret=undef",
+        "302: the waiting realm saw the spec Clients view (default empty, uncontrolled present, worker none, miss undefined, claim InvalidStateError) and skipWaiting resolved undefined (saw: " + (wRec ?? "none") + ")");
+    await w288View.NavigateAsync(new Uri(WBase() + "/wc/app"));
+    Check(await SW288("navigator.serviceWorker.register('/wc-sw.js', { scope: '/wc/' }).then(function (r) { window.__sw288 = r.scope + '|' + r.active.state; });") == WBase() + "/wc/|activated",
+        "302: a second scope registers its own active worker");
+    Check(await SW288("fetch('/wc-flip').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "flipped",
+        "302: the second stub script changes bytes (flip control)");
+    Check(await SW288("navigator.serviceWorker.getRegistration('/wc/').then(function (r) { return r.update().then(function (u) { window.__sw288 = (u.waiting === null ? 'wait-null' : 'wait-some') + '|' + u.active.state; }); });") == "wait-some|activated",
+        "302: the controlled second scope update waits too (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    await w288View.NavigateAsync(new Uri(WBase() + "/"));
+    Check(await SW288("function pollWc288() { navigator.serviceWorker.getRegistration('/wc/').then(function (r) { if (r.waiting === null) window.__sw288 = 'wait-null|' + r.active.state; else setTimeout(pollWc288, 100); }); } pollWc288();", 20000) == "wait-null|activated",
+        "302: closing the last controlled client activates the waiting worker (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(await SW288("fetch('/wc/data').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = t; });") == "wc:2",
+        "302: after client-close activation the new version intercepts");
+    await w288View.NavigateAsync(new Uri(WBase() + "/wu/app"));
+    var wuElapsed = await SW288("window.__t0 = Date.now(); navigator.serviceWorker.register('/wu-sw.js', { scope: '/wu/' }).then(function () { window.__sw288 = String(Date.now() - window.__t0); });", 20000);
+    Check(wuElapsed is not null && int.TryParse(wuElapsed, out var wuMs) && wuMs >= 700,
+        "302: async waitUntil gates activation on BOTH promises (dispatch-time + continuation-added; elapsed: " + (wuElapsed ?? "none") + "ms)");
+    Check(await SW288("fetch('/wu/late').then(function (r) { return r.text(); }).then(function (t) { window.__sw288 = (t == 'InvalidStateError' || t == 'pending') ? t : 'other:' + t; });", 20000) == "InvalidStateError",
+        "302: waitUntil after the event has fully settled throws InvalidStateError (saw: " + (w288View.Evaluate("window.__sw288") as string ?? "none") + ")");
+    Check(w288View.ActiveServiceWorkerCount == 3,
+        "302: three realms tracked (/w, /wc, /wu) — count: " + w288View.ActiveServiceWorkerCount);
+    Console.WriteLine("Browser lifecycle checks passed");
+}
+else Console.WriteLine("302: skipped (no Lexbor/JSC)");
+
+// ---- 303. Structured-clone messaging + MessageChannel/MessagePort -------
+// Workers Remainder surface 3: worker postMessage (both directions) and
+// window postMessage serialise through the structured-clone envelope
+// (WHATWG HTML §2.7 + §9.3–§9.4, Living Standard as fetched 2026-12-10);
+// MessagePorts are host-backed entangled endpoints with transfer.
+// Deliberate supersessions of the JSON subset live in §89 (cyclic
+// postMessage) and §285 (cyclic worker message); history stays on the
+// subset by split (surface checklist plans/ports-checklist.md).
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var mc289Fetch = new Dom8Fetcher();
+    using var mc289View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), mc289Fetch), mc289Fetch, pageCapabilities: networkGrant);
+    await mc289View.NavigateAsync(new Uri("https://dom8.test/channel289"));
+    await mc289View.RunScriptsAsync();
+    string MEv289(string s) => mc289View.Evaluate(s) as string ?? "";
+    bool MB289(string s) => MEv289(s) == "yes";
+    async Task<bool> MUntil289(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)mc289View.Evaluate(expr) == true) return true; } catch { }
+            mc289View.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    Check(MB289("typeof MessageChannel === 'function' && typeof MessagePort === 'function' ? 'yes' : 'no'"), "303: MessageChannel and MessagePort constructors exist");
+    mc289View.Evaluate("window.__m289 = []; window.__chA = new MessageChannel(); window.__chA.port2.onmessage = function (e) { window.__m289.push(e.data.n + '|' + e.ports.length); }; window.__chA.port1.postMessage({ n: 1 }); 'ok'");
+    Check(await MUntil289("__m289.length === 1") && MB289("__m289[0] === '1|0' ? 'yes' : 'no'"), "303: page-to-page port round trip delivers data with empty ports");
+    mc289View.Evaluate("window.__d1 = []; window.__d2 = []; window.__chD = new MessageChannel(); window.__chD.port1.onmessage = function (e) { window.__d1.push(e.data); }; window.__chD.port2.onmessage = function (e) { window.__d2.push(e.data); }; window.__chD.port1.postMessage('one-way'); 'ok'");
+    for (var i = 0; i < 20; i++) { mc289View.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB289("__d2.join(',') === 'one-way' && __d1.length === 0 ? 'yes' : 'no'"), "303: entanglement is directional (the posting port receives nothing)");
+    mc289View.Evaluate("window.__q = []; window.__chQ = new MessageChannel(); window.__chQ.port2.addEventListener('message', function (e) { window.__q.push(e.data); }); window.__chQ.port1.postMessage(1); window.__chQ.port1.postMessage(2); window.__chQ.port1.postMessage(3); 'ok'");
+    for (var i = 0; i < 20; i++) { mc289View.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB289("__q.length === 0 ? 'yes' : 'no'"), "303: early messages are held until start()");
+    mc289View.Evaluate("window.__chQ.port2.start(); 'ok'");
+    Check(await MUntil289("__q.length === 3") && MB289("__q.join(',') === '1,2,3' ? 'yes' : 'no'"), "303: queued messages flush in order on start()");
+    mc289View.Evaluate("window.__cl = []; window.__chC = new MessageChannel(); window.__chC.port2.onmessage = function (e) { window.__cl.push(e.data); }; window.__chC.port2.close(); window.__chC.port1.postMessage('lost'); 'ok'");
+    for (var i = 0; i < 20; i++) { mc289View.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB289("__cl.length === 0 ? 'yes' : 'no'"), "303: close() stops delivery");
+    mc289View.Evaluate("window.__t5 = []; window.__t5p = null; window.__chT = new MessageChannel(); window.__chU = new MessageChannel(); window.__chT.port2.onmessage = function (e) { var p = e.ports[0]; window.__t5p = (p instanceof MessagePort) ? 'is-port' : 'not-port'; p.onmessage = function (ev) { window.__t5.push(ev.data); }; }; window.__chT.port1.postMessage('carry', { transfer: [window.__chU.port1] }); 'ok'");
+    Check(await MUntil289("__t5p !== null") && MB289("__t5p === 'is-port' ? 'yes' : 'no'"), "303: a transferred port arrives in event.ports as a MessagePort");
+    mc289View.Evaluate("window.__chU.port2.postMessage('via-transfer'); 'ok'");
+    Check(await MUntil289("__t5.length === 1") && MB289("__t5[0] === 'via-transfer' ? 'yes' : 'no'"), "303: the transferred port arrives usable (replies route through it)");
+    mc289View.Evaluate("window.__t5r = String(window.__chU.port1.postMessage('lost')); 'ok'");
+    for (var i = 0; i < 20; i++) { mc289View.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB289("__t5r === 'undefined' && __t5.length === 1 ? 'yes' : 'no'"), "303: post on the transferred sender is a silent no-op, never a throw");
+    mc289View.Evaluate("window.__t6 = (function () { var outs = []; var c6 = new MessageChannel(); try { c6.port1.postMessage('x', { transfer: [c6.port1] }); outs.push('self:no-throw'); } catch (e) { outs.push('self:' + e.name); } var c6b = new MessageChannel(); c6b.port1.close(); try { c6b.port2.postMessage('x', { transfer: [c6b.port1] }); outs.push('closed:no-throw'); } catch (e) { outs.push('closed:' + e.name); } try { c6.port1.postMessage('x', { transfer: [{}] }); outs.push('plain:no-throw'); } catch (e) { outs.push('plain:' + e.name); } try { c6.port1.postMessage('x', { transfer: [new ArrayBuffer(2)] }); outs.push('buffer:no-throw'); } catch (e) { outs.push('buffer:' + e.name); } try { c6.port1.postMessage('x', [c6.port2, c6.port2]); outs.push('dup:no-throw'); } catch (e) { outs.push('dup:' + e.name); } return outs.join(','); })(); 'ok'");
+    Check(MB289("__t6 === 'self:DataCloneError,closed:DataCloneError,plain:DataCloneError,buffer:DataCloneError,dup:DataCloneError' ? 'yes' : 'no'"), "303: self/closed/plain/buffer/duplicate transfers fail closed with DataCloneError");
+    mc289View.Evaluate("window.__doom = []; var c7 = new MessageChannel(); c7.port2.onmessage = function (e) { window.__doom.push(e.data); }; c7.port1.postMessage('gone', { transfer: [c7.port2] }); 'ok'");
+    for (var i = 0; i < 20; i++) { mc289View.PumpScriptTasks(); await Task.Delay(10); }
+    Check(MB289("__doom.length === 0 ? 'yes' : 'no'"), "303: a transfer containing the entangled target is silently dropped");
+    mc289View.Evaluate("window.__unl = (function () { var c8a = new MessageChannel(); var c8b = new MessageChannel(); try { c8a.port1.postMessage({ p: c8b.port1 }); return 'no-throw'; } catch (e) { return e.name; } })(); 'ok'");
+    Check(MB289("__unl === 'DataCloneError' ? 'yes' : 'no'"), "303: an unlisted port in the graph fails closed with DataCloneError");
+    mc289View.Evaluate("window.__w9 = null; window.__w9p = null; window.__c9 = null; window.addEventListener('message', function (e) { if (e.data === 'carry9') { window.__w9 = (e.ports.length === 1 && e.ports[0] instanceof MessagePort) ? 'ports-ok' : 'ports-bad'; window.__w9p = e.ports[0]; } }); var c9 = new MessageChannel(); window.__c9 = c9; postMessage('carry9', { transfer: [c9.port1] }); 'ok'");
+    Check(await MUntil289("__w9 !== null") && MB289("__w9 === 'ports-ok' ? 'yes' : 'no'"), "303: window.postMessage carries transfer ports in event.ports");
+    mc289View.Evaluate("window.__w9b = 'pending'; window.__c9.port2.onmessage = function (e) { window.__w9b = e.data; }; window.__w9p.postMessage('back9'); 'ok'");
+    Check(await MUntil289("__w9b === 'back9'") && MB289("String(window.__c9.port1.postMessage('lost')) === 'undefined' ? 'yes' : 'no'"), "303: the window-transferred port is usable and its sender is detached");
+    mc289View.Evaluate("window.__bl = null; window.__blt = ''; var cb = new MessageChannel(); cb.port2.onmessage = function (e) { var b = e.data.b; window.__bl = (b instanceof Blob && b.size === 5 && b.type === 'text/plain') ? 'blob-ok' : 'blob-bad'; if (window.__bl === 'blob-ok') b.text().then(function (t) { window.__blt = t; }); }; cb.port1.postMessage({ b: new Blob(['hello'], { type: 'text/plain' }) }); 'ok'");
+    Check(await MUntil289("__bl !== null") && MB289("__bl === 'blob-ok' ? 'yes' : 'no'"), "303: a Blob round-trips page-to-page with type and size");
+    Check(await MUntil289("__blt === 'hello'"), "303: a transferred Blob keeps its bytes");
+    mc289View.Evaluate("window.__fl = null; var cf = new MessageChannel(); cf.port2.onmessage = function (e) { var f = e.data; window.__fl = (f.size === 3 && f.name === 'n.txt' && f.type === 'text/plain' && typeof f.lastModified === 'number') ? 'file-ok' : 'file-bad'; }; cf.port1.postMessage(new File(['abc'], 'n.txt', { type: 'text/plain', lastModified: 123 })); 'ok'");
+    Check(await MUntil289("__fl !== null") && MB289("__fl === 'file-ok' ? 'yes' : 'no'"), "303: a File round-trips page-to-page with name, type and lastModified");
+    mc289View.Dispose();
+}
+else Console.WriteLine("303: skipped (no Lexbor/JSC)");
+
+// ---- 303b. Structured-clone messaging page<->worker (surface 3) ---------
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var w289 = new MiniHttpServer(path => path switch
+    {
+        "/echo289.js" => (200, "Content-Type: application/javascript", "onmessage = function (e) { postMessage(e.data); };"),
+        "/port-worker.js" => (200, "Content-Type: application/javascript", "var __wp = null; onmessage = function (e) { __wp = e.ports[0]; __wp.onmessage = function (ev) { __wp.postMessage('wback:' + ev.data); postMessage({ got: ev.data, via: 'worker-port' }); }; postMessage({ received: true, hasPort: !!__wp }); };"),
+        "/offer-worker.js" => (200, "Content-Type: application/javascript", "var __och = new MessageChannel(); __och.port2.onmessage = function (e) { __och.port2.postMessage('wback:' + e.data); }; postMessage('ready', { transfer: [__och.port1] });"),
+        "/blob-worker.js" => (200, "Content-Type: application/javascript", "onmessage = function (e) { postMessage('arrived-unexpected'); }; onmessageerror = function (e) { postMessage('messageerror-seen'); };"),
+        _ => (200, "Content-Type: text/html", "<title>w289</title><p>w289</p>"),
+    });
+    var w289Fetcher = new PageFetcher();
+    using var w289View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w289Fetcher), w289Fetcher, networkGrant);
+    await w289View.NavigateAsync(new Uri($"http://127.0.0.1:{w289.Port}/"));
+    async Task<string?> W289(string script, int budgetMs = 8000)
+    {
+        w289View.Evaluate("window.__w289 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w289View.PumpScriptTasks();
+            if (w289View.Evaluate("window.__w289") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    void EndWorker289()
+    {
+        try { w289View.Evaluate("try { window.__w.terminate(); } catch (e) { } try { window.__w2.terminate(); } catch (e) { } window.__w = undefined; window.__w2 = undefined;"); } catch { }
+        w289View.PumpScriptTasks();
+    }
+    Check(await W289("window.__w = new Worker('/echo289.js'); window.__w.onmessage = function (e) { var c = e.data; window.__w289 = (c.self === c && c.marker === 11 && c.pair[0] === c && c.pair[1] === c) ? 'cyc-ok' : 'cyc-bad'; }; var o = { marker: 11 }; o.self = o; o.pair = [o, o]; window.__w.postMessage(o);") == "cyc-ok",
+        "303: page-to-worker-to-page preserves cycles and shared references");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/echo289.js'); window.__k = { x: 1 }; window.__sv = { y: 2 }; window.__w.onmessage = function (e) { var c = e.data; var me = Array.from(c.m.entries())[0]; var sv = Array.from(c.s)[0]; window.__w289 = (c.d instanceof Date && c.d.getTime() === 0 && c.r instanceof RegExp && c.r.source === 'ab+' && c.r.flags === 'gi' && c.r.lastIndex === 0 && me[1] === 'v' && me[0].x === 1 && me[0] !== window.__k && sv.y === 2 && sv !== window.__sv) ? 'types-ok' : 'types-bad'; }; window.__w.postMessage({ d: new Date(0), m: new Map([[window.__k, 'v']]), s: new Set([window.__sv]), r: new RegExp('ab+', 'gi') });") == "types-ok",
+        "303: Map (with object keys), Set, Date and RegExp round-trip with shape");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/echo289.js'); window.__w.onmessage = function (e) { var c = e.data; window.__w289 = ('u' in c && c.u === undefined && c.n === null && c.nan !== c.nan && 1 / c.z === -Infinity && c.b === 10n && c.inf === Infinity && c.ninf === -Infinity && c.t === 's' && c.num === 42 && c.bo === true) ? 'prims-ok' : 'prims-bad'; }; window.__w.postMessage({ u: undefined, n: null, nan: NaN, z: -0, b: 10n, inf: Infinity, ninf: -Infinity, t: 's', num: 42, bo: true });") == "prims-ok",
+        "303: undefined, BigInt, NaN, negative zero and infinities round-trip (the JSON subset drops them)");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/echo289.js'); var __b = new Uint8Array([1,2,3]).buffer; window.__w.onmessage = function (e) { var c = e.data; window.__w289 = (c.b instanceof ArrayBuffer && c.b.byteLength === 3 && new Uint8Array(c.b)[2] === 3 && c.b2 === c.b && c.v instanceof Uint16Array && c.v.length === 2 && c.v[0] === 20 && c.v.byteOffset === 2 && c.v.buffer !== c.b && c.d instanceof DataView && c.d.getUint8(0) === 7) ? 'bufs-ok' : 'bufs-bad'; }; var __v = new Uint16Array([10,20,30,40]).subarray(1,3); var __d = new DataView(new Uint8Array([7]).buffer); window.__w.postMessage({ b: __b, b2: __b, v: __v, d: __d });") == "bufs-ok",
+        "303: ArrayBuffers copy, views keep offset and length, shared buffers stay shared");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/echo289.js'); window.__w.onmessage = function (e) { var c = e.data; var syms = Object.getOwnPropertySymbols(c); window.__w289 = (c.e instanceof TypeError && c.e.message === 'boom' && c.e.cause === 7 && c.e.foo === undefined && c.ce instanceof Error && c.ce.name === 'Error' && c.bx instanceof Number && Number(c.bx) === 5 && c.h.length === 2 && !(0 in c.h) && Object.getPrototypeOf(c.np) === null && c.np.k === 1 && 'undef' in c && c.undef === undefined && syms.length === 1 && syms[0].description === 'k' && c[syms[0]] === 9) ? 'errs-ok' : 'errs-bad'; }; var __e = new TypeError('boom', { cause: 7 }); __e.foo = 1; function __MyErr() {} __MyErr.prototype = Object.create(Error.prototype); var __ce = new __MyErr(); __ce.message = 'x'; var __o = { e: __e, ce: __ce, bx: new Number(5), h: new Array(2), np: Object.create(null), undef: undefined }; __o.np.k = 1; var __sym = Symbol('k'); __o[__sym] = 9; window.__w.postMessage(__o);") == "errs-ok",
+        "303: Errors keep constructor/message/cause (custom names normalise), boxed/holes/symbols/undefined-props survive");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/echo289.js'); window.__w.onmessage = function (e) { window.__w289 = 'echo:' + e.data; }; window.__w289x = (function () { var outs = []; try { window.__w.postMessage(function () {}); outs.push('fn:no-throw'); } catch (e) { outs.push('fn:' + e.name); } try { window.__w.postMessage(Symbol('s')); outs.push('sym:no-throw'); } catch (e) { outs.push('sym:' + e.name); } try { window.__w.postMessage(document.body); outs.push('dom:no-throw'); } catch (e) { outs.push('dom:' + e.name); } return outs.join(','); })(); window.__w289 = window.__w289x;") == "fn:DataCloneError,sym:DataCloneError,dom:DataCloneError",
+        "303: functions, symbols and DOM nodes fail closed with DataCloneError");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/echo289.js'); window.__w.onmessage = function (e) { window.__w289 = e.data; }; var __buf = new ArrayBuffer(4); new Uint8Array(__buf).set([1,2,3,4]); try { window.__w.postMessage(__buf, { transfer: [__buf] }); window.__w289 = 'no-throw'; } catch (e) { window.__w289 = e.name + ':' + __buf.byteLength; }") == "DataCloneError:4",
+        "303: a transferred ArrayBuffer fails closed with DataCloneError and the sender keeps its bytes");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/blob-worker.js'); window.__w.onmessage = function (e) { window.__w289 = e.data; }; window.__w.postMessage(new Blob(['nope'], { type: 'text/plain' }));") == "messageerror-seen",
+        "303: a page-sent Blob surfaces as messageerror on the worker, never as message");
+    EndWorker289();
+    Check(await W289("window.__w = new Worker('/port-worker.js'); window.__w.onmessage = function (e) { if (e.data && e.data.received) window.__w289 = 'rx:' + e.data.hasPort; else if (e.data && e.data.got) window.__w289 = 'got:' + e.data.got; }; window.__ch = new MessageChannel(); window.__w.postMessage('init', { transfer: [window.__ch.port1] });") == "rx:true",
+        "303: a port transferred into a worker is adopted with its entanglement");
+    Check(await W289("window.__w289got = null; window.__wpBack = null; function __bothPortReplies() { if (window.__w289got !== null && window.__wpBack !== null) window.__w289 = 'back:' + window.__wpBack + '|got:' + window.__w289got; } window.__w.onmessage = function (e) { if (e.data && e.data.got) { window.__w289got = e.data.got; __bothPortReplies(); } }; window.__ch.port2.onmessage = function (e) { window.__wpBack = e.data; __bothPortReplies(); }; window.__ch.port2.postMessage('ping');") == "back:wback:ping|got:ping",
+        "303: the worker-held port receives and its replies arrive on both paths");
+    EndWorker289();
+    Check(await W289("window.__w2 = new Worker('/offer-worker.js'); window.__w2.onmessage = function (e) { if (e.data === 'ready' && e.ports.length === 1) { window.__op = e.ports[0]; window.__op.onmessage = function (ev) { window.__w289 = ev.data; }; window.__op.postMessage('hello'); } };") == "wback:hello",
+        "303: a port offered by a worker arrives usable on the page");
+    EndWorker289();
+    Check(w289View.ActiveWorkerCount == 0, "303: no worker realms leak past the suite");
+    Console.WriteLine("Browser structured-clone messaging checks passed");
+}
+else Console.WriteLine("303: skipped (no Lexbor/JSC)");
+
+// ---- 304. Worker-realm fetch: fetch/Request/Response/Headers on the
+// dedicated global plus SW-realm alignment, through the host's
+// SkipServiceWorkers bridge (checked transport supremacy: every path
+// rides the transport's gates; worker fetches never re-enter a
+// registration). The fetch-worker answers commands inside its message
+// handler (the handler-fetch pin is structural: every async pin below
+// runs there); the slow worker proves terminate-during-flight.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    const string FetchWorkerJs =
+        "onmessage = function (e) { var cmd = e.data; " +
+        "if (cmd === 'get') { fetch('/w/data').then(function (r) { var imm; try { r.headers.set('x','y'); imm = 'no-throw'; } catch (err) { imm = err.name; } return r.text().then(function (t) { postMessage('get:' + r.status + '|' + r.ok + '|' + r.url + '|' + r.headers.get('content-type') + '|' + r.type + '|' + imm + '|' + t); }); }, function (err) { postMessage('get:rejected:' + err.name); }); } " +
+        "else if (cmd === 'post') { fetch('/w/echo', { method: 'POST', body: 'payload-123' }).then(function (r) { return r.text().then(function (t) { postMessage('post:' + r.status + '|' + t); }); }, function (err) { postMessage('post:rejected:' + err.name); }); } " +
+        "else if (cmd === 'json') { fetch('/w/json').then(function (r) { return r.json().then(function (j) { postMessage('json:' + j.a + '|' + r.headers.get('content-type')); }); }, function (err) { postMessage('json:rejected:' + err.name); }); } " +
+        "else if (cmd === 'method') { fetch('/w/echo', { method: 'delete' }).then(function (r) { return r.text().then(function (t) { postMessage('method:' + r.status + '|' + t); }); }, function (err) { postMessage('method:rejected:' + err.name); }); } " +
+        "else if (cmd === 'redir') { fetch('/w/redir-src').then(function (r) { return r.text().then(function (t) { postMessage('redir:' + r.status + '|' + r.redirected + '|' + r.url + '|' + r.type + '|' + t); }); }, function (err) { postMessage('redir:rejected:' + err.name); }); } " +
+        "else if (cmd === 'refused') { fetch('http://lan.test/w/data').then(function (r) { return r.text().then(function (t) { postMessage('refused:resolved:' + r.status); }); }, function (err) { postMessage('refused:' + err.name); }); } " +
+        "else if (cmd === 'resp-text') { new Response('hi').text().then(function (t) { postMessage('resp-text:' + t); }); } " +
+        "else if (cmd === 'resp-badjson') { new Response('nope').json().then(function () { postMessage('resp-badjson:no-throw'); }, function (err) { postMessage('resp-badjson:' + err.name); }); } " +
+        "else if (cmd.indexOf('probe:') === 0) { var out; try { out = runProbe(cmd.slice(6)); } catch (err) { out = 'threw:' + err.name; } postMessage('probe:' + cmd.slice(6) + ':' + out); } }; " +
+        "function runProbe(name) { " +
+        "if (name === 'exposure') return typeof fetch + '|' + typeof Request + '|' + typeof Response + '|' + typeof Headers; " +
+        "if (name === 'req-url') return new Request('/w/data').url; " +
+        "if (name === 'req-copy') { var q = new Request('/w/data', { method: 'POST', body: 'x' }); var c = new Request(q); return c.url + '|' + c.method + '|' + c.headers.get('content-type'); } " +
+        "if (name === 'method-norm') return new Request('/w/data', { method: 'delete' }).method; " +
+        "if (name === 'method-keep') return new Request('/w/data', { method: 'patch' }).method; " +
+        "if (name === 'method-forbidden') { var o = []; try { new Request('/w/data', { method: 'CONNECT' }); o.push('no-throw'); } catch (err) { o.push(err.name); } try { fetch('/w/data', { method: 'TRACE' }); o.push('no-throw'); } catch (err) { o.push(err.name); } return o.join('|'); } " +
+        "if (name === 'body-bar') { try { new Request('/w/data', { method: 'GET', body: 'x' }); return 'no-throw'; } catch (err) { return err.name; } } " +
+        "if (name === 'creds') { try { new Request('http://u:p@example.test/'); return 'no-throw'; } catch (err) { return err.name; } } " +
+        "if (name === 'init-replace') { var r = new Request('/a', { headers: { a: '1' } }); var c = new Request(r, { headers: { b: '2' } }); return c.headers.get('a') + '|' + c.headers.get('b'); } " +
+        "if (name === 'guard-drop') { var r = new Request('/w/data', { headers: { cookie: 'c', 'x-ok': '1', 'x-http-method-override': 'TRACE' } }); return r.headers.get('cookie') + '|' + r.headers.has('cookie') + '|' + r.headers.get('x-ok') + '|' + r.headers.has('x-http-method-override'); } " +
+        "if (name === 'guard-standalone') { var h = new Headers({ cookie: 'c' }); return h.get('cookie'); } " +
+        "if (name === 'resp-guard') { var r = new Response('x', { headers: { 'set-cookie': 'a=1', 'x-ok': '1' } }); return r.headers.get('set-cookie') + '|' + r.headers.get('x-ok'); } " +
+        "if (name === 'delete') { var h = new Headers({ a: '1', b: '2' }); h.delete('a'); var o = h.get('a') + '|' + h.has('b'); try { h.delete('a b'); o += '|no-throw'; } catch (err) { o += '|' + err.name; } return o; } " +
+        "if (name === 'iter') { var h = new Headers({ b: '2', a: '1' }); return [...h.keys()].join(',') + '|' + [...h.values()].join(',') + '|' + [...h].map(function (p) { return p.join('='); }).join(','); } " +
+        "if (name === 'foreach') { var h = new Headers({ b: '2', a: '1' }); var s = []; h.forEach(function (v, k) { s.push(k + '=' + v); }); return s.join(','); } " +
+        "if (name === 'getsetcookie') return new Headers({ 'set-cookie': 'a' }).getSetCookie().join(','); " +
+        "if (name === 'value-norm') { var h = new Headers({ a: '  x  ' }); var o = h.get('a'); try { h.set('a', 'x\\ny'); o += '|no-throw'; } catch (err) { o += '|' + err.name; } return o; } " +
+        "if (name === 'get-invalid') { var o = []; try { new Headers().get('a b'); o.push('no-throw'); } catch (err) { o.push(err.name); } try { new Headers().has('a(b)'); o.push('no-throw'); } catch (err) { o.push(err.name); } return o.join('|'); } " +
+        "if (name === 'resp-ctor') { var r = new Response('hi', { status: 201, statusText: 'Created', headers: { 'x-a': 'b' } }); return r.status + '|' + r.ok + '|' + r.statusText + '|' + r.headers.get('x-a') + '|' + r.headers.get('content-type'); } " +
+        "if (name === 'resp-nullbody') { var o = ''; try { new Response('x', { status: 204 }); o += 'no-throw'; } catch (err) { o += err.name; } return o + '|' + new Response(null, { status: 204 }).status; } " +
+        "if (name === 'resp-range') { var o = ''; try { new Response('x', { status: 99 }); o += 'no-throw'; } catch (err) { o += err.name; } return o + '|' + new Response().status; } " +
+        "if (name === 'req-zero') { var o = []; try { new Request(); o.push('no-throw'); } catch (err) { o.push(err.name); } try { new Headers(null); o.push('no-throw'); } catch (err) { o.push(err.name); } try { fetch(); o.push('no-throw'); } catch (err) { o.push(err.name); } return o.join('|'); } " +
+        "if (name === 'mode') return new Request('/w/data').mode; " +
+        "return 'unknown-probe'; }";
+    const string Sw290Js =
+        "onfetch = function (e) { var u = e.request.url; " +
+        "if (u.indexOf('/swr/req') >= 0) { e.respondWith(new Response(new Request('/swr/req').url)); } " +
+        "else if (u.indexOf('/swr/guard') >= 0) { var r = new Request('/x', { headers: { cookie: 'c', 'x-ok': '1' } }); e.respondWith(new Response(r.headers.has('cookie') + '|' + r.headers.get('x-ok') + '|' + r.method + '|' + r.mode)); } " +
+        "else if (u.indexOf('/swr/imm') >= 0) { e.respondWith(fetch('/swr/data').then(function (r) { var t; try { r.headers.set('x', 'y'); t = 'no-throw'; } catch (err) { t = err.name; } return new Response(t + '|' + r.type + '|' + r.redirected + '|' + r.status); })); } " +
+        "else if (u.indexOf('/swr/redir-probe') >= 0) { e.respondWith(fetch('/swr/redir-src').then(function (r) { return r.text().then(function (t) { return new Response(r.redirected + '|' + r.url + '|' + r.type + '|' + t); }); })); } };";
+    using var w290 = new MiniHttpServer(path =>
+    {
+        if (path == "/w/slow") return MiniHttpServer.Gated;
+        return path switch
+        {
+            "/fetch-worker.js" => (200, "Content-Type: application/javascript", FetchWorkerJs),
+            "/slow-worker.js" => (200, "Content-Type: application/javascript", "fetch('/w/slow').then(function (r) { return r.text().then(function (t) { postMessage('slow:settled:' + t); }); }, function (e) { postMessage('slow:rejected:' + e.name); });"),
+            "/sw290.js" => (200, "Content-Type: application/javascript", Sw290Js),
+            "/w/data" => (200, "Content-Type: text/plain", "w-data"),
+            "/w/json" => (200, "Content-Type: application/json", "{\"a\":42}"),
+            "/w/echo" => (200, "Content-Type: text/plain", "echo-ok"),
+            "/w/redir-src" => (302, "Location: /w/data", ""),
+            "/swr/data" => (200, "Content-Type: text/plain", "swr-data"),
+            "/swr/redir-src" => (302, "Location: /swr/data", ""),
+            _ => (200, "Content-Type: text/html", "<title>w290</title><p>w290</p>"),
+        };
+    });
+    var w290Fetcher = new PageFetcher();
+    using var w290View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w290Fetcher), w290Fetcher, networkGrant);
+    await w290View.NavigateAsync(new Uri($"http://127.0.0.1:{w290.Port}/"));
+    string WBase() => $"http://127.0.0.1:{w290.Port}";
+    async Task<string?> W290(string script, int budgetMs = 15000)
+    {
+        w290View.Evaluate("window.__w290 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w290View.PumpScriptTasks();
+            if (w290View.Evaluate("window.__w290") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    void EndWorker290()
+    {
+        try { w290View.Evaluate("try { window.__w.terminate(); } catch (e) { } try { window.__w2.terminate(); } catch (e) { } window.__w = undefined; window.__w2 = undefined;"); } catch { }
+        w290View.PumpScriptTasks();
+    }
+    // Constructor objects report typeof object on this build (Checks
+    // section 83, pinned again by 287 for Cache/CacheStorage); fetch
+    // stays a genuine function.
+    Check(await W290("window.__w = new Worker('/fetch-worker.js'); window.__w.onmessage = function (e) { window.__w290 = e.data; }; window.__w.postMessage('probe:exposure');") == "probe:exposure:function|object|object|object",
+        "304: the dedicated global exposes fetch/Request/Response/Headers (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('get');") == $"get:200|true|{WBase()}/w/data|text/plain|basic|TypeError|w-data",
+        "304: dedicated fetch() GET round trip (status, ok, url, headers, type, immutable set, text) from inside the message handler (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('post');") == "post:200|echo-ok"
+        && w290.Requests.Any(r => r.Path == "/w/echo" && r.Method == "POST" && Encoding.UTF8.GetString(r.Body ?? []) == "payload-123"),
+        "304: POST with a string body arrives intact (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('json');") == "json:42|application/json",
+        "304: json() resolves parsed bodies (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('method');") == "method:200|echo-ok"
+        && w290.Requests.Any(r => r.Path == "/w/echo" && r.Method == "DELETE"),
+        "304: the init method normalises on the wire (delete arrives as DELETE; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('redir');") == $"redir:200|true|{WBase()}/w/data|basic|w-data",
+        "304: a same-origin redirect follows with redirected and the final url and type mapped (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:req-url');") == "probe:req-url:" + WBase() + "/w/data",
+        "304: Request resolves a relative URL against the worker location (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:req-copy');") == "probe:req-copy:" + WBase() + "/w/data|POST|text/plain;charset=UTF-8",
+        "304: new Request(Request) copies url, method and the implied content type (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:method-norm');") == "probe:method-norm:DELETE",
+        "304: the constructor normalises delete to DELETE (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:method-keep');") == "probe:method-keep:patch",
+        "304: the constructor keeps patch's case (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:method-forbidden');") == "probe:method-forbidden:TypeError|TypeError",
+        "304: forbidden methods throw at construction, sync from fetch too (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:body-bar');") == "probe:body-bar:TypeError",
+        "304: GET with a body throws (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:creds');") == "probe:creds:TypeError",
+        "304: a credentials-bearing input URL throws (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:init-replace');") == "probe:init-replace:null|2",
+        "304: init headers replace copied headers (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:guard-drop');") == "probe:guard-drop:null|false|1|false",
+        "304: the request guard drops cookie and the value-conditional override (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:guard-standalone');") == "probe:guard-standalone:c",
+        "304: standalone Headers carry no guard (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-guard');") == "probe:resp-guard:null|1",
+        "304: the response guard drops set-cookie (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:delete');") == "probe:delete:null|true|TypeError",
+        "304: delete() removes, and an invalid name throws (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:iter');") == "probe:iter:a,b|1,2|a=1,b=2",
+        "304: keys/values/entries iterate the sorted snapshot (spread works: Symbol.iterator is tagged; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:foreach');") == "probe:foreach:a=1,b=2",
+        "304: forEach visits (value, key) in sorted order (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:getsetcookie');") == "probe:getsetcookie:a",
+        "304: getSetCookie reads back (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:value-norm');") == "probe:value-norm:x|TypeError",
+        "304: values trim HTTP whitespace and reject newlines (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:get-invalid');") == "probe:get-invalid:TypeError|TypeError",
+        "304: get/has validate the name (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-ctor');") == "probe:resp-ctor:201|true|Created|b|text/plain;charset=UTF-8",
+        "304: Response construction (status, ok, statusText, headers, implied content type; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-nullbody');") == "probe:resp-nullbody:TypeError|204",
+        "304: a null-body status cannot carry a body (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:resp-range');") == "probe:resp-range:RangeError|200",
+        "304: an out-of-range status throws RangeError (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:req-zero');") == "probe:req-zero:TypeError|TypeError|TypeError",
+        "304: missing input throws (Request, null Headers init, fetch URL; saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('probe:mode');") == "probe:mode:cors",
+        "304: the Request mode member is cors (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('resp-text');") == "resp-text:hi",
+        "304: Response text() reads (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("window.__w.postMessage('resp-badjson');") == "resp-badjson:SyntaxError",
+        "304: Response json() rejects invalid JSON with SyntaxError (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290View.SetAddressResolverOverride((host, _) => Task.FromResult(host == "lan.test" ? new[] { IPAddress.Parse("192.168.1.20") } : new[] { IPAddress.Parse("93.184.216.34") }));
+    Check(await W290("window.__w.postMessage('refused');") == "refused:TypeError",
+        "304: the private-network gate refuses the worker fetch with a TypeError, never a hang or crash (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290View.SetAddressResolverOverride(null);
+    Check(w290.Requests.All(r => !r.Path.Contains("lan.test")),
+        "304: the refused request was never sent");
+    Check(await W290("window.__w.postMessage('get');") == $"get:200|true|{WBase()}/w/data|text/plain|basic|TypeError|w-data",
+        "304: the realm survives the refusal (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("navigator.serviceWorker.register('/sw290.js', { scope: '/swr/' }).then(function () { window.__w290 = 'reg-ok'; }, function (e) { window.__w290 = 'rejected:' + e.name; });") == "reg-ok",
+        "304: the fetch-alignment service worker registers (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/req').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == WBase() + "/swr/req",
+        "304: SW Request stores the resolved URL (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/guard').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == "false|1|GET|cors",
+        "304: SW Request shares the guard, method and mode alignment (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/imm').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == "TypeError|basic|false|200",
+        "304: SW fetch responses are immutable with type and redirected mapped (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    Check(await W290("fetch('/swr/redir-probe').then(function (r) { return r.text().then(function (t) { window.__w290 = t; }); });") == "true|" + WBase() + "/swr/data|basic|swr-data",
+        "304: SW fetch maps a followed redirect (saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290View.Evaluate("window.__w290 = 'pending'; window.__w2 = new Worker('/slow-worker.js'); window.__w2.onmessage = function (e) { window.__w290 = e.data; };");
+    for (int i = 0; i < 200 && !w290.Requests.Any(r => r.Path == "/w/slow"); i++) { w290View.PumpScriptTasks(); await Task.Delay(25); }
+    Check(w290.Requests.Any(r => r.Path == "/w/slow"), "304: the slow fetch reaches the transport before termination");
+    w290View.Evaluate("try { window.__w2.terminate(); } catch (e) { } window.__w2 = undefined;");
+    for (int i = 0; i < 20; i++) { w290View.PumpScriptTasks(); await Task.Delay(25); }
+    Check((w290View.Evaluate("window.__w290") as string ?? "none") == "pending" && w290View.ActiveWorkerCount == 1,
+        "304: terminate() during an in-flight fetch settles nothing on the dead realm (workers: " + w290View.ActiveWorkerCount + ", saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    w290.ReleaseGate();
+    for (int i = 0; i < 20; i++) { w290View.PumpScriptTasks(); await Task.Delay(25); }
+    Check((w290View.Evaluate("window.__w290") as string ?? "none") == "pending" && w290View.ActiveWorkerCount == 1,
+        "304: the late transport completion still settles nothing (workers: " + w290View.ActiveWorkerCount + ", saw: " + (w290View.Evaluate("window.__w290") as string ?? "none") + ")");
+    EndWorker290();
+    Check(w290View.ActiveWorkerCount == 0, "304: the fetch workers leave no realms (count back to 0)");
+    Console.WriteLine("Browser worker-realm fetch checks passed");
+}
+else Console.WriteLine("304: skipped (no Lexbor/JSC)");
+
+// ---- 305. importScripts(): synchronous classic-script import (Workers
+// Remainder surface 6, Option B with A's cancellation discipline). The
+// worker thread blocks on the host's checked worker-script fetch Task
+// per URL in argument order, evaluating on the worker thread; the
+// per-scope import CTS (cancelled by Close before the gate) releases a
+// parked import on terminate. Refusals map to the decided TypeError
+// (user ruling 2026-12-09), NOT the spec's NetworkError DOMException —
+// the MIME rule itself is spec-aligned (webappapis "fetch a classic
+// worker-imported script" MIME-checks), only the name diverges.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    const string ImportMainJs =
+        "var order = []; importScripts('/i-a.js','/i-b.js','/i-c.js'); order.push('marker'); postMessage(order.join(',') + '|' + (globalThis.gA + globalThis.gB + globalThis.gC));";
+    const string ImportMidJs =
+        "var order = []; try { importScripts('/i-1.js','/i-404.js','/i-3.js'); order.push('no-throw'); } catch (e) { order.push('threw:' + e.name + ':' + e.message); } order.push('done'); postMessage(order.join(','));";
+    const string ImportParseMainJs =
+        "var order = []; try { importScripts('/i-1.js','/i-broken.js','/i-3.js'); order.push('no-throw'); } catch (e) { order.push('threw:' + e.name); } order.push('done'); postMessage(order.join(','));";
+    const string ImportHandlerMainJs =
+        "onmessage = function (e) { importScripts('/i-h.js'); postMessage('h:' + globalThis.H + ':' + e.data); };";
+    const string ImportSlowMainJs =
+        "importScripts('/i-slow.js'); postMessage('imported');";
+    const string ImportMimeMainJs =
+        "try { importScripts('/i-plain.txt'); postMessage('no-throw'); } catch (e) { postMessage('mime:' + e.name); }";
+    const string ImportNestedMainJs =
+        "var order = []; importScripts('/i-outer.js'); order.push('main-after'); postMessage(order.join(','));";
+    const string ImportCloseMainJs =
+        "onmessage = function (e) { postMessage('closing'); close(); var r = importScripts('/i-never.js'); };";
+    const string ImportSwJs =
+        "importScripts('/i-swlib.js'); onfetch = function (e) { if (e.request.url.indexOf('/swi/probe') >= 0) { e.respondWith(new Response('sw:' + globalThis.SWL)); } };";
+    using var w291 = new MiniHttpServer(path =>
+    {
+        if (path == "/i-slow.js") return MiniHttpServer.Gated;
+        return path switch
+        {
+            "/import-main.js" => (200, "Content-Type: application/javascript", ImportMainJs),
+            "/i-a.js" => (200, "Content-Type: application/javascript", "order.push('a'); globalThis.gA = '1';"),
+            "/i-b.js" => (200, "Content-Type: application/javascript", "order.push('b'); globalThis.gB = '2';"),
+            "/i-c.js" => (200, "Content-Type: application/javascript", "order.push('c'); globalThis.gC = '3';"),
+            "/import-mid.js" => (200, "Content-Type: application/javascript", ImportMidJs),
+            "/i-1.js" => (200, "Content-Type: application/javascript", "order.push('A');"),
+            "/i-404.js" => (404, "Content-Type: application/javascript", "missing"),
+            "/i-3.js" => (200, "Content-Type: application/javascript", "order.push('C');"),
+            "/import-pmain.js" => (200, "Content-Type: application/javascript", ImportParseMainJs),
+            "/i-broken.js" => (200, "Content-Type: application/javascript", "this is ((not valid;"),
+            "/import-hmain.js" => (200, "Content-Type: application/javascript", ImportHandlerMainJs),
+            "/i-h.js" => (200, "Content-Type: application/javascript", "globalThis.H = 42;"),
+            "/import-slowmain.js" => (200, "Content-Type: application/javascript", ImportSlowMainJs),
+            "/import-mimemain.js" => (200, "Content-Type: application/javascript", ImportMimeMainJs),
+            "/i-plain.txt" => (200, "Content-Type: text/plain", "globalThis.X = 1;"),
+            "/import-nmain.js" => (200, "Content-Type: application/javascript", ImportNestedMainJs),
+            "/i-outer.js" => (200, "Content-Type: application/javascript", "order.push('outer-before'); importScripts('/i-inner.js'); order.push('outer-after');"),
+            "/i-inner.js" => (200, "Content-Type: application/javascript", "order.push('inner');"),
+            "/import-cmain.js" => (200, "Content-Type: application/javascript", ImportCloseMainJs),
+            "/i-never.js" => (200, "Content-Type: application/javascript", "postMessage('never-ran');"),
+            "/import-sw.js" => (200, "Content-Type: application/javascript", ImportSwJs),
+            "/i-swlib.js" => (200, "Content-Type: application/javascript", "globalThis.SWL = 'lib-ok';"),
+            _ => (200, "Content-Type: text/html", "<title>w291</title><p>w291</p>"),
+        };
+    });
+    var w291Fetcher = new PageFetcher();
+    using var w291View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), w291Fetcher), w291Fetcher, networkGrant);
+    await w291View.NavigateAsync(new Uri($"http://127.0.0.1:{w291.Port}/"));
+    async Task<string?> W291(string script, int budgetMs = 8000)
+    {
+        w291View.Evaluate("window.__w291 = 'pending';" + script);
+        for (int i = 0; i < budgetMs / 25; i++)
+        {
+            w291View.PumpScriptTasks();
+            if (w291View.Evaluate("window.__w291") is string s && s != "pending") return s;
+            await Task.Delay(25);
+        }
+        return null;
+    }
+    void EndWorker291()
+    {
+        try { w291View.Evaluate("try { window.__w.terminate(); } catch (e) { } window.__w = undefined;"); } catch { }
+        w291View.PumpScriptTasks();
+    }
+    Check(await W291("window.__w = new Worker('/import-main.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };") == "a,b,c,marker|123",
+        "305: multi-script in-order evaluation pins exact order a,b,c,marker, with imported globals visible to later worker code (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    var w291Mid = await W291("window.__w = new Worker('/import-mid.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };");
+    Check(w291Mid is not null && w291Mid.StartsWith("A,threw:TypeError", StringComparison.Ordinal) && w291Mid.Contains("/i-404.js") && w291Mid.EndsWith(",done", StringComparison.Ordinal) && !w291Mid.Contains("no-throw") && !w291Mid.Contains(",C,"),
+        "305: the 404 middle import throws TypeError (the decided mapping, not NetworkError); script1's effect stands, script3 never ran, the report carries script2's URL (saw: " + (w291Mid ?? "none") + ")");
+    Check(w291.Requests.Any(r => r.Path == "/i-404.js") && !w291.Requests.Any(r => r.Path == "/i-3.js"),
+        "305: the failing import was fetched, the later one never was");
+    EndWorker291();
+    var w291Parse = await W291("window.__w = new Worker('/import-pmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };");
+    Check(w291Parse == "A,threw:SyntaxError,done" && !w291.Requests.Any(r => r.Path == "/i-3.js"),
+        "305: the parse-error middle import throws the original SyntaxError with the same ordering guarantees (saw: " + (w291Parse ?? "none") + ")");
+    EndWorker291();
+    Check(await W291("window.__w = new Worker('/import-hmain.js'); var seen = []; window.__w.onmessage = function (e) { seen.push(e.data); if (seen.length === 2) window.__w291 = seen.join(','); }; window.__w.postMessage('m1'); window.__w.postMessage('m2');") == "h:42:m1,h:42:m2",
+        "305: importScripts from a message handler round-trips the imported value, preserving order with the second posted message (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    w291View.Evaluate("window.__w291 = 'pending'; window.__w291e = 'none'; window.__w = new Worker('/import-slowmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; }; window.__w.onerror = function (e) { window.__w291e = 'err:' + e.message; };");
+    for (int i = 0; i < 200 && !w291.Requests.Any(r => r.Path == "/i-slow.js"); i++) { w291View.PumpScriptTasks(); await Task.Delay(25); }
+    Check(w291.Requests.Any(r => r.Path == "/i-slow.js"), "305: the slow import reaches the transport before termination");
+    var w291TermWatch = System.Diagnostics.Stopwatch.StartNew();
+    w291View.Evaluate("try { window.__w.terminate(); } catch (e) { } window.__w = undefined;");
+    w291View.PumpScriptTasks();
+    w291TermWatch.Stop();
+    var w291TermMs = w291TermWatch.ElapsedMilliseconds;
+    Check(w291View.ActiveWorkerCount == 0 && w291TermMs < 5000,
+        "305: terminate() during a slow import drops the realm (count back to 0; terminate took " + w291TermMs + "ms, vs the 5 s join worst case)");
+    Check((w291View.Evaluate("window.__w291") as string ?? "none") == "pending",
+        "305: the slow script's effects never appear (no 'imported' posted)");
+    Check((w291View.Evaluate("window.__w291e") as string ?? "none") == "none",
+        "305: no error event fires after termination during a slow import");
+    w291.ReleaseGate();
+    for (int i = 0; i < 20; i++) { w291View.PumpScriptTasks(); await Task.Delay(25); }
+    Check((w291View.Evaluate("window.__w291") as string ?? "none") == "pending" && (w291View.Evaluate("window.__w291e") as string ?? "none") == "none" && w291View.ActiveWorkerCount == 0,
+        "305: the late import completion stays silent (observed terminate settle: " + w291TermMs + "ms)");
+    Check(await W291("window.__w = new Worker('/import-mimemain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };") == "mime:TypeError",
+        "305: non-JS MIME import throws the decided TypeError shape (same family as 285's /plain-worker.js row), not a hang or silent skip (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    Check(await W291("window.__w = new Worker('/import-nmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; };") == "outer-before,inner,outer-after,main-after",
+        "305: nested import evaluates the nested script in place, in order (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    Check(await W291("window.__w = new Worker('/import-cmain.js'); window.__w.onmessage = function (e) { window.__w291 = e.data; }; window.__w.postMessage('go');") == "closing"
+        && !w291.Requests.Any(r => r.Path == "/i-never.js"),
+        "305: importScripts on a closed scope returns undefined via the closed guard and evaluates nothing (no fetch for the never-URL; saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    EndWorker291();
+    Check(w291View.ActiveWorkerCount == 0, "305: the closed worker leaves no realm behind");
+    Check(await W291("navigator.serviceWorker.register('/import-sw.js', { scope: '/swi/' }).then(function () { return fetch('/swi/probe').then(function (r) { return r.text(); }); }).then(function (t) { window.__w291 = t; }, function (e) { window.__w291 = 'rejected:' + e.name; });") == "sw:lib-ok",
+        "305: a service worker whose top-level script runs importScripts registers and intercepts with the imported binding (saw: " + (w291View.Evaluate("window.__w291") as string ?? "none") + ")");
+    Check(w291View.ActiveWorkerCount == 0, "305: no worker realms leak past the suite");
+    Check(w291View.ActiveServiceWorkerCount == 1, "305: one service realm tracked after the import registration");
+    Console.WriteLine("Browser worker importScripts checks passed");
+}
+else Console.WriteLine("305: skipped (no Lexbor/JSC)");
 
 
 

@@ -184,6 +184,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private readonly ConcurrentDictionary<string, WorkerRecord> workers = new();
     private int workerSeq;
+    /// <summary>Outbox for worker-to-page completions (worker messages and
+    /// errors, surface 6 lock-ordering fix): a worker thread reports while
+    /// holding the worker gate, and the page thread can hold the page gate
+    /// while waiting for that same worker gate (terminate() from page
+    /// script → Close). Posting the report through QueueTask there would
+    /// ABBA-deadlock, so reports go through TryQueueTask and, when the page
+    /// gate is momentarily held, park here for the page pump to re-post.
+    /// The handoff never blocks the worker thread. Per-worker order holds:
+    /// older outboxed items always post before newer direct ones.</summary>
+    private readonly ConcurrentQueue<(PageContext context, JavaScriptCoreEngine engine, Action task)> workerCompletions = new();
+    private int workerCompletionDrain;
     private readonly ServiceWorkerRegistry serviceWorkerRegistry;
     private readonly ServiceWorkerBridgeImpl serviceWorkerBridge;
 
@@ -1017,7 +1028,57 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         RecordHistoryOnPublish(context);
         Stage(context, "published");
         if (old is not null) { TerminateWorkersFor(old); UnregisterTraceContext(old); old.Dispose(); }
+        // The client set can only have shrunk here (the old page is
+        // gone): waiting service workers whose last user went away are
+        // tried for activation (the unload analogue).
+        serviceWorkerRegistry.OnClientSetChanged();
         PagePublished?.Invoke();
+    }
+
+    /// <summary>The current page's URL, or null when no live page has
+    /// one. The registry reads this to decide whether a registration is
+    /// still used by a client.</summary>
+    internal string? CurrentPageUrl
+    {
+        get
+        {
+            lock (gate)
+            {
+                var context = current;
+                if (context is null || context.IsDisposed || context.Uri is null) return null;
+                return context.Uri.AbsoluteUri;
+            }
+        }
+    }
+
+    /// <summary>The view's service-worker client snapshot: the current
+    /// committed page, if any. The id is minted per page context
+    /// ("client-" + generation): stable for the page's lifetime, gone
+    /// with it. The building context is not yet a client.</summary>
+    internal (string Id, string Url)? GetServiceWorkerClient()
+    {
+        lock (gate)
+        {
+            var context = current;
+            if (context is null || context.IsDisposed || context.Uri is null) return null;
+            return ("client-" + context.Generation, context.Uri.AbsoluteUri);
+        }
+    }
+
+    /// <summary>Best-effort controller refresh on the current page after
+    /// a service-worker activation (e.g. skipWaiting with the client
+    /// open): its controller may have swapped versions under the same
+    /// scope, which the bindings report as controllerchange.</summary>
+    internal void NoteServiceWorkerActivation(string scope)
+    {
+        PageContext? context;
+        lock (gate) { context = current; }
+        if (context is null || context.IsDisposed) return;
+        QueueSwCompletion(context, () =>
+        {
+            try { context.JsEngine?.NoteServiceWorkerControllerChanged(); }
+            catch { /* a reporting failure never breaks activation */ }
+        });
     }
 
     private void RecordHistoryOnPublish(PageContext context)
@@ -4446,6 +4507,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (OwnerPumpEnabled && context.ExecutionOwner is { } owner)
         {
             PulseFrameIfRequested(context);
+            DrainWorkerCompletions();
             owner.Signal();
             if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } ownerDoc && ownerDoc.Version != context.ImageDiscoveryVersion)
                 StartImageCollection(context, context.Uri, postScript: true);
@@ -4453,6 +4515,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         var pumpWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         PulseFrameIfRequested(context);
+        DrainWorkerCompletions();
         var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
         if (pumpWatch is not null) WheelTrace.Log($"pump ran {count} task(s) in {pumpWatch.ElapsedMilliseconds}ms");
         if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
@@ -4473,11 +4536,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (OwnerPumpEnabled && context.ExecutionOwner is { } ownerSignal)
         {
             PulseFrameIfRequested(context);
+            DrainWorkerCompletions();
             ownerSignal.Signal();
             return 0;
         }
         if (context.JsEngine is not { } engine) return 0;
         PulseFrameIfRequested(context);
+        DrainWorkerCompletions();
         if (!engine.TryRunTasks(maxTasks, out var count))
         {
             WheelTrace.Log("pump skipped: gate busy");
@@ -4538,7 +4603,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, idb: (fetcher as PageFetcher)?.IdbDatabases);
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context), idb: (fetcher as PageFetcher)?.IdbDatabases);
         return context.JsEngine;
     }
 
@@ -4651,24 +4716,82 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return TextDecoding.DecodeBytes(fetched.Bytes, fetched.CharacterSet);
     }
 
+    /// <summary>The surface-6 importScripts fetch capability for one page
+    /// context: the same checked `FetchWorkerScriptAsync` the initial
+    /// load uses, bound so the worker thread can block on it directly
+    /// (Option B). The page context token joins the scope's import CTS so
+    /// page teardown abandons a parked import exactly like terminate does.
+    /// A host refusal crosses the Core boundary as
+    /// <see cref="WorkerImportException"/> with the main-load refusal name
+    /// preserved (the decided `TypeError`, user ruling 2026-12-09); the
+    /// importing URL joins the message because imports have no
+    /// error-event filename channel to carry it.</summary>
+    internal Func<Uri, CancellationToken, Task<string>> ImportScriptFetcher(PageContext context) => async (Uri target, CancellationToken importToken) =>
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(context.Token, importToken);
+        try
+        {
+            return await FetchWorkerScriptAsync(context, target, linked.Token).ConfigureAwait(false);
+        }
+        catch (WorkerScriptException ex)
+        {
+            throw new WorkerImportException(ex.ErrorName, ex.Message + " (importing '" + target.AbsoluteUri + "').");
+        }
+    };
+
     private static string SerializePageOrigin(PageContext context) =>
         PageOrigin.Serialize(context.Uri) ?? "null";
+
+    /// <summary>Posts a worker-to-page completion (a message or an error
+    /// report) onto the page engine's queue without ever blocking the
+    /// caller on the page gate. The caller is a worker thread holding its
+    /// worker gate; the page thread may hold the page gate while blocked
+    /// on that same worker gate (terminate → Close), so a blocking post
+    /// here would ABBA-deadlock (surface-6 terminate-during-import hang).
+    /// The fast path posts directly when the page gate is free (today's
+    /// timing); otherwise the completion parks in the lock-free outbox for
+    /// the page pump to re-post. Never throws; a torn-down page drops.</summary>
+    private void PostWorkerCompletion(PageContext context, JavaScriptCoreEngine engine, Action task)
+    {
+        DrainWorkerCompletions();
+        if (engine.TryQueueTask(task)) return;
+        if (context.IsDisposed) return;
+        workerCompletions.Enqueue((context, engine, task));
+        DrainWorkerCompletions();
+    }
+
+    /// <summary>Re-posts parked worker completions in order, without ever
+    /// blocking on the page gate: stops at the first completion whose gate
+    /// is still held (it stays parked for a later pump) and drops
+    /// completions whose page is gone. Single drainer (atomic flag); safe
+    /// from any thread, including a worker thread holding its worker gate.</summary>
+    private void DrainWorkerCompletions()
+    {
+        if (workerCompletions.IsEmpty) return;
+        if (Interlocked.Exchange(ref workerCompletionDrain, 1) != 0) return;
+        try
+        {
+            while (workerCompletions.TryPeek(out var pending))
+            {
+                if (pending.context.IsDisposed) { workerCompletions.TryDequeue(out _); continue; }
+                if (!pending.engine.TryQueueTask(pending.task)) break;
+                workerCompletions.TryDequeue(out _);
+            }
+        }
+        finally { Interlocked.Exchange(ref workerCompletionDrain, 0); }
+    }
 
     private void OnWorkerMessage(PageContext context, string id, string? dataJson, string origin)
     {
         if (context.IsDisposed) return;
         var engine = context.JsEngine;
         if (engine is null) return;
-        try
+        PostWorkerCompletion(context, engine, () =>
         {
-            engine.QueueTask(() =>
-            {
-                if (context.IsDisposed) return;
-                try { engine.DispatchWorkerMessage(id, dataJson, origin); }
-                catch { /* a dead page never receives the message */ }
-            });
-        }
-        catch (ObjectDisposedException) { /* the page is gone; the message is dropped */ }
+            if (context.IsDisposed) return;
+            try { engine.DispatchWorkerMessage(id, dataJson, origin); }
+            catch { /* a dead page never receives the message */ }
+        });
     }
 
     private void FireWorkerError(PageContext context, string id, string message, string filename)
@@ -4676,16 +4799,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.IsDisposed) return;
         var engine = context.JsEngine;
         if (engine is null) return;
-        try
+        PostWorkerCompletion(context, engine, () =>
         {
-            engine.QueueTask(() =>
-            {
-                if (context.IsDisposed) return;
-                try { engine.DispatchWorkerError(id, message, filename, 0, 0); }
-                catch { /* a dead page never receives the error */ }
-            });
-        }
-        catch (ObjectDisposedException) { /* the page is gone; the error is dropped */ }
+            if (context.IsDisposed) return;
+            try { engine.DispatchWorkerError(id, message, filename, 0, 0); }
+            catch { /* a dead page never receives the error */ }
+        });
     }
 
     private void TerminateWorkersFor(PageContext context)
@@ -4774,7 +4893,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 WorkerScope scope;
                 try
                 {
-                    scope = new WorkerScope(scriptTarget.AbsoluteUri, SerializePageOrigin(context));
+                    // Dedicated-worker fetch (surface 5): the realm rides
+                    // the host's SkipServiceWorkers bridge — a worker's
+                    // own fetch reaches the checked transport directly.
+                    // Surface 6 threads the synchronous importScripts
+                    // fetch beside it: the same checked worker-script
+                    // load the initial fetch uses, bound to this page
+                    // context (one host function serves both globals).
+                    scope = WorkerScope.CreateDedicatedWorker(scriptTarget.AbsoluteUri, SerializePageOrigin(context), view.WorkerNetworkBridge(context), view.ImportScriptFetcher(context));
                 }
                 catch (Exception ex)
                 {
@@ -4977,6 +5103,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public WorkerRegistrationInfo? LookupRegistration(string scope)
         {
             try { return view.serviceWorkerRegistry.LookupRegistration(scope); }
+            catch { return null; }
+        }
+
+        public WorkerRegistrationInfo? WaitingFor(string scope)
+        {
+            try { return view.serviceWorkerRegistry.WaitingFor(scope); }
             catch { return null; }
         }
 
