@@ -785,6 +785,29 @@ internal sealed partial class DomBindings
         return rect;
     }
 
+    /// <summary>SVGElement.createSVGRect(): the SVG 1.1 factory
+    /// for a detached SVGRect, defined zero-initialised. Pages
+    /// (D3-era survey code among them) call it off any SVG
+    /// element, and a missing function throws where Chrome
+    /// returns an object, so the host carries it on
+    /// SVGElement.prototype like focus/blur above.</summary>
+    private static IntPtr CallCreateSVGRect(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var rect = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        void Set(string name)
+        {
+            var jsName = JSStringCreateWithUTF8CString(name);
+            JSObjectSetProperty(ctx, rect, jsName, JSValueMakeNumber(ctx, 0), 0, out _);
+            JSStringRelease(jsName);
+        }
+        Set("x");
+        Set("y");
+        Set("width");
+        Set("height");
+        return rect;
+    }
+
     private static IntPtr CallGetAttribute(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;

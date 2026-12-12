@@ -6234,6 +6234,39 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return false;
         }
 
+        public (double X, double Y, double Width, double Height)? GetTransformedBorderBoxRect(string nodeId)
+        {
+            if (context.Layout is not { } layout) return null;
+            var transforms = context.Committed?.Transforms;
+            double left = double.PositiveInfinity, top = double.PositiveInfinity;
+            double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
+            foreach (var fragment in layout.Fragments)
+            {
+                if (fragment.SourceNodeId is not { } ownId) continue;
+                // List markers are not part of the border box:
+                // Chrome's getBoundingClientRect excludes them, so
+                // marker fragments stay out of the union (the same
+                // rule the compare's client boxes use).
+                if (fragment.MarkerText is not null || fragment.MarkerGlyph != ListMarkerGlyph.None) continue;
+                bool counts = ownId == nodeId
+                    || (fragment.SplitUnionFor is { } splitTargets && ContainsId(splitTargets, nodeId));
+                if (!counts) continue;
+                var box = fragment.BorderBox;
+                // Each fragment maps through the measured node's
+                // own matrix (its own, or the split ancestor's),
+                // exactly as the compare's client boxes do.
+                double cl = box.X, ct = box.Y, cr = box.X + box.Width, cb = box.Y + box.Height;
+                if (transforms is not null && transforms.TryGetValue(nodeId, out var matrix))
+                {
+                    var mapped = matrix.MapRect(new SKRect((float)box.X, (float)box.Y, (float)(box.X + box.Width), (float)(box.Y + box.Height)));
+                    cl = mapped.Left; ct = mapped.Top; cr = mapped.Right; cb = mapped.Bottom;
+                }
+                left = Math.Min(left, cl); top = Math.Min(top, ct);
+                right = Math.Max(right, cr); bottom = Math.Max(bottom, cb);
+            }
+            return double.IsFinite(left) ? (left, top, right - left, bottom - top) : null;
+        }
+
         public (double X, double Y, double Width, double Height) GetViewportRect()
         {
             var (x, y) = view.ScrollOffset;

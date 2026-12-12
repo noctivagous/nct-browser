@@ -286,4 +286,32 @@ else Console.WriteLine("221: skipped (no Lexbor) - gradient image checks not run
 
 // ---------------------------------------------------------------------
     }
+
+    // 308b: SVGElement.createSVGRect (the carried lead). The SVG 1.1
+    // factory was absent from the host surface, so survey code
+    // calling it off any SVG element threw where Chrome returns a
+    // zero rect. It now rides SVGElement.prototype like
+    // focus/blur; the rect is detached (mutating it touches
+    // nothing).
+    internal static async Task Section308b()
+    {
+    if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    {
+    var scan308Fetcher = new Scan308Fetcher();
+    using var scan308View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), scan308Fetcher), scan308Fetcher, networkGrant);
+    await scan308View.NavigateAsync(new Uri("http://scan308.test/"));
+    scan308View.Relayout(1280, 800);
+    double SvgRect308(string expr) => scan308View.Evaluate(expr) as double? ?? double.NaN;
+    Check(scan308View.Evaluate("typeof document.getElementById('svg1').createSVGRect") as string == "function"
+        && scan308View.Evaluate("typeof document.getElementById('svgRect1').createSVGRect") as string == "function",
+        "308b: createSVGRect resolves off the svg root and off a rect child (SVGElement.prototype carries it)");
+    Check(SvgRect308("document.getElementById('svg1').createSVGRect().x") == 0
+        && SvgRect308("document.getElementById('svg1').createSVGRect().y") == 0
+        && SvgRect308("document.getElementById('svg1').createSVGRect().width") == 0
+        && SvgRect308("document.getElementById('svg1').createSVGRect().height") == 0,
+        $"308b: the created rect is the defined zero rect ({SvgRect308("document.getElementById('svg1').createSVGRect().width")}x{SvgRect308("document.getElementById('svg1').createSVGRect().height")})");
+    Console.WriteLine("scanline 308b createSVGRect checks passed");
+    }
+    else Console.WriteLine("308: skipped (no Lexbor/JSC)");
+    }
 }

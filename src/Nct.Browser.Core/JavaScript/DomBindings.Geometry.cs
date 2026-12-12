@@ -183,7 +183,12 @@ internal sealed partial class DomBindings
     private RectD ClientRectOf(BrowserDocument.Node node)
     {
         var viewport = ViewportRectD();
-        return layout?.GetBorderBoxRect(node.Id) is { } r
+        // Script measurement reads the painted box: the union
+        // mapped through the composed transform map (the lead
+        // this item fixes: the map was stored but never applied
+        // here). Hosts without a transform map answer the plain
+        // border box through the bridge default.
+        return layout?.GetTransformedBorderBoxRect(node.Id) is { } r
             ? new RectD(r.X - viewport.X, r.Y - viewport.Y, r.Width, r.Height)
             : new RectD(0, 0, 0, 0);
     }
@@ -431,7 +436,7 @@ internal sealed partial class DomBindings
     {
         if (state.Targets.Count == 0) return;
         var root = state.Root is { } rootNode
-            ? (layout?.GetBorderBoxRect(rootNode.Id) is { } rr ? new RectD(rr.X, rr.Y, rr.Width, rr.Height) : new RectD(0, 0, 0, 0))
+            ? (layout?.GetTransformedBorderBoxRect(rootNode.Id) is { } rr ? new RectD(rr.X, rr.Y, rr.Width, rr.Height) : new RectD(0, 0, 0, 0))
             : ViewportRectD();
         double Margin((double Value, bool Percent) margin, double basis) => margin.Percent ? margin.Value * basis / 100.0 : margin.Value;
         var expanded = new RectD(
@@ -443,7 +448,7 @@ internal sealed partial class DomBindings
         var entries = new List<IntPtr>();
         foreach (var target in state.Targets.Values)
         {
-            var doc = layout?.GetBorderBoxRect(target.Node.Id) is { } r ? new RectD(r.X, r.Y, r.Width, r.Height) : new RectD(0, 0, 0, 0);
+            var doc = layout?.GetTransformedBorderBoxRect(target.Node.Id) is { } r ? new RectD(r.X, r.Y, r.Width, r.Height) : new RectD(0, 0, 0, 0);
             var ix = Math.Max(doc.X, expanded.X);
             var iy = Math.Max(doc.Y, expanded.Y);
             var iw = Math.Min(doc.Right, expanded.Right) - ix;

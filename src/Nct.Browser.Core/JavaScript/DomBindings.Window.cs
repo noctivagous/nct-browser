@@ -2119,7 +2119,8 @@ internal sealed partial class DomBindings
             ("style", GetStyle, null));
         DefineRegisteredMethods(svgElementPrototype, ReceiverBrand.SvgElement,
             ("focus", CallFocus, 0),
-            ("blur", CallBlur, 0));
+            ("blur", CallBlur, 0),
+            ("createSVGRect", CallCreateSVGRect, 0));
         DefineRegisteredAccessors(svgAElementPrototype, ReceiverBrand.SvgAElement,
             ("href", GetSvgHref, null),
             ("rel", GetRel, SetRel));

@@ -876,6 +876,57 @@ internal sealed class NavStubFetcher : PageFetcher
     }
 }
 
+/// <summary>Serves the scanline section-308a fixture (intrinsic
+/// min-content under nowrap with a forced break): the Wikipedia
+/// sister-projects list shape reduced to one flex item plus three
+/// width:min-content probes (break, space, longest-only).</summary>
+sealed class Scan308Fetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0}
+#spl{display:flex;flex-wrap:wrap;width:1200px;margin:0;padding:0;list-style:none}
+#spl li{display:inline-block;white-space:nowrap;flex:1 0 25%;min-width:20em}
+#spl li>div{display:inline-block;vertical-align:middle;padding:6px 4px}
+.logo{width:50px}
+.probe{white-space:nowrap;width:min-content}
+.probe>div{display:inline-block;vertical-align:middle;padding:6px 4px}
+</style></head><body>
+<ul id="spl">
+<li id="sli"><div class="logo">L</div><div><span>Commons</span><br>Free media repository</div></li>
+</ul>
+<svg id="svg1" width="100" height="50"><rect id="svgRect1" x="10" y="10" width="20" height="20"></rect></svg>
+<div id="tplain" style="width:100px;height:40px"></div>
+<div id="tmoved" style="width:100px;height:40px;transform:translate(30px,20px)"></div>
+<div id="tscaled" style="width:100px;height:40px;transform:scale(2)"></div>
+<div class="probe" id="sliMin"><div class="logo">L</div><div><span>Commons</span><br>Free media repository</div></div>
+<div class="probe" id="sliConcat"><div class="logo">L</div><div><span>Commons Free media repository</span></div></div>
+<div class="probe" id="sliLongest"><div class="logo">L</div><div><span>Free media repository</span></div></div>
+</body></html>
+""";
+
+    private static FetchedPage Serve(Uri uri) => uri.AbsolutePath switch
+    {
+        "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+        _ => new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>()),
+    };
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
 internal partial class Program
 {
 

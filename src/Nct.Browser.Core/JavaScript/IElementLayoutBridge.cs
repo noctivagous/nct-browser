@@ -43,9 +43,19 @@ public interface IElementLayoutBridge
 
     /// <summary>The element's border-box rect in document
     /// coordinates (the union of its fragments), or null when it
-    /// has no laid-out fragments. Backs getBoundingClientRect and
-    /// the layout observers.</summary>
+    /// has no laid-out fragments. Backs the layout observers and
+    /// the offset path; script measurement of the painted box
+    /// goes through GetTransformedBorderBoxRect below.</summary>
     (double X, double Y, double Width, double Height)? GetBorderBoxRect(string nodeId) => null;
+
+    /// <summary>The element's border box mapped through the
+    /// composed transform map (the axis-aligned bound of the
+    /// transformed boxes): backs getBoundingClientRect,
+    /// getClientRects and elementFromPoint. CSS Transforms 1
+    /// measures the painted box, which the paint layer already
+    /// uses; the default answers the plain border box, which is
+    /// exact for hosts with no transform map.</summary>
+    (double X, double Y, double Width, double Height)? GetTransformedBorderBoxRect(string nodeId) => GetBorderBoxRect(nodeId);
 
     /// <summary>The viewport in document coordinates: the scroll
     /// offset and the last laid-out viewport size. The default is

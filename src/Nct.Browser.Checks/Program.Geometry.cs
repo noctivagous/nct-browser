@@ -353,4 +353,34 @@ else Console.WriteLine("120: skipped (no Lexbor/JSC)");
 // against Chrome's 0).
         return Task.CompletedTask;
     }
+
+    // 308c: transforms applied to script measurement (the lead:
+    // the composed map was stored for paint and hit-test but
+    // getBoundingClientRect read the untransformed union). The
+    // bridge now maps each fragment through the measured node's
+    // own matrix, the same mapping the compare's client boxes
+    // use; offsetWidth is untouched (it stays the layout size).
+    internal static async Task Section308c()
+    {
+    if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    {
+    var scan308Fetcher = new Scan308Fetcher();
+    using var scan308View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), scan308Fetcher), scan308Fetcher, networkGrant);
+    await scan308View.NavigateAsync(new Uri("http://scan308.test/"));
+    scan308View.Relayout(1280, 800);
+    double Rect308(string id, string dim) => double.Parse((string)scan308View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect308("tmoved", "left") - Rect308("tplain", "left") - 30) < 0.6
+        && Math.Abs(Rect308("tmoved", "width") - Rect308("tplain", "width")) < 0.6
+        && Math.Abs(Rect308("tmoved", "height") - Rect308("tplain", "height")) < 0.6,
+        $"308c: a translated box measures at its painted position (moved left {Rect308("tmoved", "left")}, plain left {Rect308("tplain", "left")})");
+    Check(Math.Abs(Rect308("tscaled", "width") - 2 * Rect308("tplain", "width")) < 0.6
+        && Math.Abs(Rect308("tscaled", "height") - 2 * Rect308("tplain", "height")) < 0.6,
+        $"308c: a scaled box measures its painted size (scaled {Rect308("tscaled", "width")}x{Rect308("tscaled", "height")})");
+    Check(Math.Abs(Rect308("tplain", "width") - 100) < 0.6
+        && Math.Abs((scan308View.Evaluate("document.getElementById('tplain').offsetWidth") as double? ?? double.NaN) - 100) < 0.6,
+        "308c: the untransformed box and offsetWidth are unchanged by the mapping");
+    Console.WriteLine("scanline 308c transform measurement checks passed");
+    }
+    else Console.WriteLine("308: skipped (no Lexbor/JSC)");
+    }
 }

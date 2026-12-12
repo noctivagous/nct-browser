@@ -636,6 +636,7 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callCanvasToDataUrl = CallCanvasToDataUrl;
     private static readonly CallAsFunctionCallback callGetAttribute = CallGetAttribute;
     private static readonly CallAsFunctionCallback callGetBBox = CallGetBBox;
+    private static readonly CallAsFunctionCallback callCreateSVGRect = CallCreateSVGRect;
     private static readonly CallAsFunctionCallback callSetAttribute = CallSetAttribute;
     private static readonly CallAsFunctionCallback callRemoveAttribute = CallRemoveAttribute;
     private static readonly CallAsFunctionCallback callHasAttribute = CallHasAttribute;

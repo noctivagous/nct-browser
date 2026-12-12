@@ -731,4 +731,35 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks not run");
     }
+
+    // ---- 308. Scanline-census fixes (the item's own step-3 pins) ----
+    // 308a: intrinsic min-content under nowrap with a forced break
+    // (the en.wikipedia.org failure; LED-137's mechanism). A
+    // sister-projects list item is an inline-block with
+    // white-space:nowrap holding a logo div and a caption div with
+    // a <br> between its segments. The max-content walk flushes its
+    // run at the break (148.4 here) but the min-content walk
+    // concatenated across it (217.7), so the shrink-wrap fit threw
+    // ArgumentException and the whole compare died with zero paired
+    // boxes. The fix flushes the min run at forced breaks (and
+    // restarts the nowrap sum there), mirroring the max walk.
+    internal static async Task Section308a()
+    {
+    if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    {
+    var scan308Fetcher = new Scan308Fetcher();
+    using var scan308View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), scan308Fetcher), scan308Fetcher, networkGrant);
+    await scan308View.NavigateAsync(new Uri("http://scan308.test/"));
+    scan308View.Relayout(1280, 800);
+    double Rect308(string id, string dim) => double.Parse((string)scan308View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect308("spl", "width") - 1200) < 1.0,
+        $"308a: the fixture flex list lays out instead of throwing (spl width {Rect308("spl", "width")}, want 1200)");
+    Check(Rect308("sliMin", "width") < Rect308("sliConcat", "width") - 1.0,
+        $"308a: the forced break splits the nowrap min-content run (br {Rect308("sliMin", "width")} vs space {Rect308("sliConcat", "width")})");
+    Check(Math.Abs(Rect308("sliMin", "width") - Rect308("sliLongest", "width")) < 0.6,
+        $"308a: the min-content width is the longest forced-break segment ({Rect308("sliMin", "width")} vs longest-only {Rect308("sliLongest", "width")})");
+    Console.WriteLine("scanline 308a intrinsic forced-break checks passed");
+    }
+    else Console.WriteLine("308: skipped (no Lexbor/JSC)");
+    }
 }
