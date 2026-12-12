@@ -736,7 +736,7 @@
 
     <section class="grid intro-block" aria-label="Introduction">
       <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
-      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,507 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,686 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
 
     <section class="grid features" aria-label="Features, by state">
@@ -855,7 +855,7 @@
         <div class="fm-row">
           <div class="fm-name">Workers</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot: dedicated workers run on their own thread (loadable from blob:/data: URLs) with message round-trips, error events and terminate(); service workers have a pilot runtime with registration, lifecycle and fetch-event interception but no Cache Storage, and registrations die with the process; module workers, worker-initiated fetch, shared workers and transferables are named gaps</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a pilot grown closer to the full surface: dedicated workers run on their own thread (loadable from blob:/data: URLs) with structured-clone message round-trips and MessagePort transfer, error events and terminate(); service workers have a runtime with registration, the waiting phase with skipWaiting, waitUntil capture, clients.matchAll/get and fetch-event interception, and Cache Storage works across window and worker realms over an origin-scoped in-memory store, with install-time puts readable from either side; worker-realm fetch and importScripts() are built and gated; registrations still die with the process, and module workers, shared workers and general transferables stay out</div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
