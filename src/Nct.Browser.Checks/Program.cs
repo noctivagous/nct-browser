@@ -685,7 +685,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         ("overflow-spill", "<div id='prefix-bail' style='overflow:hidden;height:10px'><div style='height:100px'>spill</div></div>"),
         ("overflow-scroll-container", "<div id='prefix-bail' style='overflow:auto;height:10px'><div style='height:100px'>scroll</div></div>"),
         ("overflow-display-contents", "<div id='prefix-bail' style='display:contents;overflow:hidden'><span>text</span></div>"),
-        ("overflow-rule-pseudo", "<style>#prefix-bail::before{content:'x'}</style><hr id='prefix-bail'>"),
+        ("overflow-rule-pseudo", "<div id='prefix-bail'><style>#inner-rule::before{content:'x'}</style><hr id='inner-rule'></div>"),
         ("overflow-unlocatable", "<div id='prefix-bail' style='display:none;overflow:hidden'></div>"),
         ("overflow-zero-radius", "<hr id='prefix-bail' style='width:0;height:0;border-radius:50%'>"),
     };
@@ -712,8 +712,14 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
                 "307: viewport prefix: " + name + " fallback geometry matches single-pass layout");
             using var bailedSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
             using var singleSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
-            prefixFenceView.Paint(bailedSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
-            singlePassView.Paint(singleSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            var priorSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+            try
+            {
+                BrowserPageView.SnapshotPaintEnabled = false;
+                prefixFenceView.Paint(bailedSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+                singlePassView.Paint(singleSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            }
+            finally { BrowserPageView.SnapshotPaintEnabled = priorSnapshotPaint; }
             using var bailedImage = bailedSurface.Snapshot();
             using var singleImage = singleSurface.Snapshot();
             using var bailedData = bailedImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
