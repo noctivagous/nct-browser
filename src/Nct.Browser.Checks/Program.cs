@@ -677,6 +677,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         ("outline", "<div id='prefix-bail' style='outline:5px solid red'>x</div>"),
         ("border-radius", "<div id='prefix-bail' style='border-top-left-radius:50%'>x</div>"),
         ("negative-margin", "<div id='prefix-bail' style='margin-top:-1px'>x</div>"),
+        ("transition-longhand", "<div id='prefix-bail' style='transition-property:all;transition-duration:1s'>x</div>"),
     };
     foreach (var (name, markup) in bailFixtures)
     {
