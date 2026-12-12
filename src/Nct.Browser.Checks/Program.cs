@@ -680,6 +680,12 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         ("transition-longhand", "<div id='prefix-bail' style='transition-property:all;transition-duration:1s'>x</div>"),
         ("generated-quote-before-stop", "<q id='prefix-bail'>quoted</q>"),
         ("preceding-counter-feeds-viewport", "<div id='prefix-bail' style='counter-increment:chapter'><style>#prefix-bail::before,#top::before{content:counter(chapter)}</style></div>"),
+        ("overflow-ancestor", "<div id='prefix-bail' style='height:10px;overflow:hidden'><div style='height:80px'>clipped</div></div>"),
+        ("overflow-after-stop", "<div id='prefix-bail'><div style='height:2000px'></div><div style='overflow:hidden;height:5px'>late</div></div>"),
+        ("overflow-spill", "<div id='prefix-bail' style='overflow:hidden;height:10px'><div style='height:100px'>spill</div></div>"),
+        ("overflow-scroll-container", "<div id='prefix-bail' style='overflow:auto;height:10px'><div style='height:100px'>scroll</div></div>"),
+        ("overflow-display-contents", "<div id='prefix-bail' style='display:contents;overflow:hidden'><span>text</span></div>"),
+        ("overflow-rule-pseudo", "<style>#prefix-bail::before{content:'x'}</style><hr id='prefix-bail'>"),
     };
     foreach (var (name, markup) in bailFixtures)
     {
@@ -712,6 +718,45 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         }
         prefixFenceView.Evaluate("document.getElementById('prefix-bail').remove()");
         prefixFenceView.Relayout(400, 768);
+    }
+    // The only overflow exemption is a proven empty rule. Capture the
+    // provisional frame before any geometry query forces completion.
+    {
+        var html = "<style>body{margin:0} #top{width:100px;height:40px}</style><hr id='empty-rule'><div id='top'></div>" + blocks + "<div id='bottom' style='height:42px'></div>";
+        using var ruleView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        using var ruleControl = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        ruleView.SetViewport(400, 768); ruleControl.SetViewport(400, 768);
+        await ruleView.LoadBytesAsync(Encoding.UTF8.GetBytes(html));
+        await ruleControl.LoadBytesAsync(Encoding.UTF8.GetBytes(html));
+        ruleView.Evaluate("document.getElementById('top').style.width='101px'");
+        ruleControl.Evaluate("document.getElementById('top').style.width='101px'");
+        Check(ruleView.PublishProvisionalForChecks() && ruleView.HasProvisionalLayout,
+            "307: empty overflow rule publishes provisional layout");
+        var savedSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+        try
+        {
+            BrowserPageView.SnapshotPaintEnabled = false;
+            using var a = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            ruleView.Paint(a.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            Check(ruleView.HasProvisionalLayout, "307: empty overflow rule actually paints the provisional frame");
+            using var ai = a.Snapshot(); using var ad = ai.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            const string geometry = "JSON.stringify([document.getElementById('top').offsetWidth,document.getElementById('bottom').offsetHeight])";
+            var actual = ruleView.Evaluate(geometry) as string;
+            var expected = ruleControl.Evaluate(geometry) as string;
+            Check(actual == expected && actual == "[101,42]" && !ruleView.HasProvisionalLayout,
+                "307: empty overflow rule preserves complete geometry");
+            using var b = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            ruleControl.Paint(b.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            using var bi = b.Snapshot(); using var bd = bi.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            Check(ad.ToArray().SequenceEqual(bd.ToArray()), "307: empty overflow rule provisional pixels match full paint");
+            ruleView.Evaluate("document.getElementById('top').style.width='102px'");
+            Check(ruleView.PublishProvisionalForChecks(), "307: empty overflow rule publishes before mutation");
+            ruleView.Evaluate("document.getElementById('empty-rule').appendChild(document.createElement('span'))");
+            using var c = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            ruleView.Paint(c.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            Check(!ruleView.HasProvisionalLayout, "307: mutation between proof and paint discards the prefix");
+        }
+        finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshotPaint; }
     }
     // A generated-content diagnostic after the stop boundary may be
     // ignored only for this frame. Compare gated paint and both visible

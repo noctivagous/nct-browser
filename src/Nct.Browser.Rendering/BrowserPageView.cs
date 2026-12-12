@@ -6427,7 +6427,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     // This is a proof gate, not a list of features that layout supports.
     // A prefix must not be published when later boxes can alter its pixels.
     public static int PrefixMinimumBytes = 65536;
-    private static string? PrefixBailReason(GeneratedBoxes boxes, IReadOnlyDictionary<string, ComputedStyle> styles,
+    private static string? PrefixBailReason(BrowserDocument document, GeneratedBoxes boxes, IReadOnlyDictionary<string, ComputedStyle> styles,
         out Dictionary<string, string> regionBails)
     {
         regionBails = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -6454,7 +6454,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (found.Count != sources.Count) return "box-diagnostics";
         }
         if (CssVisualEffects.UsesEffects(styles)) return "visual-effects";
-        if (OverflowClip.UsesOverflow(styles)) return "overflow-clipping";
+        if (!OverflowClip.OnlyEmptyRules(document, boxes, styles)) return "overflow-clipping";
         // An omitted box can cast a shadow back into the viewport.
         if (FragmentPainter.ComputeShadowNodes(styles).Count != 0) return "box-shadow";
         foreach (var box in boxes.All)
@@ -6688,7 +6688,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
         if (prefixOnly)
         {
-            var reason = PrefixBailReason(boxes, styles, out var regionBails);
+            var reason = PrefixBailReason(document, boxes, styles, out var regionBails);
             if (reason is not null)
             {
                 BrowserDebugLog.Log("layout", $"prefix bail-up-front gen={context.Generation} reason={reason} boxes={boxes.All.Count}");
@@ -6728,7 +6728,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 context.Trace.End(layoutTrace);
                 return null;
             }
-            context.Provisional = new PageContext.ProvisionalState(prefix.Fragments, styles, laidLayoutEpoch,
+            context.Provisional = new PageContext.ProvisionalState(prefix.Fragments, styles, boxes, laidLayoutEpoch,
                 laidStyleRevision, laidImageRevision, laidFrameRevision, laidAnimationRevision, interaction,
                 viewportWidth, viewportHeight, prefix.Fragments.Count, prefix.StopY, prefix.LastCompletedBlockId, "engaged",
                 new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
@@ -7925,7 +7925,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return false;
         }
         if (visibleRect is { } rect && (rect.Bottom <= 0 || rect.Top >= prefix.StopY)) return false;
-        FragmentPainter.PaintProvisional(canvas, prefix.Fragments, prefix.Styles, ImageLookupFor(context),
+        if (!OverflowClip.OnlyEmptyRules(document, prefix.Boxes, prefix.Styles))
+        {
+            context.DiscardProvisional(prefix);
+            BrowserDebugLog.Log("layout", $"prefix discarded gen={context.Generation} reason=overflow-proof");
+            return false;
+        }
+        FragmentPainter.PaintProvisional(canvas, prefix.Fragments, prefix.Styles, prefix.Boxes, ImageLookupFor(context),
             PageBackgroundFor(context, prefix.Styles), context.SvgRoots, document, nodeId => ControlPaintOf(context, nodeId),
             visibleRect, FragmentPainter.ComputeShadowNodes(prefix.Styles), ImageLookupFor(context));
         if (firstPaintLoggedGeneration != context.Generation)

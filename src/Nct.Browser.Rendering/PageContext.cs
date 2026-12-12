@@ -583,6 +583,7 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     internal sealed record ProvisionalState(
         IReadOnlyList<Fragment> Fragments,
         IReadOnlyDictionary<string, ComputedStyle> Styles,
+        GeneratedBoxes Boxes,
         long LayoutEpoch,
         int StyleRevision,
         int ImageRevision,

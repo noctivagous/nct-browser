@@ -83,6 +83,41 @@ internal static class OverflowClip
         return false;
     }
 
+    // A deliberately narrow proof: only a uniquely mapped, childless hr
+    // with no pseudo-content or replaced/control payload can be ignored.
+    // Unknown mappings and every other clipping element fail closed.
+    internal static bool OnlyEmptyRules(BrowserDocument document, GeneratedBoxes boxes,
+        IReadOnlyDictionary<string, ComputedStyle> styles)
+    {
+        var clipping = styles.Where(p => Axis(p.Value, "overflow-x") != "visible" || Axis(p.Value, "overflow-y") != "visible")
+            .Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
+        if (clipping.Count == 0) return true;
+        var matches = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var box in boxes.All)
+        {
+            if (box.Value.SourceNodeId is not { } id || !clipping.Contains(id)) continue;
+            matches[id] = matches.GetValueOrDefault(id) + 1;
+            var data = box.Value;
+            if (box.Children.Count != 0 || data.Kind != BoxKind.Block || data.Anonymous || data.Text is not null
+                || data.Control is not null || data.ReplacedWidth is not null || data.ReplacedHeight is not null
+                || data.ReplacedRatioOnly || data.SvgBounds is not null || data.SvgViewport is not null
+                || data.MarkerText is not null || data.MarkerGlyph != ListMarkerGlyph.None) return false;
+        }
+        foreach (var id in clipping)
+        {
+            var node = document.GetById(id);
+            if (node is null || !string.Equals(node.Name, "hr", StringComparison.OrdinalIgnoreCase)
+                || node.Children.Count != 0 || !matches.TryGetValue(id, out var count) || count != 1) return false;
+            foreach (var pseudo in new[] { "::before", "::after", "::marker" })
+                if (styles.TryGetValue(id + pseudo, out var style)
+                    && style.Get("content") is { } content
+                    && !string.IsNullOrWhiteSpace(content)
+                    && !content.Equals("none", StringComparison.OrdinalIgnoreCase)
+                    && !content.Equals("normal", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        return true;
+    }
+
 
 
     private static string Axis(ComputedStyle style, string property)
