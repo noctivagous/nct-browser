@@ -686,6 +686,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         ("overflow-scroll-container", "<div id='prefix-bail' style='overflow:auto;height:10px'><div style='height:100px'>scroll</div></div>"),
         ("overflow-display-contents", "<div id='prefix-bail' style='display:contents;overflow:hidden'><span>text</span></div>"),
         ("overflow-rule-pseudo", "<style>#prefix-bail::before{content:'x'}</style><hr id='prefix-bail'>"),
+        ("overflow-unlocatable", "<div id='prefix-bail' style='display:none;overflow:hidden'></div>"),
+        ("overflow-zero-radius", "<hr id='prefix-bail' style='width:0;height:0;border-radius:50%'>"),
     };
     foreach (var (name, markup) in bailFixtures)
     {
@@ -705,6 +707,9 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
             await singlePassView.LoadBytesAsync(Encoding.UTF8.GetBytes(
                 "<style>body{margin:0} #top{width:100px;height:40px;border:3px solid}</style>" + markup +
                 "<div id='top'></div>" + blocks + "<div id='bottom' style='height:42px'></div>"));
+            Check(Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').offsetHeight")) ==
+                  Convert.ToDouble(singlePassView.Evaluate("document.getElementById('bottom').offsetHeight")),
+                "307: viewport prefix: " + name + " fallback geometry matches single-pass layout");
             using var bailedSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
             using var singleSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
             prefixFenceView.Paint(bailedSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
@@ -755,6 +760,14 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
             using var c = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
             ruleView.Paint(c.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
             Check(!ruleView.HasProvisionalLayout, "307: mutation between proof and paint discards the prefix");
+            ruleControl.Evaluate("document.getElementById('top').style.width='102px'; document.getElementById('empty-rule').appendChild(document.createElement('span'))");
+            Check((ruleView.Evaluate(geometry) as string) == (ruleControl.Evaluate(geometry) as string),
+                "307: mutation fallback geometry matches single-pass layout");
+            using var d = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            ruleControl.Paint(d.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            using var ci = c.Snapshot(); using var cd = ci.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            using var di = d.Snapshot(); using var dd = di.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            Check(cd.ToArray().SequenceEqual(dd.ToArray()), "307: mutation fallback pixels match single-pass paint");
         }
         finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshotPaint; }
     }

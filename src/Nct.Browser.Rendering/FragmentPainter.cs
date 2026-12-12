@@ -81,15 +81,19 @@ public static class FragmentPainter
     public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null)
         => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages);
 
-    internal static void PaintProvisional(SKCanvas canvas, IReadOnlyList<Fragment> fragments, IReadOnlyDictionary<string, ComputedStyle> styles, GeneratedBoxes boxes,
+    internal static bool PaintProvisional(SKCanvas canvas, PageContext context, PageContext.ProvisionalState prefix,
         Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots,
         BrowserDocument document, Func<string, ControlPaintInfo?>? controls, SKRect? cullRect,
         IReadOnlySet<string>? shadowNodes, Func<string, SKImage?>? backgroundImages)
     {
-        if (CssVisualEffects.UsesEffects(styles) || !OverflowClip.OnlyEmptyRules(document, boxes, styles))
-            throw new InvalidOperationException("Provisional paint requires effects and overflow to be ruled out before layout.");
-        PaintCore(canvas, fragments, null, styles, null, images, background, svgRoots, document, controls, null, null,
+        if (!ReferenceEquals(context.Provisional, prefix) || !ReferenceEquals(context.Document, document)
+            || document.LayoutEpoch != prefix.LayoutEpoch || context.StyleRevision != prefix.StyleRevision
+            || context.ImageRevision != prefix.ImageRevision || context.FrameRevision != prefix.FrameRevision
+            || context.AnimationRevision != prefix.AnimationRevision || CssVisualEffects.UsesEffects(prefix.Styles)
+            || !OverflowClip.OnlyEmptyRules(document, prefix.Boxes, prefix.Styles)) return false;
+        PaintCore(canvas, prefix.Fragments, null, prefix.Styles, null, images, background, svgRoots, document, controls, null, null,
             cullRect, shadowNodes, null, null, null, null, backgroundImages);
+        return true;
     }
 
     private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages)

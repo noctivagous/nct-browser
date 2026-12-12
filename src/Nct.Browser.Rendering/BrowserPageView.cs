@@ -7931,9 +7931,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             BrowserDebugLog.Log("layout", $"prefix discarded gen={context.Generation} reason=overflow-proof");
             return false;
         }
-        FragmentPainter.PaintProvisional(canvas, prefix.Fragments, prefix.Styles, prefix.Boxes, ImageLookupFor(context),
+        if (!FragmentPainter.PaintProvisional(canvas, context, prefix, ImageLookupFor(context),
             PageBackgroundFor(context, prefix.Styles), context.SvgRoots, document, nodeId => ControlPaintOf(context, nodeId),
-            visibleRect, FragmentPainter.ComputeShadowNodes(prefix.Styles), ImageLookupFor(context));
+            visibleRect, FragmentPainter.ComputeShadowNodes(prefix.Styles), ImageLookupFor(context)))
+        {
+            context.DiscardProvisional(prefix);
+            return false;
+        }
         if (firstPaintLoggedGeneration != context.Generation)
         {
             firstPaintLoggedGeneration = context.Generation;
