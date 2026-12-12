@@ -214,11 +214,30 @@ public partial class MainPage : ContentPage
         ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, e) => { WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; Surface.TranslationX = e.ScrollX; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
+        Scroller.Scrolled += (_, e) => { view.CompleteProvisionalForInput(); WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; Surface.TranslationX = e.ScrollX; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
         Scroller.SizeChanged += (_, _) => { UpdateScrollBarVisibility(); if (ApplySurfaceHeight("scroller-resize") | ApplySurfaceWidth("scroller-resize")) Surface.InvalidateSurface(); };
+        AttachScrollInputCapture();
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
         WheelTrace.Log("ui thread (main page ctor)");
+    }
+
+    private void AttachScrollInputCapture()
+    {
+        Scroller.HandlerChanged += (_, _) =>
+        {
+            if (Scroller.Handler?.PlatformView is not Microsoft.UI.Xaml.UIElement element) return;
+            Microsoft.UI.Xaml.Input.PointerEventHandler pointer = (_, _) => CompleteBeforeScrollInput();
+            Microsoft.UI.Xaml.Input.KeyEventHandler key = (_, _) => CompleteBeforeScrollInput();
+            element.AddHandler(Microsoft.UI.Xaml.UIElement.PointerWheelChangedEvent, pointer, true);
+            element.AddHandler(Microsoft.UI.Xaml.UIElement.PointerPressedEvent, pointer, true);
+            element.AddHandler(Microsoft.UI.Xaml.UIElement.KeyDownEvent, key, true);
+        };
+    }
+
+    private void CompleteBeforeScrollInput()
+    {
+        if (view.CompleteProvisionalForInput()) Surface.InvalidateSurface();
     }
 
     // Physical keyboard for form controls: the canvas's native element

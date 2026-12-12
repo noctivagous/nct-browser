@@ -86,3 +86,9 @@ Stage 3 (viewport-first) -- first slice STOPPED, not implemented (external edito
 Fresh baseline on the slice's branch (the same saved document, local mirror): first paint 62.28 s; four passes at 56.5 / 64.7 / 76.1 / 69.4 s.
 
 Probe evidence (temporary instrumentation, removed): a stop after 11,635 fragments at y = 23,093.6 px was possible; the partial layout and the full layout produced identical viewport pixels when painted with the live document. Painting the partial through the existing snapshot path differed by 7,550 px -- a second, separate observation, recorded as such.
+
+## Addendum -- 2026-12-12 (Stage 3 candidate)
+
+The completion fence was recorded separately in browser commits 9861b6a and 828adba. The prefix slice keeps its fragment/style pair in a separate provisional state and paints it only through the live-document path. Complete publication and fenced geometry reads use a fresh full layout; scroll input forces that completion. The slice conservatively bails for constructs whose viewport result is not established by the prefix, and starts only for source documents of at least 65,536 bytes. That threshold was selected from local-mirror probes, not from a claim that all pages above it benefit.
+
+On the saved 16,074,957-byte WHATWG document (SHA-256 821fee4add9b1d4cebfe45b7a87dbb180a0f85c5d2ac5433dc7134da6f6a0886), a headless live-paint local-mirror probe logged first paint at 18.073 s against the earlier same-branch baseline of 62.28 s. The provisional and completed viewport PNGs were byte-identical. Four complete-pass phase times were 46.751 / 47.541 / 54.825 / 55.151 s; the earlier baseline recorded 56.52 / 64.67 / 76.10 / 69.39 s. The host procedure was not verified to be identical to the baseline, so this is a qualified comparison. Completion recomputes the full layout: the intended win is first paint, not total time. The detailed probe and gate evidence is retained in the Stage 3 stop-report.

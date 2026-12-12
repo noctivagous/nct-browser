@@ -79,10 +79,24 @@ public static class FragmentPainter
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
     public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null)
+        => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages);
+
+    internal static void PaintProvisional(SKCanvas canvas, IReadOnlyList<Fragment> fragments, IReadOnlyDictionary<string, ComputedStyle> styles,
+        Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots,
+        BrowserDocument document, Func<string, ControlPaintInfo?>? controls, SKRect? cullRect,
+        IReadOnlySet<string>? shadowNodes, Func<string, SKImage?>? backgroundImages)
+    {
+        if (CssVisualEffects.UsesEffects(styles) || OverflowClip.UsesOverflow(styles))
+            throw new InvalidOperationException("Provisional paint requires effects and overflow to be ruled out before layout.");
+        PaintCore(canvas, fragments, null, styles, null, images, background, svgRoots, document, controls, null, null,
+            cullRect, shadowNodes, null, null, null, null, backgroundImages);
+    }
+
+    private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
-        ArgumentNullException.ThrowIfNull(layout);
+        ArgumentNullException.ThrowIfNull(fragments);
         ArgumentNullException.ThrowIfNull(styles);
         using var fill = new SKPaint { IsAntialias = true };
         using var textPaint = new SKPaint { IsAntialias = true };
@@ -93,7 +107,7 @@ public static class FragmentPainter
         if (PaintTrace.Enabled) PaintTrace.Reset();
         IReadOnlyDictionary<string, SKMatrix>? transforms;
         if (composedTransforms is not null) transforms = composedTransforms;
-        else if (document is not null)
+        else if (document is not null && layout is not null)
         {
             if (PaintTrace.Enabled)
             {
@@ -117,7 +131,7 @@ public static class FragmentPainter
         // With neither (a gate-free paint of a generation carrying
         // no plan) effects are skipped for the frame.
         CssVisualEffects.Plan? effects = effectsPlan;
-        if (effects is null && document is not null && CssVisualEffects.UsesEffects(styles))
+        if (effects is null && document is not null && layout is not null && CssVisualEffects.UsesEffects(styles))
             effects = CssVisualEffects.BuildPlan(document, styles, layout, transforms);
         var effectOpen = new List<CssVisualEffects.EffectOp>();
         var maskPlanes = new Dictionary<CssVisualEffects.EffectOp, SKImage?>();
@@ -129,7 +143,7 @@ public static class FragmentPainter
         // coordinates and apply inside the fragment's own
         // transform save below, like its geometry.
         OverflowClip.Plan? overflow = null;
-        if (document is not null && OverflowClip.UsesOverflow(styles))
+        if (document is not null && layout is not null && OverflowClip.UsesOverflow(styles))
             overflow = OverflowClip.BuildPlan(document, styles, layout, transforms);
 
 
@@ -143,12 +157,12 @@ public static class FragmentPainter
         IReadOnlyList<int>? paintIndices = null;
         if (bandIndex is not null && cullRect is { } indexCull)
             paintIndices = bandIndex.Candidates(indexCull);
-        var paintCount = paintIndices?.Count ?? layout.Fragments.Count;
+        var paintCount = paintIndices?.Count ?? fragments.Count;
 
         for (var pn = 0; pn < paintCount; pn++)
         {
             var fi = paintIndices is not null ? paintIndices[pn] : pn;
-            var fragment = layout.Fragments[fi];
+            var fragment = fragments[fi];
             if (PaintTrace.Enabled) PaintTrace.Visited++;
             // content-visibility: hidden — neither paint nor hit-test;
             // the layout (and its cost) is unchanged.
@@ -291,7 +305,7 @@ public static class FragmentPainter
                 {
                     var legendGap = legendGaps is not null
                         ? (fragment.SourceNodeId is { } legendId && legendGaps.TryGetValue(legendId, out var committedGap) ? committedGap : (Rect?)null)
-                        : FieldsetLegendGap(layout, document, fragment);
+                        : FieldsetLegendGap(fragments, document, fragment);
                     BorderPaint.Paint(canvas, skRect, style, legendGap, corners);
                 }
 
@@ -1227,7 +1241,7 @@ public static class FragmentPainter
         return gaps;
     }
 
-    private static Rect? FieldsetLegendGap(LayoutResult layout, BrowserDocument? document, Fragment fragment)
+    private static Rect? FieldsetLegendGap(IReadOnlyList<Fragment> fragments, BrowserDocument? document, Fragment fragment)
     {
         if (document is null || fragment.SourceNodeId is not { } id) return null;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == id);
@@ -1235,7 +1249,7 @@ public static class FragmentPainter
         var legend = node.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element
             && string.Equals(c.Name, "legend", StringComparison.OrdinalIgnoreCase));
         if (legend is null) return null;
-        var legendFragment = layout.Fragments.FirstOrDefault(f => f.SourceNodeId == legend.Id && f.Text is null);
+        var legendFragment = fragments.FirstOrDefault(f => f.SourceNodeId == legend.Id && f.Text is null);
         if (legendFragment is null || Math.Abs(legendFragment.BorderBox.Y - fragment.BorderBox.Y) > 0.6) return null;
         return legendFragment.BorderBox;
     }

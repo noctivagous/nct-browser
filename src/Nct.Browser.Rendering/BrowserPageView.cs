@@ -269,6 +269,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     public (double X, double Y) ScrollOffset => (scrollX, scrollY);
 
+    /// <summary>Complete a provisional layout before host scroll input.</summary>
+    public bool CompleteProvisionalForInput()
+    {
+        if (current?.Provisional is null) return false;
+        var viewport = RequestedViewport();
+        Relayout(viewport.Width, viewport.Height);
+        return true;
+    }
+
     private void QueueLayoutNotification()
     {
         if (current?.JsEngine is { } engine)
@@ -389,6 +398,28 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public Uri? CurrentUri => current?.Uri;
     public BrowserDocument? Document => current?.Document;
     public LayoutResult? Layout => current?.Layout;
+    public bool HasProvisionalLayout => current?.Provisional is not null;
+    public bool ProvisionalContainsSourceForChecks(string sourceNodeId) =>
+        current?.Provisional?.Fragments.Any(fragment => fragment.SourceNodeId == sourceNodeId) == true;
+
+    // Checks can exercise the fence while a previous complete generation
+    // remains published. Production enters this path at the checkpoint.
+    public bool PublishProvisionalForChecks()
+    {
+        var context = current;
+        if (context is null) return false;
+        void Publish(bool engineGateHeld)
+        {
+            lock (context.LayoutGate)
+            {
+                var viewport = RequestedViewport();
+                RelayoutCore(context, viewport.Width, viewport.Height, ungated: !engineGateHeld, prefixOnly: true);
+            }
+        }
+        if (context.JsEngine?.SyncRoot is { } sync) { lock (sync) Publish(true); }
+        else Publish(false);
+        return context.Provisional is not null;
+    }
 
     /// <summary>One coherent layout-capture generation for headless
     /// tooling (the layout-compare flags): the current context's
@@ -852,6 +883,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Timing.DomLoadingMs = context.Clock.ElapsedMilliseconds;
             var result = new BrowserDocumentSlot().Load(session.Parser, page.Bytes, page.CharacterSet);
             context.Document = result.Document;
+            context.SourceByteLength = page.Bytes.Length;
             context.Uri = page.FinalUri;
             Stage(context, "parse");
             context.Timing.DomInteractiveMs = context.Clock.ElapsedMilliseconds;
@@ -919,6 +951,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Timing.DomLoadingMs = context.Clock.ElapsedMilliseconds;
             var result = new BrowserDocumentSlot().Load(session.Parser, bytes, encodingOverride);
             context.Document = result.Document;
+            context.SourceByteLength = bytes.Length;
             Stage(context, "parse");
             context.Timing.DomInteractiveMs = context.Clock.ElapsedMilliseconds;
             Stage(context, "styles-start");
@@ -3907,6 +3940,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // alone cannot tell the two apart.
             var checkpointWatch = System.Diagnostics.Stopwatch.StartNew();
             ReportProgress(context, "Laying out", "before scripts");
+            // Let a live paint consume the prefix before the ordinary
+            // checkpoint reacquires the gates for a complete pass.
+            void PrefixUnderLayoutGate(bool engineGateHeld)
+            {
+                lock (context.LayoutGate)
+                {
+                    var viewport = RequestedViewport();
+                    if (context.Provisional is null)
+                        RelayoutCore(context, viewport.Width, viewport.Height, ungated: !engineGateHeld, prefixOnly: true);
+                }
+            }
+            if (ContentChanged is not null && context.Layout is null)
+            {
+                if (context.JsEngine?.SyncRoot is { } prefixSync)
+                {
+                    lock (prefixSync) PrefixUnderLayoutGate(true);
+                }
+                else PrefixUnderLayoutGate(false);
+                if (context.Provisional is { } prefix && ReferenceEquals(current, context))
+                {
+                    ContentChanged?.Invoke();
+                    await Task.WhenAny(prefix.Painted.Task, Task.Delay(250, cancellationToken)).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+            }
             // A reported viewport is recorded before its layout starts;
             // the layout gate therefore waits for that work and reuses it.
             // A host that has reported none need not wait for a frame loop:
@@ -4510,7 +4568,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             DrainWorkerCompletions();
             owner.Signal();
             if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } ownerDoc && ownerDoc.Version != context.ImageDiscoveryVersion)
-                StartImageCollection(context, context.Uri, postScript: true);
+            {
+                // The owner can mutate the document as soon as it is
+                // signalled. Skip this tail when its gate is busy and
+                // let the next pump retry the discovery snapshot.
+                var sync = context.JsEngine?.SyncRoot;
+                if (sync is null) StartImageCollection(context, context.Uri, postScript: true);
+                else if (Monitor.TryEnter(sync, 0))
+                {
+                    try { StartImageCollection(context, context.Uri, postScript: true); }
+                    finally { Monitor.Exit(sync); }
+                }
+            }
             return 0;
         }
         var pumpWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
@@ -6355,6 +6424,55 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         lock (context.LayoutGate) return RelayoutCore(context, viewportWidth, viewportHeight, ungated: !engineGateHeld);
     }
 
+    // This is a proof gate, not a list of features that layout supports.
+    // A prefix must not be published when later boxes can alter its pixels.
+    public static int PrefixMinimumBytes = 65536;
+    private static string? PrefixBailReason(GeneratedBoxes boxes, IReadOnlyDictionary<string, ComputedStyle> styles,
+        out Dictionary<string, string> regionBails)
+    {
+        regionBails = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (boxes.Diagnostics.Count != 0) return "box-diagnostics";
+        if (CssVisualEffects.UsesEffects(styles)) return "visual-effects";
+        if (OverflowClip.UsesOverflow(styles)) return "overflow-clipping";
+        // An omitted box can cast a shadow back into the viewport.
+        if (FragmentPainter.ComputeShadowNodes(styles).Count != 0) return "box-shadow";
+        foreach (var box in boxes.All)
+        {
+            if (box.Value.Kind is BoxKind.Flex or BoxKind.Grid) regionBails[box.Id] = "flex-or-grid";
+            if (box.Value.Kind is BoxKind.Table or BoxKind.TableRowGroup or BoxKind.TableRow or BoxKind.TableCell
+                or BoxKind.TableColumnGroup or BoxKind.TableColumn or BoxKind.TableCaption) regionBails[box.Id] = "table";
+            if (box.Value.SourceNodeId is not { } id || !styles.TryGetValue(id, out var style)) continue;
+            static bool IsSet(ComputedStyle s, string name, params string[] defaults)
+            {
+                var value = s.Get(name)?.Trim();
+                return !string.IsNullOrEmpty(value) && !defaults.Contains(value, StringComparer.OrdinalIgnoreCase);
+            }
+            if (IsSet(style, "float", "none")) return "float";
+            if (IsSet(style, "position", "static")) return "positioned";
+            if (IsSet(style, "outline", "none") || IsSet(style, "outline-style", "none")) return "outline";
+            if (IsSet(style, "transform", "none") || IsSet(style, "translate", "none")
+                || IsSet(style, "rotate", "none") || IsSet(style, "scale", "none")) return "transform";
+            if (IsSet(style, "column-count", "auto") || IsSet(style, "column-width", "auto")
+                || IsSet(style, "columns", "auto")) regionBails[box.Id] = "multicol";
+            if (IsSet(style, "break-before", "auto") || IsSet(style, "break-after", "auto")
+                || IsSet(style, "break-inside", "auto") || IsSet(style, "page-break-before", "auto")
+                || IsSet(style, "page-break-after", "auto") || IsSet(style, "page-break-inside", "auto")) regionBails[box.Id] = "fragmentation";
+            if (IsSet(style, "background-image", "none") || IsSet(style, "border-radius", "0", "0px")
+                || IsSet(style, "border-top-left-radius", "0", "0px") || IsSet(style, "border-top-right-radius", "0", "0px")
+                || IsSet(style, "border-bottom-left-radius", "0", "0px") || IsSet(style, "border-bottom-right-radius", "0", "0px"))
+                regionBails[box.Id] = "size-dependent-paint";
+            if (IsSet(style, "animation-name", "none") || IsSet(style, "animation", "none")
+                || IsSet(style, "transition-property", "none") || IsSet(style, "transition", "none")) return "animation";
+            foreach (var name in new[] { "margin", "margin-top", "margin-bottom", "margin-block", "margin-block-start", "margin-block-end" })
+            {
+                var value = style.Get(name);
+                if (value is not null && (value.Contains('-') || value.Contains("calc(", StringComparison.OrdinalIgnoreCase)))
+                    return "unprovable-margin";
+            }
+        }
+        return null;
+    }
+
     /// <summary>The layout operation itself. The caller holds the
     /// context's LayoutGate (and the engine gate too, when the
     /// context has an engine and the caller took it) - see Relayout,
@@ -6365,11 +6483,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// engine gate, so the tail notification must use the
     /// non-blocking post (a caller holding no engine gate must never
     /// block on one while holding the LayoutGate).</summary>
-    private LayoutResult? RelayoutCore(PageContext context, double viewportWidth, double viewportHeight = 768, bool ungated = false)
+    private LayoutResult? RelayoutCore(PageContext context, double viewportWidth, double viewportHeight = 768, bool ungated = false, bool prefixOnly = false)
     {
         var rcWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         WheelTrace.Log($"relayoutcore enter gen={context?.Generation} width={viewportWidth:F0}");
         if (context?.Document is not { } document) return null;
+        if (prefixOnly && context.SourceByteLength < PrefixMinimumBytes)
+        {
+            BrowserDebugLog.Log("layout", $"prefix bail-up-front gen={context.Generation} reason=below-threshold bytes={context.SourceByteLength} threshold={PrefixMinimumBytes}");
+            return null;
+        }
+        if (prefixOnly && context.Animations.HasRunning)
+        {
+            BrowserDebugLog.Log("layout", $"prefix bail-up-front gen={context.Generation} reason=running-animation");
+            return null;
+        }
+        if (prefixOnly && (Math.Abs(scrollX) >= 0.5 || Math.Abs(scrollY) >= 0.5))
+        {
+            BrowserDebugLog.Log("layout", $"prefix bail-up-front gen={context.Generation} reason=scroll-offset");
+            return null;
+        }
         // Live animations and transitions advance with the page's
         // animation clock, not the document: while any record exists
         // the style snapshot is time-dependent, so the revision moves
@@ -6435,6 +6568,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var laidStyleRevision = context.StyleRevision;
         var laidImageRevision = context.ImageRevision;
         var laidFrameRevision = context.FrameRevision;
+        var laidAnimationRevision = context.AnimationRevision;
+        if (prefixOnly)
+        {
+            var key = new PageContext.PrefixAttemptKey(laidLayoutEpoch, laidStyleRevision, laidImageRevision,
+                laidFrameRevision, laidAnimationRevision, interaction, viewportWidth, viewportHeight);
+            if (context.PrefixAttempt == key) return null;
+            context.PrefixAttempt = key;
+        }
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
         // 8.2: adopted document sheets join the cascade after the
@@ -6470,9 +6611,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // CSS animations and transitions apply as an overlay on the
         // cascaded element styles (pseudo-element animations are out
         // of scope: their keys never enter the animation state).
-        var animationOverlay = context.Animations.Update(elementStyles, AnimationNow);
-        PulseFrameCallback(context);
-        foreach (var (nodeId, animated) in animationOverlay)
+        var animationOverlay = prefixOnly ? null : context.Animations.Update(elementStyles, AnimationNow);
+        if (!prefixOnly) PulseFrameCallback(context);
+        foreach (var (nodeId, animated) in animationOverlay ?? [])
         {
             if (!styles.TryGetValue(nodeId, out var baseStyle)) continue;
             var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
@@ -6518,6 +6659,56 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var boxes = BoxGeneration.Generate(document, boxStyles, this, this, pseudoStyles, this);
         context.Trace.End(boxesTrace, detail: $"{boxes.Diagnostics.Count} diagnostics");
         var boxesMs = layoutWatch.ElapsedMilliseconds - cascadeMs;
+        if (prefixOnly)
+        {
+            var reason = PrefixBailReason(boxes, styles, out var regionBails);
+            if (reason is not null)
+            {
+                BrowserDebugLog.Log("layout", $"prefix bail-up-front gen={context.Generation} reason={reason} boxes={boxes.All.Count}");
+                context.Trace.End(layoutTrace);
+                return null;
+            }
+            DocumentLayout.PrefixResult? prefix;
+            try
+            {
+                prefix = DocumentLayout.LayoutPrefix(boxes, styles, viewportWidth, viewportHeight, viewportHeight * 2,
+                    measurer, bidiResolver, document.CompatMode == HtmlCompatMode.Quirks, BodySourceNodeId(document), regionBails);
+            }
+            catch (DocumentLayout.PrefixBailException ex)
+            {
+                BrowserDebugLog.Log("layout", $"prefix bail-mid gen={context.Generation} reason={ex.Message} box={ex.BoxId} y={ex.Y:F1}");
+                context.Trace.End(layoutTrace);
+                return null;
+            }
+            if (prefix is null)
+            {
+                BrowserDebugLog.Log("layout", $"prefix bail-mid gen={context.Generation} reason=no-boundary");
+                context.Trace.End(layoutTrace);
+                return null;
+            }
+            foreach (var fragment in prefix.Fragments)
+                if (regionBails.TryGetValue(fragment.BoxId, out var fragmentReason))
+                {
+                    BrowserDebugLog.Log("layout", $"prefix bail-mid gen={context.Generation} reason={fragmentReason} box={fragment.BoxId} y={fragment.BorderBox.Y:F1}");
+                    context.Trace.End(layoutTrace);
+                    return null;
+                }
+            if (!ReferenceEquals(current, context) || document.LayoutEpoch != laidLayoutEpoch
+                || context.StyleRevision != laidStyleRevision || context.ImageRevision != laidImageRevision
+                || context.FrameRevision != laidFrameRevision || context.AnimationRevision != laidAnimationRevision)
+            {
+                BrowserDebugLog.Log("layout", $"prefix bail-mid gen={context.Generation} reason=revision-changed");
+                context.Trace.End(layoutTrace);
+                return null;
+            }
+            context.Provisional = new PageContext.ProvisionalState(prefix.Fragments, styles, laidLayoutEpoch,
+                laidStyleRevision, laidImageRevision, laidFrameRevision, laidAnimationRevision, interaction,
+                viewportWidth, viewportHeight, prefix.Fragments.Count, prefix.StopY, prefix.LastCompletedBlockId, "engaged",
+                new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously));
+            BrowserDebugLog.Log("layout", $"prefix engaged gen={context.Generation} bytes={context.SourceByteLength} threshold={PrefixMinimumBytes} boxes={boxes.All.Count} fragments={prefix.Fragments.Count} stopY={prefix.StopY:F1} ms={layoutWatch.ElapsedMilliseconds}");
+            context.Trace.End(layoutTrace);
+            return null;
+        }
         var textCacheBefore = measurer.CacheStatistics;
         var geometryTrace = context.Trace.Start("Compute geometry", layoutTrace);
         var layout = DocumentLayout.Layout(boxes, styles, viewportWidth, viewportHeight, measurer, bidiResolver,
@@ -6553,6 +6744,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // Layout before the committed capture, so a failure - or a
         // racing second layout - left a torn mixture published.)
         RelayoutPublishingHook?.Invoke(context.Generation);
+        context.Provisional = null;
         context.Styles = styles;
         context.Layout = layout;
         context.LaidOutVersion = laidVersion;
@@ -7505,7 +7697,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
-        SetViewport(viewportWidth);
+        SetViewport(viewportWidth, RequestedViewport().Height);
         // Painting walks the document (transform composition, child
         // frames) as well as the layout snapshot: the same gate as
         // Relayout, held across the whole paint.
@@ -7564,6 +7756,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         PaintCore(canvas, viewportWidth, visibleRect, state);
     }
 
+    public void PaintSnapshotForChecks(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
+        => PaintSnapshot(canvas, viewportWidth, visibleRect);
+
     private ControlPaintInfo? ControlPaintFor(PageContext context, string nodeId, LayoutResult paintedLayout, SnapshotPaintState? snapshot)
     {
         if (snapshot is not null)
@@ -7617,6 +7812,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, SnapshotPaintState? snapshot = null)
     {
         if (snapshot is not null && !ReferenceEquals(current, snapshot.Context)) return;
+        if (snapshot is null && TryPaintProvisional(canvas, viewportWidth, visibleRect)) return;
+        if (snapshot is null && current is { Layout: null, Provisional: null } firstContext
+            && Monitor.TryEnter(firstContext.LayoutGate, 0))
+        {
+            try
+            {
+                if (ReferenceEquals(current, firstContext) && firstContext.Layout is null && firstContext.Provisional is null)
+                {
+                    var firstViewport = RequestedViewport();
+                    var firstSync = firstContext.JsEngine?.SyncRoot;
+                    RelayoutCore(firstContext, firstViewport.Width, firstViewport.Height,
+                        ungated: firstSync is null || !Monitor.IsEntered(firstSync), prefixOnly: true);
+                    if (TryPaintProvisional(canvas, viewportWidth, visibleRect)) return;
+                }
+            }
+            finally { Monitor.Exit(firstContext.LayoutGate); }
+        }
         LayoutResult? laidOut;
         if (snapshot is not null) laidOut = snapshot.Layout;
         else if (SnapshotPaintEnabled)
@@ -7660,6 +7872,44 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
         }
         else if (snapshot is null) canvas.Clear(SKColors.White);
+    }
+
+    private bool TryPaintProvisional(SKCanvas canvas, double viewportWidth, SKRect? visibleRect)
+    {
+        var context = current;
+        if (context?.Document is not { } document || context.Provisional is not { } prefix) return false;
+        using var lease = context.AcquirePaintLease();
+        if (lease is null) return false;
+        if (!Monitor.TryEnter(context.LayoutGate, 0)) return false;
+        try
+        {
+        if (!ReferenceEquals(context.Provisional, prefix)) return false;
+        var viewport = RequestedViewport();
+        var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
+            context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
+        if (!ReferenceEquals(current, context) || document.LayoutEpoch != prefix.LayoutEpoch
+            || context.StyleRevision != prefix.StyleRevision || context.ImageRevision != prefix.ImageRevision
+            || context.FrameRevision != prefix.FrameRevision || context.AnimationRevision != prefix.AnimationRevision
+            || interaction != prefix.Interaction || Math.Abs(viewportWidth - prefix.ViewportWidth) >= 0.5
+            || Math.Abs(viewport.Height - prefix.ViewportHeight) >= 0.5)
+        {
+            context.DiscardProvisional(prefix);
+            BrowserDebugLog.Log("layout", $"prefix discarded gen={context.Generation} reason=stale");
+            return false;
+        }
+        if (visibleRect is { } rect && (rect.Bottom <= 0 || rect.Top >= prefix.StopY)) return false;
+        FragmentPainter.PaintProvisional(canvas, prefix.Fragments, prefix.Styles, ImageLookupFor(context),
+            PageBackgroundFor(context, prefix.Styles), context.SvgRoots, document, nodeId => ControlPaintOf(context, nodeId),
+            visibleRect, FragmentPainter.ComputeShadowNodes(prefix.Styles), ImageLookupFor(context));
+        if (firstPaintLoggedGeneration != context.Generation)
+        {
+            firstPaintLoggedGeneration = context.Generation;
+            Stage(context, "firstpaint");
+        }
+        prefix.Painted.TrySetResult(true);
+        return true;
+        }
+        finally { Monitor.Exit(context.LayoutGate); }
     }
 
     /// <summary>Renders the current page to a PNG at the given width (export/tests).

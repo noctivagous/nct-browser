@@ -570,12 +570,39 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     // ---- Layout snapshot ----
 
+    internal int SourceByteLength { get; set; }
     internal IReadOnlyDictionary<string, ComputedStyle>? Styles { get; set; }
     internal LayoutResult? Layout { get; set; }
     internal long LaidOutVersion { get; set; } = -1;
     internal long LaidOutLayoutEpoch { get; set; } = -1;
     internal double LaidOutWidth { get; set; }
     internal double LaidOutHeight { get; set; }
+
+    // A prefix is a paint-only product, never a LayoutResult. Keeping
+    // the fragments and styles together prevents cross-generation paint.
+    internal sealed record ProvisionalState(
+        IReadOnlyList<Fragment> Fragments,
+        IReadOnlyDictionary<string, ComputedStyle> Styles,
+        long LayoutEpoch,
+        int StyleRevision,
+        int ImageRevision,
+        int FrameRevision,
+        long AnimationRevision,
+        InteractionState Interaction,
+        double ViewportWidth,
+        double ViewportHeight,
+        int FragmentCount,
+        double StopY,
+        string? LastCompletedBlockId,
+        string Reason,
+        TaskCompletionSource<bool> Painted);
+
+    private volatile ProvisionalState? provisional;
+    internal ProvisionalState? Provisional { get => provisional; set => provisional = value; }
+    internal void DiscardProvisional(ProvisionalState state) => Interlocked.CompareExchange(ref provisional, null, state);
+    internal readonly record struct PrefixAttemptKey(long LayoutEpoch, int StyleRevision, int ImageRevision,
+        int FrameRevision, long AnimationRevision, InteractionState Interaction, double Width, double Height);
+    internal PrefixAttemptKey? PrefixAttempt { get; set; }
 
     // ---- Committed paint state (scrolling programme, Report 2) ----
     // Captured under the engine gate at the end of every full layout:
