@@ -6431,7 +6431,28 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         out Dictionary<string, string> regionBails)
     {
         regionBails = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (boxes.Diagnostics.Count != 0) return "box-diagnostics";
+        // Generated-content diagnostics have an origin. Fence its containing
+        // formatting block, including everything before the stop boundary;
+        // never infer a location for any other diagnostic. Inline content is
+        // consumed as a run, so fence an enclosing box entered by LayoutBox.
+        var scopedSources = boxes.ScopedDiagnosticSources;
+        if (boxes.Diagnostics.Count != (scopedSources?.Count ?? 0)) return "box-diagnostics";
+        if (scopedSources is { Count: > 0 })
+        {
+            var sources = scopedSources.ToHashSet(StringComparer.Ordinal);
+            var found = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var sourceBox in boxes.All)
+            {
+                if (sourceBox.Value.SourceNodeId is not { } id || !sources.Contains(id)) continue;
+                found.Add(id);
+                var block = sourceBox;
+                while (block is not null && block.Value.Kind is not (BoxKind.Block or BoxKind.InlineBlock or BoxKind.Flex or BoxKind.Grid or BoxKind.Table))
+                    block = block.Parent;
+                if (block is null) return "box-diagnostics";
+                regionBails[block.Id] = "generated-content";
+            }
+            if (found.Count != sources.Count) return "box-diagnostics";
+        }
         if (CssVisualEffects.UsesEffects(styles)) return "visual-effects";
         if (OverflowClip.UsesOverflow(styles)) return "overflow-clipping";
         // An omitted box can cast a shadow back into the viewport.

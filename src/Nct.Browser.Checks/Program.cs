@@ -678,6 +678,8 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         ("border-radius", "<div id='prefix-bail' style='border-top-left-radius:50%'>x</div>"),
         ("negative-margin", "<div id='prefix-bail' style='margin-top:-1px'>x</div>"),
         ("transition-longhand", "<div id='prefix-bail' style='transition-property:all;transition-duration:1s'>x</div>"),
+        ("generated-quote-before-stop", "<q id='prefix-bail'>quoted</q>"),
+        ("preceding-counter-feeds-viewport", "<div id='prefix-bail' style='counter-increment:chapter'><style>#prefix-bail::before,#top::before{content:counter(chapter)}</style></div>"),
     };
     foreach (var (name, markup) in bailFixtures)
     {
@@ -710,6 +712,53 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         }
         prefixFenceView.Evaluate("document.getElementById('prefix-bail').remove()");
         prefixFenceView.Relayout(400, 768);
+    }
+    // A generated-content diagnostic after the stop boundary may be
+    // ignored only for this frame. Compare gated paint and both visible
+    // and below-stop geometry against a full-layout control.
+    foreach (var (name, lateMarkup) in new[]
+    {
+        ("quote", "<q id='late'>quoted</q>"),
+        ("counter", "<div id='late' style='counter-increment:chapter'><style>#late::before{content:counter(chapter)}</style>late</div>"),
+    })
+    {
+        var html = "<style>body{margin:0} #top{width:101px;height:40px;border:3px solid}</style>" +
+            "<div id='top'></div>" + blocks + lateMarkup + "<div id='bottom' style='height:42px'></div>";
+        using var scopedView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        using var completeView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        scopedView.SetViewport(400, 768);
+        completeView.SetViewport(400, 768);
+        await scopedView.LoadBytesAsync(Encoding.UTF8.GetBytes(html));
+        await completeView.LoadBytesAsync(Encoding.UTF8.GetBytes(html));
+        scopedView.Evaluate("document.getElementById('top').style.width='102px'");
+        completeView.Evaluate("document.getElementById('top').style.width='102px'");
+        Check(scopedView.PublishProvisionalForChecks() && scopedView.HasProvisionalLayout,
+            "307: generated " + name + " after the prefix permits publication");
+        var savedSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+        byte[] scopedPixels;
+        byte[] completePixels;
+        try
+        {
+            BrowserPageView.SnapshotPaintEnabled = false;
+            using var provisionalSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            scopedView.Paint(provisionalSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            using var provisionalImage = provisionalSurface.Snapshot();
+            using var provisionalData = provisionalImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            scopedPixels = provisionalData.ToArray();
+            const string geometry = "JSON.stringify([document.getElementById('top').offsetWidth,document.getElementById('top').offsetHeight,document.getElementById('bottom').offsetHeight])";
+            var scopedGeometry = scopedView.Evaluate(geometry) as string;
+            var completeGeometry = completeView.Evaluate(geometry) as string;
+            Check(scopedGeometry == completeGeometry && scopedGeometry == "[108,46,42]" && !scopedView.HasProvisionalLayout,
+                "307: generated " + name + " preserves complete geometry across the prefix fence");
+            using var completeSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
+            completeView.Paint(completeSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+            using var completeImage = completeSurface.Snapshot();
+            using var completeData = completeImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+            completePixels = completeData.ToArray();
+        }
+        finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshotPaint; }
+        Check(scopedPixels.SequenceEqual(completePixels),
+            "307: generated " + name + " after the prefix preserves viewport pixels");
     }
     prefixFenceView.Evaluate("document.body.insertAdjacentHTML('beforeend',\"<div id='prefix-bail' style='box-shadow:0 -3000px 0 20px red'>x</div>\")");
     Check(!prefixFenceView.PublishProvisionalForChecks() && !prefixFenceView.HasProvisionalLayout,
