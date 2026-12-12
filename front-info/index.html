@@ -736,7 +736,7 @@
 
     <section class="grid intro-block" aria-label="Introduction">
       <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
-      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,686 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,708 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
 
     <section class="grid features" aria-label="Features, by state">
@@ -860,9 +860,9 @@
         </div>
         <div class="fm-row">
           <div class="fm-name">IndexedDB</div>
-          <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
+          <div class="fm-cell fm-built fm-filled" data-state="Built and working">the full IDB surface on a SQLite-backed per-origin store &mdash; factory (open/delete/databases()/cmp), version-change events, object stores and indexes (unique and multiEntry), key ranges, cursors, readonly/readwrite/versionchange transactions with commit/abort, getAll/getAllKeys/getAllRecords/count &mdash; gated by 22 section-306 pins; cross-database scheduling past versionchange, File and host objects in the clone subset, quota errors (named but never raised), and cursor-under-delete and multiEntry-hole edges stay out</div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">not built; SQLite was chosen as its foundation, again as a record, not code</div>
+          <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
           <div class="fm-name">Process isolation</div>
@@ -909,7 +909,7 @@
     </section>
 
     <div class="grid closing-block">
-      <p class="closing">So the honest distance: the architecture and the hard foundations are done and gated; what remains is stability and throughput on very large pages, layout accuracy on the rich half of the web, and then media, workers/IndexedDB, and isolation &mdash; each a programme of its own. That's a months-scale body of tranches at the current pace, not weeks of cleanup.</p>
+      <p class="closing">So the honest distance: the architecture and the hard foundations are done and gated; what remains is stability and throughput on very large pages, layout accuracy on the rich half of the web, and then media, workers, and isolation &mdash; each a programme of its own. That's a months-scale body of tranches at the current pace, not weeks of cleanup.</p>
     </div>
 
     <div class="grid">
