@@ -135,6 +135,23 @@ Verified by Checks section 95 (event interface, timing/tracking,
 preventDefault, weak outstanding tracking, core-js predicate) with
 fixtures A/B/C re-run under A+B by section 94.
 
+Patched DLL (module shim + Workstreams A and B + Option E realm
+contexts): 34,819,072 bytes, SHA-256
+EB2ABB0F3634540AEF2BF766D700EC49C04B2649E0ABAD0C93F40CFF1767DB52. Adds
+the NCTJSCCreateRealmContext export
+(Source/JavaScriptCore/API/JSAPIGlobalObject.cpp, the only JSC source
+change; patch in module-shim.patch): creates a realm context whose
+global remains a JSAPIGlobalObject with the NCT method-table hooks
+intact. Built 2026-12-04 from the same pin
+(e037ae114683216e720af2f82f08b27a4bd2e516, JSCOnly/Release/clang-cl,
+ICU 77.1). Export diff vs the 55FE02DF build: 5,025 -> 5,026 exports,
+the only addition NCTJSCCreateRealmContext, zero removed. Current main
+REQUIRES the realm export and fails loudly without it. The 55FE02DF
+build is preserved at
+C:\dev\jsc-build\rollback\JavaScriptCore-55FE02DF.dll. THIS is the
+current certified build; stage it with
+tools/javascriptcore/stage-natives.ps1.
+
 Proven by a standalone harness (cyclic two-module graph sharing a global
 with a classic script, live bindings across the cycle, `import.meta.url`,
 top-level await, rejections for a missing module, a missing export
