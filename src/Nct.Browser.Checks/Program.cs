@@ -36,7 +36,7 @@ static void Check(bool condition, string name)
     Console.WriteLine($"ok: {name}");
 }
 
-// Script bindings must obtain fragment geometry through the fenced bridge.
+// 307: script bindings must obtain fragment geometry through the fenced bridge.
 {
     string? bindings = null;
     for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
@@ -44,12 +44,12 @@ static void Check(bool condition, string name)
         var candidate = Path.Combine(dir.FullName, "src", "Nct.Browser.Core", "JavaScript");
         if (Directory.Exists(candidate)) { bindings = candidate; break; }
     }
-    Check(bindings is not null, "geometry fence: locate script binding sources");
+    Check(bindings is not null, "307: geometry fence: locate script binding sources");
     foreach (var file in Directory.EnumerateFiles(bindings!, "*.cs", SearchOption.AllDirectories))
     {
         var source = File.ReadAllText(file);
         Check(!System.Text.RegularExpressions.Regex.IsMatch(source, @"\bcontext\s*\.\s*Layout\b|\.\s*Fragments\b"),
-            "geometry fence: no direct fragment access in " + Path.GetFileName(file));
+            "307: geometry fence: no direct fragment access in " + Path.GetFileName(file));
     }
 }
 
@@ -576,6 +576,8 @@ if (JavaScriptCoreEngine.IsAvailable)
 else Console.WriteLine("skip: JavaScriptCore unavailable - control checks not run");
 
 // ---- 10. offsetWidth / offsetHeight through the layout bridge --------
+// ---- 307. Viewport-first prefix (WHATWG Stage 3 slice 1): provisional
+// prefix paint behind the completion fence; fenced geometry reads follow.
 if (LexborHtmlParser.IsAvailable)
 {
     var savedPrefixMinimum = BrowserPageView.PrefixMinimumBytes;
@@ -596,14 +598,14 @@ if (LexborHtmlParser.IsAvailable)
     };
     var prefixBody = string.Concat(Enumerable.Range(0, 120).Select(i => $"<div style='height:30px'>block {i}</div>"));
     await prefixView.LoadBytesAsync(Encoding.UTF8.GetBytes("<style>body{margin:0}</style>" + prefixBody));
-    Check(provisionalPixels is not null && prefixWasSeparate, "viewport prefix: provisional paint leaves complete state unpublished");
-    Check(!prefixView.HasProvisionalLayout && prefixView.Layout is not null, "viewport prefix: complete checkpoint clears provisional state");
+    Check(provisionalPixels is not null && prefixWasSeparate, "307: viewport prefix: provisional paint leaves complete state unpublished");
+    Check(!prefixView.HasProvisionalLayout && prefixView.Layout is not null, "307: viewport prefix: complete checkpoint clears provisional state");
     using var fullSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768));
     prefixView.Paint(fullSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
     using var fullImage = fullSurface.Snapshot();
     using var fullData = fullImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
     Check(provisionalPixels is not null && provisionalPixels.SequenceEqual(fullData.ToArray()),
-        "viewport prefix: reduced live paint matches complete viewport pixels");
+        "307: viewport prefix: reduced live paint matches complete viewport pixels");
     using var earlyView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
     earlyView.SetViewport(400, 768);
     bool earlyPrefixPainted = false;
@@ -615,7 +617,7 @@ if (LexborHtmlParser.IsAvailable)
     };
     await earlyView.LoadBytesAsync(Encoding.UTF8.GetBytes("<style>body{margin:0}</style>" + prefixBody));
     Check(earlyPrefixPainted && earlyView.Layout is not null && !earlyView.HasProvisionalLayout,
-        "viewport prefix: a paint immediately after publication precedes the complete checkpoint");
+        "307: viewport prefix: a paint immediately after publication precedes the complete checkpoint");
     BrowserPageView.PrefixMinimumBytes = savedPrefixMinimum;
 }
 
@@ -647,15 +649,15 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         prefixFenceView.Relayout(400, 768);
         var before = prefixFenceView.LayoutCaptureSnapshot;
         prefixFenceView.Evaluate("document.getElementById('bottom').style.height='42px'");
-        Check(prefixFenceView.PublishProvisionalForChecks(), "viewport prefix: publish before " + name);
+        Check(prefixFenceView.PublishProvisionalForChecks(), "307: viewport prefix: publish before " + name);
         Check(!prefixFenceView.ProvisionalContainsSourceForChecks(prefixBottomId),
-            "viewport prefix: below-stop geometry is absent before " + name);
+            "307: viewport prefix: below-stop geometry is absent before " + name);
         var during = prefixFenceView.LayoutCaptureSnapshot;
         Check(before is { } b && during is { } d && ReferenceEquals(b.Committed, d.Committed),
-            "viewport prefix: committed generation unchanged before " + name);
+            "307: viewport prefix: committed generation unchanged before " + name);
         var value = prefixFenceView.Evaluate("var e=document.getElementById('top'); " + expression);
         Check(value as bool? == true && !prefixFenceView.HasProvisionalLayout,
-            "viewport prefix: " + name + " returns complete geometry and clears prefix");
+            "307: viewport prefix: " + name + " returns complete geometry and clears prefix");
     }
     var bailFixtures = new (string Name, string Markup)[]
     {
@@ -681,13 +683,13 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         prefixFenceView.Evaluate("document.body.insertAdjacentHTML('afterbegin'," + System.Text.Json.JsonSerializer.Serialize(markup) + ")");
         var priorLog = BrowserDebugLog.Tail(1).LastOrDefault();
         Check(!prefixFenceView.PublishProvisionalForChecks() && !prefixFenceView.HasProvisionalLayout,
-            "viewport prefix: " + name + " bails without publication");
+            "307: viewport prefix: " + name + " bails without publication");
         var logLines = BrowserDebugLog.Tail(100).ToList();
         var previousLine = priorLog is null ? -1 : logLines.LastIndexOf(priorLog);
         Check(logLines.Skip(previousLine + 1).Any(line => line.Contains("prefix bail-", StringComparison.Ordinal)),
-            "viewport prefix: " + name + " logs its bail");
+            "307: viewport prefix: " + name + " logs its bail");
         Check(Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').offsetHeight")) == 42,
-            "viewport prefix: " + name + " keeps the geometry fence functional");
+            "307: viewport prefix: " + name + " keeps the geometry fence functional");
         using (var singlePassView = new BrowserPageView(new BrowserSession(new LexborHtmlParser())))
         {
             singlePassView.SetViewport(400, 768);
@@ -703,27 +705,27 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
             using var bailedData = bailedImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
             using var singleData = singleImage.Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
             Check(bailedData.ToArray().SequenceEqual(singleData.ToArray()),
-                "viewport prefix: " + name + " fallback matches a single-pass viewport");
+                "307: viewport prefix: " + name + " fallback matches a single-pass viewport");
         }
         prefixFenceView.Evaluate("document.getElementById('prefix-bail').remove()");
         prefixFenceView.Relayout(400, 768);
     }
     prefixFenceView.Evaluate("document.body.insertAdjacentHTML('beforeend',\"<div id='prefix-bail' style='box-shadow:0 -3000px 0 20px red'>x</div>\")");
     Check(!prefixFenceView.PublishProvisionalForChecks() && !prefixFenceView.HasProvisionalLayout,
-        "viewport prefix: an omitted box cannot cast a shadow into the viewport");
+        "307: viewport prefix: an omitted box cannot cast a shadow into the viewport");
     prefixFenceView.Evaluate("document.getElementById('prefix-bail').remove()");
     prefixFenceView.Relayout(400, 768);
     prefixFenceView.SetScrollOffset(0, 10);
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='43px'");
     Check(!prefixFenceView.PublishProvisionalForChecks() && !prefixFenceView.HasProvisionalLayout,
-        "viewport prefix: a nonzero scroll offset bails without publication");
+        "307: viewport prefix: a nonzero scroll offset bails without publication");
     prefixFenceView.SetScrollOffset(0, 0);
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='42px'");
     prefixFenceView.Relayout(400, 768);
     BrowserPageView.PrefixMinimumBytes = int.MaxValue;
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='43px'");
     Check(!prefixFenceView.PublishProvisionalForChecks() && !prefixFenceView.HasProvisionalLayout,
-        "viewport prefix: source below the engage threshold bails without publication");
+        "307: viewport prefix: source below the engage threshold bails without publication");
     BrowserPageView.PrefixMinimumBytes = 0;
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='42px'");
     prefixFenceView.Relayout(400, 768);
@@ -738,17 +740,17 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         }
         return prefixFenceView.Evaluate(expression) as bool? == true;
     }
-    Check(await PrefixWait("__pio.length > 0 && __pro.length > 0"), "viewport prefix: observers deliver their initial complete values");
+    Check(await PrefixWait("__pio.length > 0 && __pro.length > 0"), "307: viewport prefix: observers deliver their initial complete values");
     prefixFenceView.Evaluate("window.__pio=[]; window.__pro=[]; document.getElementById('top').style.width='120px'; document.body.insertAdjacentHTML('afterbegin',\"<div id='obs-spacer' style='height:900px'></div>\")");
-    Check(prefixFenceView.PublishProvisionalForChecks(), "viewport prefix: observer fixture publishes provisional state");
+    Check(prefixFenceView.PublishProvisionalForChecks(), "307: viewport prefix: observer fixture publishes provisional state");
     prefixFenceView.PumpScriptTasks();
     await Task.Delay(100);
     Check(prefixFenceView.Evaluate("__pio.length === 0 && __pro.length === 0") as bool? == true,
-        "viewport prefix: provisional publication is silent to observers");
+        "307: viewport prefix: provisional publication is silent to observers");
     prefixFenceView.Relayout(400, 768);
     var completeObserverDelivery = await PrefixWait("__pio.includes('false') && __pro.includes('126')");
     Check(completeObserverDelivery,
-        "viewport prefix: complete publication delivers complete observer geometry: " +
+        "307: viewport prefix: complete publication delivers complete observer geometry: " +
         (prefixFenceView.Evaluate("JSON.stringify({io:__pio, ro:__pro, y:document.getElementById('top').getBoundingClientRect().y})") as string));
     prefixFenceView.Evaluate("document.getElementById('obs-spacer').remove(); document.getElementById('top').style.width='100px'");
     prefixFenceView.Relayout(400, 768);
@@ -764,37 +766,37 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     var layoutBefore = prefixFenceView.Layout;
     var hitBefore = prefixFenceView.HitTestLink(4, 4);
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='43px'");
-    Check(prefixFenceView.PublishProvisionalForChecks(), "viewport prefix: snapshot fixture publishes provisional state");
+    Check(prefixFenceView.PublishProvisionalForChecks(), "307: viewport prefix: snapshot fixture publishes provisional state");
     Check(ReferenceEquals(layoutBefore, prefixFenceView.Layout) && snapshotBefore.SequenceEqual(SnapshotPixels())
         && prefixFenceView.HitTestLink(4, 4) == hitBefore,
-        "viewport prefix: snapshot paint and hit testing remain on the complete generation");
+        "307: viewport prefix: snapshot paint and hit testing remain on the complete generation");
     Check(prefixFenceView.CompleteProvisionalForInput() && !prefixFenceView.HasProvisionalLayout
         && Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').offsetHeight")) == 43,
-        "viewport prefix: host scroll input forces completion");
+        "307: viewport prefix: host scroll input forces completion");
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='44px'");
-    Check(prefixFenceView.PublishProvisionalForChecks(), "viewport prefix: stale fixture publishes provisional state");
+    Check(prefixFenceView.PublishProvisionalForChecks(), "307: viewport prefix: stale fixture publishes provisional state");
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='45px'");
     using (var staleSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768)))
         prefixFenceView.Paint(staleSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
     Check(!prefixFenceView.HasProvisionalLayout && Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').offsetHeight")) == 45,
-        "viewport prefix: stale provisional paint falls back to current complete layout");
+        "307: viewport prefix: stale provisional paint falls back to current complete layout");
     var belowY = Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').getBoundingClientRect().y"));
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='46px'");
     Check(prefixFenceView.PublishProvisionalForChecks() && !prefixFenceView.ProvisionalContainsSourceForChecks(prefixBottomId),
-        "viewport prefix: below-stop hit target is absent from provisional fragments");
+        "307: viewport prefix: below-stop hit target is absent from provisional fragments");
     Check(prefixFenceView.Evaluate($"document.elementFromPoint(4,{(belowY + 2).ToString(CultureInfo.InvariantCulture)}) === document.getElementById('bottom')") as bool? == true
         && !prefixFenceView.HasProvisionalLayout,
-        "viewport prefix: elementFromPoint returns a below-stop target absent from the prefix");
+        "307: viewport prefix: elementFromPoint returns a below-stop target absent from the prefix");
     Check(prefixFenceView.Evaluate("document.elementFromPoint(4,4) === document.getElementById('top')") as bool? == true,
-        "viewport prefix: old complete hit target is visible before sibling insertion");
+        "307: viewport prefix: old complete hit target is visible before sibling insertion");
     prefixFenceView.Evaluate("document.body.insertAdjacentHTML('afterbegin',\"<div id='fence-spacer' style='height:1800px'></div>\")");
-    Check(prefixFenceView.PublishProvisionalForChecks(), "viewport prefix: sibling-position fixture publishes a prefix");
+    Check(prefixFenceView.PublishProvisionalForChecks(), "307: viewport prefix: sibling-position fixture publishes a prefix");
     Check(prefixFenceView.Evaluate("document.getElementById('top').getBoundingClientRect().y === 1800") as bool? == true
-        && !prefixFenceView.HasProvisionalLayout, "viewport prefix: a below-stop element reports its completed sibling-shifted position");
+        && !prefixFenceView.HasProvisionalLayout, "307: viewport prefix: a below-stop element reports its completed sibling-shifted position");
     prefixFenceView.Evaluate("document.getElementById('fence-spacer').style.height='1801px'");
-    Check(prefixFenceView.PublishProvisionalForChecks(), "viewport prefix: changed hit target fixture publishes a prefix");
+    Check(prefixFenceView.PublishProvisionalForChecks(), "307: viewport prefix: changed hit target fixture publishes a prefix");
     Check(prefixFenceView.Evaluate("document.elementFromPoint(4,4) === document.getElementById('fence-spacer')") as bool? == true
-        && !prefixFenceView.HasProvisionalLayout, "viewport prefix: elementFromPoint returns the changed completed hit target");
+        && !prefixFenceView.HasProvisionalLayout, "307: viewport prefix: elementFromPoint returns the changed completed hit target");
     BrowserPageView.PrefixMinimumBytes = savedPrefixMinimum;
 }
 
@@ -844,15 +846,15 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         fenceView.Evaluate("document.getElementById('target').style.display='none'");
         fenceView.Relayout(400, 300);
         var result = fenceView.Evaluate("var e=document.getElementById('target'); e.style.display='block'; " + expression);
-        Check(result as bool? == true, "geometry fence: " + name + " flushes a same-task mutation");
+        Check(result as bool? == true, "307: geometry fence: " + name + " flushes a same-task mutation");
         var snapshot = fenceView.LayoutCaptureSnapshot;
         Check(snapshot is { } committed && committed.LayoutEpoch == committed.Document.LayoutEpoch,
-            "geometry fence: " + name + " publishes the current layout epoch");
+            "307: geometry fence: " + name + " publishes the current layout epoch");
     }
     Check(fenceView.Evaluate("document.getElementById('spacer').style.height='25px'; document.getElementById('target').getBoundingClientRect().y === 25") as bool? == true,
-        "geometry fence: sibling mutation changes the target's position before its rect is read");
+        "307: geometry fence: sibling mutation changes the target's position before its rect is read");
     Check(fenceView.Evaluate("document.getElementById('spacer').style.height='0px'; document.elementFromPoint(4,4) === document.getElementById('target')") as bool? == true,
-        "geometry fence: hit testing sees the target after its preceding sibling shrinks");
+        "307: geometry fence: hit testing sees the target after its preceding sibling shrinks");
     var priorEpochHook = BrowserPageView.RelayoutEnteredHook;
     int epochPasses = 0;
     BrowserPageView.RelayoutEnteredHook = _ => Interlocked.Increment(ref epochPasses);
@@ -860,10 +862,10 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     {
         var detachedResult = fenceView.Evaluate("var d=document.createElement('div'); d.appendChild(document.createElement('span')); d.firstChild.setAttribute('class','detached'); document.getElementById('target').offsetWidth");
         Check(Convert.ToDouble(detachedResult) == 106 && epochPasses == 0,
-            "layout epoch: detached creation and subtree mutation preserve current geometry without a pass");
+            "307: layout epoch: detached creation and subtree mutation preserve current geometry without a pass");
         var connectedResult = fenceView.Evaluate("document.getElementById('target').style.width='120px'; document.getElementById('target').offsetWidth");
         Check(Convert.ToDouble(connectedResult) == 126 && epochPasses == 1,
-            "layout epoch: connected mutation flushes exactly one pass and returns current geometry");
+            "307: layout epoch: connected mutation flushes exactly one pass and returns current geometry");
     }
     finally { BrowserPageView.RelayoutEnteredHook = priorEpochHook; }
     using (var inFlightEntered = new ManualResetEventSlim())
@@ -876,14 +878,14 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         try
         {
             var inFlightLayout = Task.Run(() => fenceView.Relayout(400, 300));
-            Check(inFlightEntered.Wait(TimeSpan.FromSeconds(10)), "geometry fence: current layout entered before concurrent read");
+            Check(inFlightEntered.Wait(TimeSpan.FromSeconds(10)), "307: geometry fence: current layout entered before concurrent read");
             var read = Task.Run(() => fenceView.Evaluate("document.getElementById('target').offsetWidth"));
             await Task.Delay(100);
             inFlightRelease.Set();
             await inFlightLayout.WaitAsync(TimeSpan.FromSeconds(10));
             var value = await read.WaitAsync(TimeSpan.FromSeconds(10));
             Check(Convert.ToDouble(value) == 146 && inFlightPasses == 1,
-                "geometry fence: read joins the current in-flight layout with one pass");
+                "307: geometry fence: read joins the current in-flight layout with one pass");
         }
         finally { inFlightRelease.Set(); BrowserPageView.RelayoutEnteredHook = oldInFlightHook; }
     }
@@ -891,7 +893,7 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     {
         var owner = fenceView.CurrentContext?.ExecutionOwner;
         for (var i = 0; i < 300 && owner?.HasClaimed != true; i++) await Task.Delay(10);
-        Check(owner?.HasClaimed == true, "geometry fence: document owner claimed execution");
+        Check(owner?.HasClaimed == true, "307: geometry fence: document owner claimed execution");
         var ownerResult = new TaskCompletionSource<(object? Value, string? Thread)>(TaskCreationOptions.RunContinuationsAsynchronously);
         owner!.PostHostWork(() =>
         {
@@ -904,11 +906,11 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
         });
         var answer = await ownerResult.Task.WaitAsync(TimeSpan.FromSeconds(10));
         Check(answer.Thread == "nct-document-owner" && Convert.ToDouble(answer.Value) == 139,
-            "geometry fence: long-running owner task flushes without deadlock");
+            "307: geometry fence: long-running owner task flushes without deadlock");
     }
-    else Console.WriteLine("skip: owner pump disabled - geometry owner reentrancy check not run");
+    else Console.WriteLine("skip: owner pump disabled - 307 geometry owner reentrancy check not run");
 }
-else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - geometry fence checks not run");
+else Console.WriteLine("skip: JavaScriptCore or lexbor unavailable - 307 geometry fence checks not run");
 
 // ---- 11. More control families on the same host: checkbox, radio
 // (with group semantics), textarea, select. Same contract as section
