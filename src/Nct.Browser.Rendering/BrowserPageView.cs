@@ -6461,8 +6461,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 || IsSet(style, "border-top-left-radius", "0", "0px") || IsSet(style, "border-top-right-radius", "0", "0px")
                 || IsSet(style, "border-bottom-left-radius", "0", "0px") || IsSet(style, "border-bottom-right-radius", "0", "0px"))
                 regionBails[box.Id] = "size-dependent-paint";
+            // Section 284 initials are the unset default: an unspecified
+            // transition-property computes to its spec initial "all" (main
+            // section 219 pins it), which must not read as specified. A
+            // specified transition still bails: any non-none shorthand,
+            // or a longhand set to anything but none/all.
             if (IsSet(style, "animation-name", "none") || IsSet(style, "animation", "none")
-                || IsSet(style, "transition-property", "none") || IsSet(style, "transition", "none")) return "animation";
+                || IsSet(style, "transition-property", "none", "all") || IsSet(style, "transition", "none")) return "animation";
             foreach (var name in new[] { "margin", "margin-top", "margin-bottom", "margin-block", "margin-block-start", "margin-block-end" })
             {
                 var value = style.Get(name);
