@@ -507,20 +507,40 @@ internal sealed class ServiceWorkerRegistry : IDisposable
     {
         registration = null!;
         if (!PageOrigin.SameOrigin(pageUri, target)) return false;
-        lock (gate)
+        while (true)
         {
-            Registration? best = null;
-            foreach (var candidate in registrations.Values)
+            List<(Registration Registration, VersionRecord Active)> candidates;
+            lock (gate)
             {
-                if (candidate.Active is null || !string.Equals(candidate.Active.State, "activated", StringComparison.Ordinal)) continue;
-                if (!candidate.Active.Realm.HasListener("fetch")) continue;
-                if (!Uri.TryCreate(candidate.Scope, UriKind.Absolute, out var scopeUri)) continue;
-                if (!UnderScope(target, scopeUri)) continue;
-                if (best is null || candidate.Scope.Length > best.Scope.Length) best = candidate;
+                candidates = registrations.Values
+                    .Where(candidate => candidate.Active is not null
+                        && string.Equals(candidate.Active.State, "activated", StringComparison.Ordinal)
+                        && Uri.TryCreate(candidate.Scope, UriKind.Absolute, out var scopeUri)
+                        && UnderScope(target, scopeUri))
+                    .OrderByDescending(candidate => candidate.Scope.Length)
+                    .Select(candidate => (candidate, candidate.Active!)).ToList();
             }
-            if (best is null) return false;
-            registration = best;
-            return true;
+            var retry = false;
+            foreach (var (candidate, active) in candidates)
+            {
+                // Worker callbacks acquire the registry gate. Never acquire
+                // a realm lock while holding it, or fetch and skipWaiting can
+                // deadlock one another. Revalidate the version afterwards.
+                var hasListener = active.Realm.HasListener("fetch");
+                lock (gate)
+                {
+                    if (!registrations.TryGetValue(candidate.Scope, out var current)
+                        || !ReferenceEquals(current, candidate)
+                        || !ReferenceEquals(candidate.Active, active)
+                        || !string.Equals(active.State, "activated", StringComparison.Ordinal))
+                    {
+                        retry = true;
+                        break;
+                    }
+                    if (hasListener) { registration = candidate; return true; }
+                }
+            }
+            if (!retry) return false;
         }
     }
 

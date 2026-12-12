@@ -681,6 +681,7 @@ public sealed class WorkerScope : IDisposable
         public WorkerScope Scope = scope;
         public string Url = "";
         public string Method = "GET";
+        public string Mode = "cors";
         public ScopeHeadersState Headers = new(scope);
         public IntPtr HeadersWrapper;
         public byte[]? Body;
@@ -854,11 +855,12 @@ public sealed class WorkerScope : IDisposable
         { exception = MakeNamedError("TypeError", "Request requires an input URL or Request."); return JSValueMakeUndefined(ctx); }
         string url;
         string method = "GET";
+        string mode = "cors";
         var headers = new ScopeHeadersState(this) { Guard = "request" };
         byte[]? body = null;
         if (RequestOf(args[0]) is { } source)
         {
-            url = source.Url; method = source.Method; body = source.Body;
+            url = source.Url; method = source.Method; body = source.Body; mode = source.Mode;
             headers.Entries.AddRange(source.Headers.Entries);
         }
         else url = ToManagedString(args[0]);
@@ -896,7 +898,7 @@ public sealed class WorkerScope : IDisposable
         { exception = MakeNamedError("TypeError", "Request URL does not resolve."); return JSValueMakeUndefined(ctx); }
         if (resolved.UserInfo.Length > 0)
         { exception = MakeNamedError("TypeError", "Request input URL includes credentials."); return JSValueMakeUndefined(ctx); }
-        var state = new ScopeRequestState(this) { Url = resolved.AbsoluteUri, Method = method, Body = body };
+        var state = new ScopeRequestState(this) { Url = resolved.AbsoluteUri, Method = method, Body = body, Mode = mode };
         state.Headers = headers;
         state.HeadersWrapper = WrapHeaders(state.Headers);
         var obj = JSObjectMake(ctx, requestClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
@@ -1034,10 +1036,9 @@ public sealed class WorkerScope : IDisposable
 
     private static readonly GetPropertyCallback GetRequestMode = GetRequestModeImpl;
     private static IntPtr GetRequestModeImpl(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
-    // The worker call site is CORS-mode with same-origin credentials
-    // (the SW-precedent position the checklist records); the Request
-    // mode member is therefore "cors", as the Fetch Standard defaults.
-    { exception = IntPtr.Zero; return WorkerScopeFor(ctx).MakeString("cors"); }
+    // Constructed requests default to cors; intercepted requests retain
+    // the mode supplied by the service-worker dispatch path.
+    { exception = IntPtr.Zero; return RequestOf(obj) is { } s ? WorkerScopeFor(ctx).MakeString(s.Mode) : JSValueMakeUndefined(ctx); }
 
     private static readonly CallAsFunctionCallback CallHeadersGet = CallHeadersGetImpl;
     private static IntPtr CallHeadersGetImpl(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -1997,13 +1998,14 @@ public sealed class WorkerScope : IDisposable
         if (network is null) return RejectedFetchPromise("fetch is unavailable: the realm has no network bridge.");
         string url;
         string method = "GET";
+        string mode = "cors";
         List<KeyValuePair<string, string>> headers = [];
         byte[]? body = null;
         string? contentType = null;
         if (args.Length == 0) { pendingHostException = MakeNamedError("TypeError", "fetch requires a URL."); return JSValueMakeUndefined(ctx); }
         if (RequestOf(args[0]) is { } source)
         {
-            url = source.Url; method = source.Method;
+            url = source.Url; method = source.Method; mode = source.Mode;
             headers.AddRange(source.Headers.Entries); body = source.Body;
         }
         else url = ToManagedString(args[0]);
@@ -2044,7 +2046,7 @@ public sealed class WorkerScope : IDisposable
         var executor = MakeHostFunction("fetchExecutor", call);
         var promise = NewPromise(executor);
         if (promise == IntPtr.Zero) { fetchCalls.Remove(call); return JSValueMakeUndefined(ctx); }
-        network.Fetch(new PageFetchRequest(resolved.AbsoluteUri, method, headers, body, contentType, "same-origin", "cors"),
+        network.Fetch(new PageFetchRequest(resolved.AbsoluteUri, method, headers, body, contentType, "same-origin", mode),
             (result, failure) =>
             {
                 // The bridge invokes this on the page engine's queue: enqueue
@@ -3146,13 +3148,12 @@ public sealed class WorkerScope : IDisposable
     private void DispatchFetchEvent(FetchEventRecord record, string url, string method, IReadOnlyList<KeyValuePair<string, string>> headers)
     {
         if (closed || disposed) return;
-        var request = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
-        SetProp(request, "url", MakeString(url));
-        SetProp(request, "method", MakeString(method));
-        SetProp(request, "mode", MakeString("same-origin"));
-        var headersObj = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
-        foreach (var header in headers) SetProp(headersObj, header.Key, MakeString(header.Value));
-        SetProp(request, "headers", headersObj);
+        var state = new ScopeRequestState(this) { Url = url, Method = method, Mode = "same-origin" };
+        state.Headers.Entries.AddRange(headers.Select(h => new KeyValuePair<string, string>(h.Key.ToLowerInvariant(), h.Value)));
+        state.HeadersWrapper = WrapHeaders(state.Headers);
+        var request = JSObjectMake(ctx, requestClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, request);
+        hostObjects.Add(request);
         var evt = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
         SetProp(evt, "type", MakeString("fetch"));
         SetProp(evt, "request", request);

@@ -23934,6 +23934,35 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("300: skipped (no Lexbor/JSC)");
 
+// A fetch event's Request must remain usable as input to worker fetch.
+// Exercise the subresource and first-navigation paths independently of
+// the worker's registration page after navigation has disposed it.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var directServer = new MiniHttpServer(path => path switch
+    {
+        "/direct-sw.js" => (200, "Content-Type: application/javascript", "onfetch = function(e) { if (e.request.url.indexOf('/direct/resource') >= 0 && (e.request.mode !== 'same-origin' || e.request.headers.get('x-probe') !== 'preserved')) e.respondWith(new Response('bad-request')); else if (e.request.url.indexOf('/direct/') >= 0) e.respondWith(fetch(e.request)); };"),
+        "/direct/resource" => (200, "Content-Type: text/plain", "direct-resource"),
+        "/direct/navigation" => (200, "Content-Type: text/html", "<title>direct-navigation</title>"),
+        _ => (200, "Content-Type: text/html", "<title>registration</title>"),
+    });
+    var directFetcher = new PageFetcher();
+    using var directView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), directFetcher), directFetcher, networkGrant);
+    var directBase = $"http://127.0.0.1:{directServer.Port}";
+    await directView.NavigateAsync(new Uri(directBase + "/direct/start"));
+    directView.Evaluate("window.__direct = 'pending'; navigator.serviceWorker.register('/direct-sw.js', {scope:'/direct/'}).then(function() { return fetch('/direct/resource', {headers: {'X-Probe': 'preserved'}}); }).then(function(r) { return r.text(); }).then(function(t) { window.__direct = t; }, function(e) { window.__direct = 'error:' + e.name; });");
+    for (var i = 0; i < 480 && (directView.Evaluate("window.__direct") as string) == "pending"; i++)
+    {
+        directView.PumpScriptTasks();
+        await Task.Delay(25);
+    }
+    Check((directView.Evaluate("window.__direct") as string) == "direct-resource" && directServer.Requests.Any(r => r.Path == "/direct/resource" && r.Headers.TryGetValue("X-Probe", out var value) && value == "preserved"),
+        "300: fetch(event.request) preserves the subresource URL, mode and header");
+    await directView.NavigateAsync(new Uri(directBase + "/direct/navigation"));
+    Check((directView.Evaluate("document.title") as string) == "direct-navigation" && directServer.Requests.Any(r => r.Path == "/direct/navigation"),
+        "300: fetch(event.request) forwards a navigation to its original URL");
+}
+
 
 // ---- 301. Cache Storage: realm Cache/CacheStorage (window + service
 // worker) over a host origin-scoped in-memory store, with the spec's
@@ -24381,7 +24410,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     EndWorker289();
     Check(await W289("window.__w = new Worker('/port-worker.js'); window.__w.onmessage = function (e) { if (e.data && e.data.received) window.__w289 = 'rx:' + e.data.hasPort; else if (e.data && e.data.got) window.__w289 = 'got:' + e.data.got; }; window.__ch = new MessageChannel(); window.__w.postMessage('init', { transfer: [window.__ch.port1] });") == "rx:true",
         "303: a port transferred into a worker is adopted with its entanglement");
-    Check(await W289("window.__w289got = null; window.__wpBack = null; window.__w.onmessage = function (e) { if (e.data && e.data.got) { window.__w289got = e.data.got; window.__w289 = 'back:' + window.__wpBack + '|got:' + e.data.got; } }; window.__ch.port2.onmessage = function (e) { window.__wpBack = e.data; window.__w289 = 'back:' + e.data + '|got:' + window.__w289got; }; window.__ch.port2.postMessage('ping');") == "back:wback:ping|got:ping",
+    Check(await W289("window.__w289got = null; window.__wpBack = null; function __bothPortReplies() { if (window.__w289got !== null && window.__wpBack !== null) window.__w289 = 'back:' + window.__wpBack + '|got:' + window.__w289got; } window.__w.onmessage = function (e) { if (e.data && e.data.got) { window.__w289got = e.data.got; __bothPortReplies(); } }; window.__ch.port2.onmessage = function (e) { window.__wpBack = e.data; __bothPortReplies(); }; window.__ch.port2.postMessage('ping');") == "back:wback:ping|got:ping",
         "303: the worker-held port receives and its replies arrive on both paths");
     EndWorker289();
     Check(await W289("window.__w2 = new Worker('/offer-worker.js'); window.__w2.onmessage = function (e) { if (e.data === 'ready' && e.ports.length === 1) { window.__op = e.ports[0]; window.__op.onmessage = function (ev) { window.__w289 = ev.data; }; window.__op.postMessage('hello'); } };") == "wback:hello",
