@@ -1,0 +1,1124 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using System.Xml.Linq;
+using Nct.Layout.Browser;
+using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.Lexbor;
+
+namespace Nct.Browser.Core.JavaScript;
+
+internal sealed partial class DomBindings
+{
+
+    // ---- MutationObserver ---------------------------------------------------
+
+    private void InstallMutationObserver()
+    {
+        mutationObserverClass = CreateConstructibleClass("MutationObserver",
+            [],
+            [("observe", callObserverObserve, 0), ("disconnect", callObserverDisconnect, 0), ("takeRecords", callObserverTakeRecords, 0)],
+            constructMutationObserver);
+        // A real constructor function (JSObjectMakeConstructor),
+        // like URL: instanceof only honours the prototype walk for
+        // those (see InstallUrlAndImage's note).
+        mutationObserverCtorObject = JSObjectMakeConstructor(context, mutationObserverClass, constructMutationObserver);
+        constructorBindings[mutationObserverCtorObject] = this;
+        SetGlobal("MutationObserver", mutationObserverCtorObject);
+        document.Mutated += OnDocumentMutated;
+    }
+
+    private static MutationObserverState? ObserverOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as MutationObserverState;
+    }
+
+    private static IntPtr ConstructMutationObserver(IntPtr ctx, IntPtr constructor, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
+        var callback = count > 0 ? ReadArg(arguments, 0) : IntPtr.Zero;
+        if (callback == IntPtr.Zero || !IsFunctionValue(ctx, callback)) return JSValueMakeUndefined(ctx);
+        var state = new MutationObserverState(bindings, callback);
+        var obj = JSObjectMake(ctx, bindings.mutationObserverClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, callback);
+        JSValueProtect(ctx, obj);
+        state.Wrapper = obj;
+        bindings.mutationObservers.Add(state);
+        return obj;
+    }
+
+    private static IntPtr CallObserverObserve(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ObserverOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeUndefined(ctx);
+        if (TargetOf(ReadArg(arguments, 0)) is not { } target) return JSValueMakeUndefined(ctx);
+        var options = count > 1 ? ReadArg(arguments, 1) : IntPtr.Zero;
+        state.Bindings.AddRegistration(state, target.Node, options, ctx, ref exception);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallObserverDisconnect(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ObserverOf(thisObject);
+        if (state is null) return JSValueMakeUndefined(ctx);
+        state.Registrations.Clear();
+        state.Pending.Clear();
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallObserverTakeRecords(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ObserverOf(thisObject);
+        if (state is null) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var records = state.Pending.Select(state.Bindings.MakeMutationRecord).ToArray();
+        state.Pending.Clear();
+        return state.Bindings.MakeArray(records);
+    }
+
+    private void AddRegistration(MutationObserverState state, BrowserDocument.Node target, IntPtr options, IntPtr ctx, ref IntPtr exception)
+    {
+        var reg = new MutationRegistration { Target = target };
+        if (options != IntPtr.Zero && JSValueIsObject(ctx, options))
+        {
+            bool Bool(string name) => JSValueToBoolean(ctx, GetNamedProp(ctx, options, name));
+            reg.ChildList = Bool("childList");
+            reg.Attributes = Bool("attributes");
+            reg.CharacterData = Bool("characterData");
+            reg.Subtree = Bool("subtree");
+            reg.AttributeOldValue = Bool("attributeOldValue");
+            reg.CharacterDataOldValue = Bool("characterDataOldValue");
+            var filter = GetNamedProp(ctx, options, "attributeFilter");
+            if (filter != IntPtr.Zero && JSValueIsObject(ctx, filter))
+            {
+                var length = (int)JSValueToNumber(ctx, GetNamedProp(ctx, filter, "length"), out _);
+                reg.AttributeFilter = new HashSet<string>(StringComparer.Ordinal);
+                for (var i = 0; i < length; i++)
+                    if (ToManagedString(ctx, JSObjectGetPropertyAtIndex(ctx, filter, (uint)i, out _)) is { } name) reg.AttributeFilter.Add(name);
+            }
+            // The spec's implications: oldValue/filter options imply
+            // their observation type.
+            if (reg.AttributeOldValue || reg.AttributeFilter is not null) reg.Attributes = true;
+            if (reg.CharacterDataOldValue) reg.CharacterData = true;
+        }
+        if (!reg.ChildList && !reg.Attributes && !reg.CharacterData)
+        {
+            exception = MakeNamedError("TypeError", "observe requires at least one of childList, attributes, characterData");
+            return;
+        }
+        state.Registrations.RemoveAll(r => ReferenceEquals(r.Target, target));
+        state.Registrations.Add(reg);
+    }
+
+    private void OnDocumentMutated(BrowserMutation mutation)
+    {
+        if (disposed || mutationObservers.Count == 0) return;
+        List<PendingMutation>? candidates = null;
+        switch (mutation.Kind)
+        {
+            case "move":
+            case "detach":
+                if (mutation.OldParentId is { } oldId && document.GetById(oldId) is { } oldParent && document.GetById(mutation.NodeId) is { } moved)
+                {
+                    var siblings = oldParent.Children;
+                    BrowserDocument.Node? prev = mutation.OldIndex is { } oi && oi > 0 && oi - 1 < siblings.Count ? siblings[oi - 1] : null;
+                    BrowserDocument.Node? next = mutation.OldIndex is { } oj && oj >= 0 && oj < siblings.Count ? siblings[oj] : null;
+                    (candidates ??= []).Add(new("childList", oldParent, [], [moved], prev, next, null, null));
+                }
+                if (mutation.Kind == "move" && mutation.NewParentId is { } newId && document.GetById(newId) is { } newParent && document.GetById(mutation.NodeId) is { } added)
+                {
+                    var siblings = newParent.Children;
+                    BrowserDocument.Node? prev = mutation.NewIndex is { } ni && ni > 0 && ni - 1 < siblings.Count ? siblings[ni - 1] : null;
+                    BrowserDocument.Node? next = mutation.NewIndex is { } nj && nj >= 0 && nj + 1 < siblings.Count ? siblings[nj + 1] : null;
+                    (candidates ??= []).Add(new("childList", newParent, [added], [], prev, next, null, null));
+                }
+                break;
+            case "attribute":
+                if (document.GetById(mutation.NodeId) is { } el)
+                    (candidates ??= []).Add(new("attributes", el, [], [], null, null, mutation.Attribute, mutation.OldValue));
+                break;
+            case "text":
+                if (document.GetById(mutation.NodeId) is { } text)
+                    (candidates ??= []).Add(new("characterData", text, [], [], null, null, null, mutation.OldValue));
+                break;
+        }
+        if (candidates is null) return;
+        foreach (var state in mutationObservers.ToArray())
+        {
+            if (state.Registrations.Count == 0) continue;
+            foreach (var candidate in candidates)
+            {
+                var matched = false;
+                var wantsOld = false;
+                foreach (var reg in state.Registrations)
+                {
+                    if (!RegistrationMatches(reg, candidate)) continue;
+                    matched = true;
+                    if (candidate.Type == "attributes" && reg.AttributeOldValue) wantsOld = true;
+                    if (candidate.Type == "characterData" && reg.CharacterDataOldValue) wantsOld = true;
+                }
+                if (!matched) continue;
+                if (state.Pending.Count == 0) QueueMutationDelivery(state);
+                state.Pending.Add(wantsOld ? candidate : candidate with { OldValue = null });
+            }
+        }
+    }
+
+    private static bool RegistrationMatches(MutationRegistration reg, PendingMutation candidate)
+    {
+        var typeOk = candidate.Type switch
+        {
+            "childList" => reg.ChildList,
+            "attributes" => reg.Attributes && (reg.AttributeFilter is null || (candidate.AttributeName is not null && reg.AttributeFilter.Contains(candidate.AttributeName))),
+            "characterData" => reg.CharacterData,
+            _ => false,
+        };
+        if (!typeOk) return false;
+        if (ReferenceEquals(reg.Target, candidate.Target)) return true;
+        if (!reg.Subtree) return false;
+        for (var node = candidate.Target.Parent; node is not null; node = node.Parent)
+            if (ReferenceEquals(node, reg.Target)) return true;
+        return false;
+    }
+
+    private void QueueMutationDelivery(MutationObserverState state)
+    {
+        if (state.DeliveryQueued) return;
+        // Delivery rides the same native microtask path as
+        // queueMicrotask (Workstream A), so observer delivery inherits
+        // the scheduling fix. If the enqueue fails (no shim, disposed
+        // context) the flag stays down and a later mutation retries.
+        var deliver = MakeHostFunction("mutationDeliver", state);
+        if (EnqueueNativeMicrotask(deliver))
+        {
+            state.DeliveryQueued = true;
+            return;
+        }
+        // Fallback (stock JavaScriptCore only — the limited development
+        // configuration): deliver through the installed queueMicrotask
+        // function, as before the native path. Without this, observer
+        // delivery never runs where the shim export is absent and
+        // DeliveryQueued stays down. On a custom build the fallback is
+        // not used: a missing enqueue export there is the capability
+        // failure recorded at install, not a degradation trigger.
+        if (CustomJscPresent || queueMicrotaskFunction == IntPtr.Zero) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, deliver);
+            JSObjectCallAsFunction(context, queueMicrotaskFunction, JSContextGetGlobalObject(context), 1, buffer, out _);
+            state.DeliveryQueued = true;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private IntPtr DeliverMutations(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is not MutationObserverState state || state.Pending.Count == 0) return JSValueMakeUndefined(ctx);
+        var pending = state.Pending.ToArray();
+        state.Pending.Clear();
+        state.DeliveryQueued = false;
+        var records = MakeArray(pending.Select(MakeMutationRecord).ToArray());
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, records);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, state.Wrapper);
+            JSObjectCallAsFunction(ctx, state.Callback, state.Wrapper, 2, buffer, out var ex);
+            if (ex != IntPtr.Zero) scheduler.Errors.Add($"MutationObserver callback: {ToManagedString(ctx, ex)}");
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr MakeMutationRecord(PendingMutation pending)
+    {
+        var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(obj, "type", MakeString(context, pending.Type));
+        SetProp(obj, "target", WrapObservedNode(pending.Target));
+        SetProp(obj, "addedNodes", MakeArray(pending.Added.Select(WrapObservedNode).ToArray()));
+        SetProp(obj, "removedNodes", MakeArray(pending.Removed.Select(WrapObservedNode).ToArray()));
+        SetProp(obj, "previousSibling", pending.PreviousSibling is null ? JSValueMakeNull(context) : WrapObservedNode(pending.PreviousSibling));
+        SetProp(obj, "nextSibling", pending.NextSibling is null ? JSValueMakeNull(context) : WrapObservedNode(pending.NextSibling));
+        SetProp(obj, "attributeName", pending.AttributeName is null ? JSValueMakeNull(context) : MakeString(context, pending.AttributeName));
+        SetProp(obj, "attributeNamespace", JSValueMakeNull(context));
+        SetProp(obj, "oldValue", pending.OldValue is null ? JSValueMakeNull(context) : MakeString(context, pending.OldValue));
+        return obj;
+    }
+
+    /// <summary>A record's node reference: the live wrapper, or null
+    /// when the node's branch has been released since the mutation
+    /// (ordinary detaches keep their wrappers and stay referenceable,
+    /// as the spec requires).</summary>
+    private IntPtr WrapObservedNode(BrowserDocument.Node node) =>
+        document.GetById(node.Id) is null ? JSValueMakeNull(context) : WrapNode(node);
+
+    // ---- events -----------------------------------------------------------------
+
+    private static AttrState? AttrStateOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as AttrHolder)?.State;
+    }
+
+    private static MqlState? MqlOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as MqlHolder)?.State;
+    }
+
+    private static EventState? EventStateOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        return priv == IntPtr.Zero ? null : (EventState)GCHandle.FromIntPtr(priv).Target!;
+    }
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] EventValues() =>
+    [
+        ("type", getEventType, null, 2),
+        ("target", getEventTarget, null, 2),
+        ("currentTarget", getEventCurrentTarget, null, 2),
+        ("detail", getEventDetail, null, 2),
+        ("eventPhase", getEventPhase, null, 2),
+        ("bubbles", getEventBubbles, null, 2),
+        ("cancelable", getEventCancelable, null, 2),
+        ("defaultPrevented", getEventDefaultPrevented, null, 2),
+        ("composed", getEventComposed, null, 2)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] EventFunctions() =>
+    [
+        ("preventDefault", callPreventDefault, 0),
+        ("stopPropagation", callStopPropagation, 0),
+        ("stopImmediatePropagation", callStopImmediatePropagation, 0),
+        ("composedPath", callComposedPath, 0)
+    ];
+
+    private static IntPtr GetEventType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return MakeString(ctx, EventStateOf(obj)?.Type ?? "");
+    }
+
+    private static IntPtr GetEventPhase(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, EventStateOf(obj)?.Phase ?? 0);
+    }
+
+    private static IntPtr CallStopImmediatePropagation(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (EventStateOf(thisObject) is { } state) { state.Stopped = true; state.StoppedImmediate = true; }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetEventTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        if (state is null) return JSValueMakeNull(ctx);
+        if (state.TargetObject != IntPtr.Zero) return state.TargetObject;
+        if (state.TargetNode is null) return JSValueMakeNull(ctx);
+        // The bindings instance is reachable through any wrapper's target; event
+        // objects are only created by DispatchEvent, which stores it on the state.
+        return state.Bindings!.WrapNode(state.TargetNode);
+    }
+
+    private static IntPtr GetEventCurrentTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        if (state is null) return JSValueMakeNull(ctx);
+        if (state.CurrentObject != IntPtr.Zero) return state.CurrentObject;
+        if (state.CurrentNode is null) return JSValueMakeNull(ctx);
+        return state.Bindings!.WrapNode(state.CurrentNode);
+    }
+
+    private static IntPtr CallPreventDefault(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (EventStateOf(thisObject) is { } state) state.Prevented = true;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallStopPropagation(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (EventStateOf(thisObject) is { } state) state.Stopped = true;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Resolves the receiver of a migrated EventTarget
+    /// operation to its bucket in the ONE listener registry (Agenda
+    /// A, A2; advisor Q3 — no second registry, no special
+    /// page-facing dispatch path): the global object reads through
+    /// the same registry as every node, under the window bucket.
+    /// Brand is private data, never the prototype chain (the A0
+    /// brand rule): a node wrapper brands by its Target, a detached
+    /// document by its state, a standalone target by its state, the
+    /// global by identity. Anything else — a plain object, a forged
+    /// Object.create(EventTarget.prototype) — resolves to null and
+    /// the operation throws Illegal invocation.</summary>
+    private static EventTargetReceiver? ResolveEventTargetReceiver(IntPtr ctx, IntPtr thisObject)
+    {
+        if (thisObject == IntPtr.Zero) return null;
+        if (thisObject == JSContextGetGlobalObject(ctx))
+        {
+            var bindings = BindingsForContext(ctx);
+            return bindings is null ? null : new EventTargetReceiver(bindings, WindowListenerKey, thisObject, null);
+        }
+        if (SafeTargetOf(thisObject) is { } target)
+            return new EventTargetReceiver(target.Bindings, target.Bindings.ControlKeyOf(target), thisObject, target.Node);
+        if (DetachedStateOf(thisObject) is { } detached)
+            return new EventTargetReceiver(detached.Bindings, "#doc-" + detached.Key, thisObject, null);
+        if (EventTargetStateOf(thisObject) is { } standalone)
+            return new EventTargetReceiver(standalone.Bindings, standalone.Key, thisObject, null);
+        if (IdbTargetOf(ctx, thisObject) is { } idb)
+            return new EventTargetReceiver(idb.Bindings, idb.Key, thisObject, null);
+        return null;
+    }
+
+    private static IntPtr CallAddEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var receiver = ResolveEventTargetReceiver(ctx, thisObject);
+        if (receiver is null)
+        {
+            if (BindingsForContext(ctx) is { } owner)
+                exception = owner.MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (count >= 2)
+        {
+            var (capture, once) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            receiver.Bindings.AddListener(receiver.Key, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture, once);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRemoveEventListener(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var receiver = ResolveEventTargetReceiver(ctx, thisObject);
+        if (receiver is null)
+        {
+            if (BindingsForContext(ctx) is { } owner)
+                exception = owner.MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (count >= 2)
+        {
+            var (capture, _) = ParseListenerOptions(ctx, count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero);
+            receiver.Bindings.RemoveListener(receiver.Key, ToManagedString(ctx, ReadArg(arguments, 0)), ReadArg(arguments, 1), capture);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>The addEventListener options argument: a boolean is
+    /// the capture flag; an object carries capture/once/passive.
+    /// passive is accepted and ignored — no default action in this
+    /// subset is cancelable by a passive-sensitive path.</summary>
+    private static (bool Capture, bool Once) ParseListenerOptions(IntPtr ctx, IntPtr options)
+    {
+        if (options == IntPtr.Zero || JSValueIsUndefined(ctx, options) || JSValueIsNull(ctx, options)) return (false, false);
+        if (!JSValueIsObject(ctx, options)) return (JSValueToBoolean(ctx, options), false);
+        return (JSValueToBoolean(ctx, GetNamedProp(ctx, options, "capture")),
+                JSValueToBoolean(ctx, GetNamedProp(ctx, options, "once")));
+    }
+
+    /// <summary>Delivers an event object to the window bucket's
+    /// listeners, at-target phase (the migrated dispatchEvent with
+    /// the global as receiver). The event's target reads as the
+    /// document, matching DispatchWindowEvent's lifecycle delivery.
+    /// Returns whether the default was prevented.</summary>
+    private bool DispatchAtWindow(EventState state, IntPtr eventObject)
+    {
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue(state.Type, out var list) || list.Count == 0)
+            return state.Prevented;
+        state.TargetNode ??= document.DocumentNode;
+        state.CurrentNode = document.DocumentNode;
+        state.Phase = 2;
+        var callArgs = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(callArgs, eventObject);
+            var global = JSContextGetGlobalObject(context);
+            foreach (var entry in list.ToArray())
+            {
+                if (entry.Once) RemoveListener(WindowListenerKey, state.Type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, global, 1, callArgs, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.StoppedImmediate) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentNode = null; }
+        return state.Prevented;
+    }
+
+    /// <summary>Delivers an event object to a non-node target's own
+    /// listeners (a standalone EventTarget, a detached document):
+    /// at-target phase, every listener in registration order,
+    /// capture and bubble alike — the at-target rule DeliverTo
+    /// applies at a node target. The event's target and
+    /// currentTarget read as the receiver object itself.</summary>
+    private bool DispatchAtSelf(EventState state, IntPtr eventObject, IntPtr self, string key)
+    {
+        if (!listeners.TryGetValue(key, out var byType) || !byType.TryGetValue(state.Type, out var list) || list.Count == 0)
+            return state.Prevented;
+        state.TargetObject = self;
+        state.CurrentObject = self;
+        state.Phase = 2;
+        var callArgs = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(callArgs, eventObject);
+            foreach (var entry in list.ToArray())
+            {
+                if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, self, 1, callArgs, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.StoppedImmediate) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentObject = IntPtr.Zero; }
+        return state.Prevented;
+    }
+
+    /// <summary>Fires an event at the window itself (lifecycle events).
+    /// The event's target reads as the document, as it does for load in
+    /// browsers. Returns true when a listener called preventDefault.</summary>
+    internal bool DispatchWindowEvent(string type)
+    {
+        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue(type, out var list) || list.Count == 0) return false;
+        var state = new EventState { Type = type, TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this };
+        var handle = GCHandle.Alloc(state);
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            var global = JSContextGetGlobalObject(context);
+            foreach (var entry in list.ToArray())
+            {
+                if (entry.Once) RemoveListener(WindowListenerKey, type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.StoppedImmediate) break;
+            }
+        }
+        finally { Marshal.FreeHGlobal(args); }
+        return state.Prevented;
+    }
+
+    private void AddListener(string nodeId, string type, IntPtr function, bool capture = false, bool once = false)
+    {
+        // A non-object listener (null, undefined, a boolean, a
+        // number) can never be called back; storing it would pass
+        // an immediate to JSObjectCallAsFunction at dispatch and
+        // fault inside JavaScriptCore (same family as
+        // IsFunctionValue above). WebIDL ignores a null listener;
+        // other primitives are dropped here rather than stored.
+        if (!JSValueIsObject(context, function)) return;
+        if (!listeners.TryGetValue(nodeId, out var byType)) listeners[nodeId] = byType = new(StringComparer.Ordinal);
+        if (!byType.TryGetValue(type, out var list)) byType[type] = list = [];
+        if (list.Any(e => e.Function == function && e.Capture == capture)) return;
+        JSValueProtect(context, function);
+        list.Add(new ListenerEntry(function, capture, once));
+    }
+
+    private void RemoveListener(string nodeId, string type, IntPtr function, bool capture = false)
+    {
+        if (!listeners.TryGetValue(nodeId, out var byType) || !byType.TryGetValue(type, out var list)) return;
+        var index = list.FindIndex(e => e.Function == function && e.Capture == capture);
+        if (index < 0) return;
+        list.RemoveAt(index);
+        JSValueUnprotect(context, function);
+    }
+
+    internal bool DispatchEvent(BrowserDocument.Node target, string type, bool composed = false)
+    {
+        var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = true, Composed = composed };
+        var handle = GCHandle.Alloc(state);
+        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
+        var result = DispatchEventObject(state, eventObject, honorBubbles: false);
+        if (!disposed && type == "DOMContentLoaded" && target == document.DocumentNode) ScanMediaElementsForSelection();
+        return result;
+    }
+
+    /// <summary>Delivers an event object to listeners along the
+    /// target's ancestor chain. Internal dispatches always bubble
+    /// (the historical behavior the page pipeline relies on);
+    /// page-constructed events dispatched through dispatchEvent
+    /// honor their bubbles flag. Returns whether the default was
+    /// prevented.</summary>
+    private bool DispatchEventObject(EventState state, IntPtr eventObject, bool honorBubbles)
+    {
+        var target = state.TargetNode;
+        if (target is null) return state.Prevented;
+        var path = new List<BrowserDocument.Node>();
+        for (var node = target; node is not null; node = node.Parent) path.Add(node);
+        var args = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(args, eventObject);
+            // Capture: root down to the target's parent. Runs even
+            // for non-bubbling events, as in browsers; only the
+            // bubble phase honors the bubbles flag.
+            state.Phase = 1;
+            for (int i = path.Count - 1; i >= 1 && !state.Stopped; i--)
+                DeliverTo(path[i], state, args, capture: true);
+            // Target: every listener in registration order,
+            // capture and bubble alike.
+            state.Phase = 2;
+            if (!state.Stopped) DeliverTo(target, state, args, capture: null);
+            // Bubble: parent up to the root.
+            state.Phase = 3;
+            if (!state.Stopped && (!honorBubbles || state.Bubbles))
+                for (int i = 1; i < path.Count && !state.Stopped; i++)
+                    DeliverTo(path[i], state, args, capture: false);
+        }
+        finally { Marshal.FreeHGlobal(args); state.Phase = 0; state.CurrentNode = null; }
+        return state.Prevented;
+    }
+
+    /// <summary>Invokes one node's listeners for the event.
+    /// stopPropagation leaves the node's remaining listeners alone
+    /// (it only stops later phases and nodes); stopImmediatePropagation
+    /// ends delivery at once. once listeners are removed before
+    /// they run, so a re-entrant dispatch cannot re-enter them.</summary>
+    private void DeliverTo(BrowserDocument.Node node, EventState state, IntPtr args, bool? capture)
+    {
+        state.CurrentNode = node;
+        // Listener keys are scope-namespaced (iframes block-out):
+        // a child node's listeners live under its scope key, never
+        // under the bare node id that may collide with a page node.
+        var key = ListenerKeyOf(node);
+        if (!listeners.TryGetValue(key, out var byType) || !byType.TryGetValue(state.Type, out var list)) return;
+        foreach (var entry in list.ToArray())
+        {
+            if (capture is { } wanted && entry.Capture != wanted) continue;
+            if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
+            JSObjectCallAsFunction(context, entry.Function, WrapNode(node), 1, args, out var ex);
+            if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+            if (state.StoppedImmediate) break;
+        }
+    }
+
+    private static IntPtr CallDispatchEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var receiver = ResolveEventTargetReceiver(ctx, thisObject);
+        if (receiver is null)
+        {
+            if (BindingsForContext(ctx) is { } owner)
+                exception = owner.MakeNamedError("TypeError", "Illegal invocation");
+            return JSValueMakeBoolean(ctx, true);
+        }
+        var bindings = receiver.Bindings;
+        if (count < 1 || EventStateOf(ReadArg(arguments, 0)) is not { } state)
+        {
+            exception = bindings.MakeNamedError("TypeError", "dispatchEvent requires an Event argument.");
+            return JSValueMakeBoolean(ctx, true);
+        }
+        state.Bindings ??= bindings;
+        var eventObject = ReadArg(arguments, 0);
+        if (receiver.Node is { } node)
+        {
+            state.TargetNode = node;
+            bindings.DispatchEventObject(state, eventObject, honorBubbles: true);
+            return JSValueMakeBoolean(ctx, !(state.Cancelable && state.Prevented));
+        }
+        if (receiver.Key == WindowListenerKey)
+            return JSValueMakeBoolean(ctx, !bindings.DispatchAtWindow(state, eventObject));
+        var selfPrevented = bindings.DispatchAtSelf(state, eventObject, receiver.Self, receiver.Key);
+        return JSValueMakeBoolean(ctx, !(state.Cancelable && selfPrevented));
+    }
+
+    // ---- UI event family (tranche 3, item 1) ----------------------
+
+    //
+    // Per-kind host classes over the shared EventState: each class
+    // carries the base event values plus its kind's fields, so a
+    // constructed MouseEvent reads clientX/button/modifiers while
+    // a plain Event does not grow them. UIEvent.detail is the
+    // numeric detail (CustomEvent keeps the value detail on the
+    // base class). getModifierState answers from the modifier set
+    // the init dictionary's four booleans seed.
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] UIEventValues() =>
+    [
+        ("type", getEventType, null, 2),
+        ("target", getEventTarget, null, 2),
+        ("currentTarget", getEventCurrentTarget, null, 2),
+        ("detail", getUIEventDetail, null, 2),
+        ("view", getEventView, null, 2),
+        ("eventPhase", getEventPhase, null, 2),
+        ("bubbles", getEventBubbles, null, 2),
+        ("cancelable", getEventCancelable, null, 2),
+        ("defaultPrevented", getEventDefaultPrevented, null, 2),
+        ("composed", getEventComposed, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MouseEventValues() =>
+    [
+        .. UIEventValues(),
+        ("clientX", getClientX, null, 2),
+        ("clientY", getClientY, null, 2),
+        ("screenX", getScreenX, null, 2),
+        ("screenY", getScreenY, null, 2),
+        ("button", getButton, null, 2),
+        ("buttons", getButtons, null, 2),
+        ("ctrlKey", getCtrlKey, null, 2),
+        ("shiftKey", getShiftKey, null, 2),
+        ("altKey", getAltKey, null, 2),
+        ("metaKey", getMetaKey, null, 2),
+        ("relatedTarget", getRelatedTarget, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] PointerEventValues() =>
+    [
+        .. MouseEventValues(),
+        ("pointerId", getPointerId, null, 2),
+        ("width", getPointerWidth, null, 2),
+        ("height", getPointerHeight, null, 2),
+        ("pressure", getPressure, null, 2),
+        ("tangentialPressure", getTangentialPressure, null, 2),
+        ("tiltX", getTiltX, null, 2),
+        ("tiltY", getTiltY, null, 2),
+        ("twist", getTwist, null, 2),
+        ("pointerType", getPointerType, null, 2),
+        ("isPrimary", getIsPrimary, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] KeyboardEventValues() =>
+    [
+        .. UIEventValues(),
+        ("key", getKey, null, 2),
+        ("code", getCode, null, 2),
+        ("location", getLocation, null, 2),
+        ("repeat", getRepeat, null, 2),
+        ("isComposing", getIsComposing, null, 2),
+        ("ctrlKey", getCtrlKey, null, 2),
+        ("shiftKey", getShiftKey, null, 2),
+        ("altKey", getAltKey, null, 2),
+        ("metaKey", getMetaKey, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] FocusEventValues() =>
+    [
+        .. UIEventValues(),
+        ("relatedTarget", getRelatedTarget, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] WheelEventValues() =>
+    [
+        .. MouseEventValues(),
+        ("deltaX", getDeltaX, null, 2),
+        ("deltaY", getDeltaY, null, 2),
+        ("deltaZ", getDeltaZ, null, 2),
+        ("deltaMode", getDeltaMode, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] InputEventValues() =>
+    [
+        .. UIEventValues(),
+        ("data", getInputData, null, 2),
+        ("inputType", getInputType, null, 2),
+        ("isComposing", getIsComposing, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CompositionEventValues() =>
+    [
+        .. UIEventValues(),
+        ("data", getCompositionData, null, 2)
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] AnimationEventValues() =>
+    [
+        .. EventValues(),
+        ("animationName", getAnimationEventName, null, 2),
+        ("elapsedTime", getElapsedTime, null, 2),
+        ("pseudoElement", getPseudoElement, null, 2)
+    ];
+
+    private static IntPtr GetAnimationEventName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.AnimationName ?? ""); }
+
+    private static IntPtr GetElapsedTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ElapsedTime ?? 0); }
+
+    private static IntPtr GetPseudoElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.PseudoElement ?? ""); }
+
+    private (string, CallAsFunctionCallback, uint)[] MouseEventFunctions() =>
+    [
+        .. EventFunctions(),
+        ("getModifierState", callGetModifierState, 0)
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] KeyboardEventFunctions() =>
+    [
+        .. EventFunctions(),
+        ("getModifierState", callGetModifierState, 0)
+    ];
+
+    private static IntPtr GetUIEventDetail(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeNumber(ctx, EventStateOf(obj)?.DetailNumber ?? 0);
+    }
+
+    private static IntPtr GetEventView(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSContextGetGlobalObject(ctx);
+    }
+
+    private static IntPtr GetClientX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ClientX ?? 0); }
+
+    private static IntPtr GetClientY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ClientY ?? 0); }
+
+    private static IntPtr GetScreenX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ScreenX ?? 0); }
+
+    private static IntPtr GetScreenY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ScreenY ?? 0); }
+
+    private static IntPtr GetButton(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Button ?? 0); }
+
+    private static IntPtr GetButtons(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Buttons ?? 0); }
+
+    private static IntPtr GetCtrlKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.CtrlKey ?? false); }
+
+    private static IntPtr GetShiftKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.ShiftKey ?? false); }
+
+    private static IntPtr GetAltKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.AltKey ?? false); }
+
+    private static IntPtr GetMetaKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.MetaKey ?? false); }
+
+    private static IntPtr GetRelatedTarget(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return state is null || state.RelatedTargetValue == IntPtr.Zero ? JSValueMakeNull(ctx) : state.RelatedTargetValue;
+    }
+
+    private static IntPtr CallGetModifierState(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeBoolean(ctx, false);
+        return JSValueMakeBoolean(ctx, state.Modifiers.Contains(ToManagedString(ctx, ReadArg(arguments, 0))));
+    }
+
+    private static IntPtr GetPointerId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.PointerId ?? 0); }
+
+    private static IntPtr GetPointerWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.PointerWidth ?? 1); }
+
+    private static IntPtr GetPointerHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.PointerHeight ?? 1); }
+
+    private static IntPtr GetPressure(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Pressure ?? 0); }
+
+    private static IntPtr GetTangentialPressure(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.TangentialPressure ?? 0); }
+
+    private static IntPtr GetTiltX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.TiltX ?? 0); }
+
+    private static IntPtr GetTiltY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.TiltY ?? 0); }
+
+    private static IntPtr GetTwist(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Twist ?? 0); }
+
+    private static IntPtr GetPointerType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.PointerType ?? ""); }
+
+    private static IntPtr GetIsPrimary(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.IsPrimary ?? false); }
+
+    private static IntPtr GetKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.Key ?? ""); }
+
+    private static IntPtr GetCode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.Code ?? ""); }
+
+    private static IntPtr GetLocation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Location ?? 0); }
+
+    private static IntPtr GetRepeat(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.Repeat ?? false); }
+
+    private static IntPtr GetIsComposing(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.IsComposing ?? false); }
+
+    private static IntPtr GetDeltaX(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaX ?? 0); }
+
+    private static IntPtr GetDeltaY(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaY ?? 0); }
+
+    private static IntPtr GetDeltaZ(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaZ ?? 0); }
+
+    private static IntPtr GetDeltaMode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.DeltaMode ?? 0); }
+
+    private static IntPtr GetInputData(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return state?.Data is { } data ? MakeString(ctx, data) : JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr GetInputType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.InputType ?? ""); }
+
+    private static IntPtr GetCompositionData(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.Data ?? ""); }
+
+    // ---- MessageChannel / MessagePort + structured-clone transport --------
+
+    // Surface 3: host-backed entangled endpoints (MessagePortHost) with the
+    // envelope codec (StructuredCloneCodec) as the serialiser. The port
+    // message queue lives on the endpoint: messages posted before start()
+    // queue there; assigning onmessage implicitly starts the port; close()
+    // detaches + disentangles and drops the queue; a transferred port is
+    // adopted in the receiving realm and arrives in event.ports. Delivery
+    // is always a page task, never synchronous.
+    private void InstallMessageChannel()
+    {
+        SetGlobal("__nctHostEncode", MakeHostFunction("transportHostEncode"));
+        SetGlobal("__nctHostDecode", MakeHostFunction("transportHostDecode"));
+        SetGlobal("__nctPortCreatePair", MakeHostFunction("portCreatePair"));
+        SetGlobal("__nctPortTarget", MakeHostFunction("portTarget"));
+        SetGlobal("__nctPortPost", MakeHostFunction("portPost"));
+        SetGlobal("__nctPortTransferPrepare", MakeHostFunction("portTransferPrepare"));
+        SetGlobal("__nctPortAdopt", MakeHostFunction("portAdopt"));
+        SetGlobal("__nctPortRegister", MakeHostFunction("portRegister"));
+        SetGlobal("__nctPortStart", MakeHostFunction("portStart"));
+        SetGlobal("__nctPortClose", MakeHostFunction("portClose"));
+        EvaluateFunction(StructuredCloneCodec.CodecSource);
+        EvaluateFunction(StructuredCloneCodec.PortsSource);
+        MessagePortHost.RegisterRealm(this,
+            task => scheduler.Post(() =>
+            {
+                try { if (!disposed) task(); }
+                catch { /* a dead page never receives the message */ }
+            }),
+            (endpointId, envelope) => DeliverPortMessage(endpointId, envelope));
+    }
+
+    /// <summary>Serialises a value with the messaging codec: the shared
+    /// envelope (structured-clone semantics + transfer) as a JSON string.
+    /// A serialisation failure comes back as a JS DataCloneError/TypeError
+    /// in <paramref name="exception"/>.</summary>
+    private string? TransportEncode(IntPtr value, IntPtr options, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var encode = GetGlobalProp("__nctEncode");
+        if (encode == IntPtr.Zero) { exception = MakeNamedError("Error", "The messaging serialiser is not installed."); return null; }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 2);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, value);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, options);
+            var result = JSObjectCallAsFunction(context, encode, JSContextGetGlobalObject(context), 2, buffer, out var ex);
+            if (ex != IntPtr.Zero) { exception = ex; return null; }
+            return ToManagedString(context, result);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Deserialises a messaging envelope back into this realm.
+    /// Returns false (with the JS error in <paramref name="exception"/>)
+    /// when the envelope cannot be rebuilt here.</summary>
+    private bool TransportDecode(string envelope, out IntPtr value, out IntPtr ports, out IntPtr exception)
+    {
+        value = IntPtr.Zero;
+        ports = IntPtr.Zero;
+        exception = IntPtr.Zero;
+        var decode = GetGlobalProp("__nctDecode");
+        if (decode == IntPtr.Zero) { exception = MakeNamedError("Error", "The messaging serialiser is not installed."); return false; }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, MakeString(context, envelope));
+            var result = JSObjectCallAsFunction(context, decode, JSContextGetGlobalObject(context), 1, buffer, out var ex);
+            if (ex != IntPtr.Zero || result == IntPtr.Zero) { exception = ex != IntPtr.Zero ? ex : MakeNamedError("DataCloneError", "The message cannot be deserialized."); return false; }
+            value = GetNamedProp(context, result, "v");
+            ports = GetNamedProp(context, result, "p");
+            if (value == IntPtr.Zero || ports == IntPtr.Zero) { exception = MakeNamedError("DataCloneError", "The message cannot be deserialized."); return false; }
+            return true;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>Delivers one queued port message (posted from any realm) to
+    /// the wrapper bound to <paramref name="endpointId"/>: decode in this
+    /// realm, then dispatch. A decode failure fires messageerror at the
+    /// port (spec §9.4.4 post steps); a gone/closed wrapper drops.</summary>
+    private void DeliverPortMessage(string endpointId, string envelope)
+    {
+        if (disposed || !portWrappers.TryGetValue(endpointId, out var wrapper) || wrapper == IntPtr.Zero) return;
+        if (TransportDecode(envelope, out var value, out var ports, out _))
+        {
+            var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString(context, "message"));
+            SetProp(evt, "data", value);
+            SetProp(evt, "origin", MakeString(context, ""));
+            SetProp(evt, "source", JSValueMakeNull(context));
+            SetProp(evt, "ports", ports);
+            DispatchToPort(wrapper, evt);
+        }
+        else
+        {
+            var evt = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+            SetProp(evt, "type", MakeString(context, "messageerror"));
+            SetProp(evt, "data", JSValueMakeUndefined(context));
+            SetProp(evt, "origin", MakeString(context, ""));
+            SetProp(evt, "source", JSValueMakeNull(context));
+            SetProp(evt, "ports", MakeArray([]));
+            DispatchToPort(wrapper, evt);
+        }
+    }
+
+    private void DispatchToPort(IntPtr wrapper, IntPtr evt)
+    {
+        if (disposed) return;
+        var dispatch = GetNamedProp(context, wrapper, "_dispatch");
+        if (dispatch == IntPtr.Zero || !JSObjectIsFunction(context, dispatch)) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, evt);
+            JSObjectCallAsFunction(context, dispatch, wrapper, 1, buffer, out var ex);
+            if (ex != IntPtr.Zero) scheduler.Errors.Add("port dispatch: " + ToManagedString(context, ex));
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    /// <summary>The codec's host leaf (surface 3): Blob/File values encode
+    /// to transport nodes (bytes + type); every other host wrapper is a
+    /// DataCloneError, never a silent plain-object copy. Plain values
+    /// answer undefined so the script walker continues.</summary>
+    private IntPtr TransportHostEncode(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSValueIsObject(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var priv = JSObjectGetPrivate(args[0]);
+        if (priv == IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        object? target;
+        try { target = GCHandle.FromIntPtr(priv).Target; }
+        catch (Exception) { return JSValueMakeUndefined(ctx); }
+        if (target is BlobHolder blob)
+            return EncodeBlobNode(ctx, Convert.ToBase64String(blob.State.Data), blob.State.Type, isFile: false, name: null, lastModified: 0);
+        if (target is FileHolder file)
+            return EncodeBlobNode(ctx, Convert.ToBase64String(file.State.Data), file.State.Type, isFile: true, file.State.Name, file.State.LastModified);
+        return MakeNamedError("DataCloneError", "The value cannot be cloned in this slice.");
+    }
+
+    private IntPtr EncodeBlobNode(IntPtr ctx, string base64, string type, bool isFile, string? name, long lastModified)
+    {
+        var node = JSObjectMake(ctx, IntPtr.Zero, IntPtr.Zero);
+        SetProp(node, "t", MakeString(ctx, isFile ? "file" : "blob"));
+        SetProp(node, "b", MakeString(ctx, base64));
+        SetProp(node, "type", MakeString(ctx, type));
+        if (isFile)
+        {
+            SetProp(node, "name", MakeString(ctx, name ?? ""));
+            SetProp(node, "last", JSValueMakeNumber(ctx, lastModified));
+        }
+        return node;
+    }
+
+    /// <summary>The codec's host decode (surface 3): Blob/File nodes are
+    /// rebuilt with their bytes; anything else the walker could not make
+    /// is a DataCloneError (surfaced as messageerror at delivery).</summary>
+    private IntPtr TransportHostDecode(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0 || !JSValueIsObject(ctx, args[0])) return JSValueMakeUndefined(ctx);
+        var tag = ToManagedString(ctx, GetNamedProp(ctx, args[0], "t"));
+        if (tag is not ("blob" or "file")) return MakeNamedError("DataCloneError", "The value cannot be deserialized.");
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(ToManagedString(ctx, GetNamedProp(ctx, args[0], "b"))); }
+        catch (Exception) { return MakeNamedError("DataCloneError", "The value cannot be deserialized."); }
+        var type = ToManagedString(ctx, GetNamedProp(ctx, args[0], "type"));
+        if (tag == "file")
+        {
+            var name = ToManagedString(ctx, GetNamedProp(ctx, args[0], "name"));
+            var lastProp = GetNamedProp(ctx, args[0], "last");
+            var last = lastProp == IntPtr.Zero ? 0 : (long)JSValueToNumber(ctx, lastProp, out _);
+            var fileObj = JSObjectMake(ctx, fileClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FileHolder(new BlobState { Data = bytes, Type = type, Name = name, LastModified = last }, this))));
+            JSValueProtect(ctx, fileObj);
+            return fileObj;
+        }
+        var blobObj = JSObjectMake(ctx, blobClass, GCHandle.ToIntPtr(GCHandle.Alloc(new BlobHolder(new BlobState { Data = bytes, Type = type }, this))));
+        JSValueProtect(ctx, blobObj);
+        return blobObj;
+    }
+
+    private IntPtr PortCreatePair(IntPtr ctx)
+    {
+        var (a, b) = MessagePortHost.CreatePair(this);
+        return MakeArray([MakeString(ctx, a), MakeString(ctx, b)]);
+    }
+
+    private IntPtr PortTarget(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length == 0) return JSValueMakeNull(ctx);
+        var id = ToManagedString(ctx, args[0]);
+        return MessagePortHost.TargetOf(id) is { } target ? MakeString(ctx, target) : JSValueMakeNull(ctx);
+    }
+
+    private IntPtr PortPost(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 2)
+            MessagePortHost.Post(ToManagedString(ctx, args[0]), ToManagedString(ctx, args[1]));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr PortTransferPrepare(IntPtr ctx, IntPtr[] args)
+    {
+        var srcIds = new List<string>();
+        if (args.Length >= 1 && JSValueIsObject(ctx, args[0]))
+        {
+            var lengthProp = GetNamedProp(ctx, args[0], "length");
+            var length = lengthProp == IntPtr.Zero ? 0 : (int)JSValueToNumber(ctx, lengthProp, out _);
+            for (var i = 0; i < length; i++)
+            {
+                var item = JSObjectGetPropertyAtIndex(ctx, args[0], (uint)i, out _);
+                if (item != IntPtr.Zero) srcIds.Add(ToManagedString(ctx, item));
+            }
+        }
+        if (MessagePortHost.PrepareTransfer(srcIds) is null)
+            return MakeNamedError("DataCloneError", "A detached port cannot be transferred.");
+        return MakeArray(srcIds.Select(id => MakeString(ctx, id)).ToArray());
+    }
+
+    private IntPtr PortAdopt(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeNamedError("DataCloneError", "The port cannot be adopted here.");
+        var srcId = ToManagedString(ctx, args[0]);
+        var wrapper = args[1];
+        if (MessagePortHost.Adopt(srcId, this) is not { } freshId)
+            return MakeNamedError("DataCloneError", "The port was never transferred here.");
+        JSValueProtect(ctx, wrapper);
+        portWrappers[freshId] = wrapper;
+        return MakeString(ctx, freshId);
+    }
+
+    private IntPtr PortRegister(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length < 2) return MakeNamedError("DataCloneError", "The port cannot be registered here.");
+        var id = ToManagedString(ctx, args[0]);
+        var wrapper = args[1];
+        if (!MessagePortHost.Contains(id))
+            return MakeNamedError("DataCloneError", "The port cannot be registered here.");
+        JSValueProtect(ctx, wrapper);
+        portWrappers[id] = wrapper;
+        return wrapper;
+    }
+
+    private IntPtr PortStart(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 1) MessagePortHost.Start(ToManagedString(ctx, args[0]));
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr PortClose(IntPtr ctx, IntPtr[] args)
+    {
+        if (args.Length >= 1)
+        {
+            var id = ToManagedString(ctx, args[0]);
+            MessagePortHost.Close(id);
+            if (portWrappers.TryGetValue(id, out var wrapper) && wrapper != IntPtr.Zero)
+                JSValueUnprotect(ctx, wrapper);
+            portWrappers.Remove(id);
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+}

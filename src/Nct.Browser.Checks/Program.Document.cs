@@ -1,0 +1,303 @@
+using System.Globalization;
+using System.IO.MemoryMappedFiles;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Nct.Browser.Core;
+using Nct.Browser.Core.Bidi;
+using Nct.Browser.Core.IndexedDb;
+using Nct.Browser.Core.JavaScript;
+using Nct.Browser.Core.Lexbor;
+using Nct.Browser.Core.Resources;
+using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.Network;
+using Nct.Browser.Core.Scheduling;
+using Nct.Browser.Rendering;
+using Nct.Browser.Rendering.Isolation;
+using Nct.Layout.Browser;
+using SkiaSharp;
+
+/// <summary>Serves the section-117 fixture: one box per CSS Color
+/// 4/5 form, each a distinct saturated colour.</summary>
+/// <summary>Serves the section-118 fixture: a parser-created custom
+/// element (upgraded at define), a closed host, and light controls
+/// proving document rules still apply to light content.</summary>
+/// <summary>Serves the section-137 fixture: a page whose head and
+/// body carry four light-tree scripts (two external, two inline --
+/// the inline pair also records the readyState sequence), a
+/// template holding a fifth script in its content, and a host div
+/// for the shadow-leakage check. Non-page fetches return an empty
+/// script body.</summary>
+sealed class Scripts137Fetcher : PageFetcher
+{
+    private const string Html = "<html><head>"
+        + "<script id=\"s1\" src=\"https://scripts137.test/a.js\"></script>"
+        + "<script id=\"s2\">window.__order = [];</script>"
+        + "</head><body>"
+        + "<div id=\"host\"></div>"
+        + "<template id=\"tpl\"><script id=\"tscript\"></script></template>"
+        + "<script id=\"s3\" name=\"named3\" src=\"https://scripts137.test/b.js\"></script>"
+        + "<script id=\"s4\">window.__rsDuring = document.readyState; document.addEventListener('DOMContentLoaded', function(){ window.__rsDcl = document.readyState; }); window.addEventListener('load', function(){ window.__rsLoad = document.readyState; });</script>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(uri.AbsolutePath == "/"
+            ? new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html))
+            : new FetchedPage(uri, 200, "text/javascript", "utf-8", Encoding.UTF8.GetBytes("")));
+}
+
+/// <summary>Serves the section-52 fixture: a host div with two
+/// paragraphs and a span sharing classes.</summary>
+sealed class LiveCollectionFetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"host\" data-source=\"wire\" data-long-name=\"x\"><p class=\"a\">1</p><p class=\"a b\">2</p><span class=\"a\">3</span></div>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
+/// <summary>Simulates a redirect: /start answers with a different
+/// final URI, the way a redirect-following fetcher reports it.</summary>
+sealed class RedirectStubFetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default)
+    {
+        if (uri.AbsolutePath == "/start")
+            return Task.FromResult(new FetchedPage(new Uri("https://docurl.test/landing?from=start"), 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+        return Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes("text:other")));
+    }
+
+    // Script-initiated navigation rides the checked transport
+    // (section 66): the stub serves it from the same canned web.
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+}
+
+internal partial class Program
+{
+
+    // ---- 52. Live collections (Slashdot task): getElementsByTagName /
+    internal static async Task Section052()
+    {
+// ---- 52. Live collections (Slashdot task): getElementsByTagName /
+// getElementsByClassName on document and elements return LIVE
+// collections — the same wrapper reflects insertions, removals and
+// class changes, with stable identity per (scope, kind, query).
+// This is the API whose absence killed Slashdot's all-minified.js
+// bundle (script 10) before jQuery was ever assigned.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var collFetch = new LiveCollectionFetcher();
+    using var c52View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), collFetch), collFetch, networkGrant);
+    await c52View.NavigateAsync(new Uri("https://livecoll.test/"));
+    Check((double?)c52View.Evaluate("document.getElementsByTagName('*').length") == 7, "live-collections: tag '*' counts every element");
+    Check((double?)c52View.Evaluate("document.getElementsByTagName('p').length") == 2, "live-collections: tag name filters");
+    Check((double?)c52View.Evaluate("document.getElementsByClassName('a').length") == 3, "live-collections: class name filters");
+    Check((double?)c52View.Evaluate("document.getElementsByClassName('a b').length") == 1, "live-collections: multiple classes must all be present");
+    Check((double?)c52View.Evaluate("document.getElementsByClassName('').length") == 0, "live-collections: an empty class query matches nothing");
+    Check((double?)c52View.Evaluate("document.getElementById('host').getElementsByTagName('span').length") == 1, "live-collections: element scope searches descendants");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p') === document.getElementsByTagName('p')") == true, "live-collections: wrapper identity is stable");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('div').namedItem('host') === document.getElementById('host')") == true, "live-collections: namedItem resolves by id");
+    c52View.Evaluate("window.__c = document.getElementsByClassName('a')");
+    c52View.Evaluate("window.__n = document.createElement('p'); __n.setAttribute('class', 'a'); document.getElementById('host').appendChild(__n)");
+    Check((double?)c52View.Evaluate("__c.length") == 4, "live-collections: an insertion is visible through the same wrapper");
+    Check((bool?)c52View.Evaluate("__c[3] === __n") == true, "live-collections: indexed access returns the inserted node");
+    Check((bool?)c52View.Evaluate("__c.item(99) === null") == true, "live-collections: item() out of range is null");
+    c52View.Evaluate("__n.setAttribute('class', 'x')");
+    Check((double?)c52View.Evaluate("__c.length") == 3, "live-collections: a class change is visible through the same wrapper");
+    // The core Node surface the bundle chain hit next: nodeType,
+    // child/sibling navigation, parentNode, dataset.
+    Check((double?)c52View.Evaluate("document.nodeType") == 9, "node-surface: document nodeType is 9");
+    Check((double?)c52View.Evaluate("document.getElementById('host').nodeType") == 1, "node-surface: element nodeType is 1");
+    Check((double?)c52View.Evaluate("document.getElementById('host').firstChild.firstChild.nodeType") == 3, "node-surface: text nodeType is 3");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').firstChild === document.getElementsByTagName('p')[0]") == true, "node-surface: firstChild is the first element child here");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p')[0].nextSibling === document.getElementsByTagName('p')[1]") == true, "node-surface: nextSibling walks children");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p')[1].previousSibling === document.getElementsByTagName('p')[0]") == true, "node-surface: previousSibling walks back");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').lastChild === __n") == true, "node-surface: lastChild is the appended node");
+    Check((bool?)c52View.Evaluate("document.getElementsByTagName('p')[0].parentNode === document.getElementById('host')") == true, "node-surface: parentNode reaches the host");
+    Check((bool?)c52View.Evaluate("document.documentElement.parentNode === document") == true, "node-surface: the root element's parentNode is the document");
+    Check((double?)c52View.Evaluate("document.getElementById('host').childNodes.length") == 4, "node-surface: childNodes counts all child kinds (incl. the appended node)");
+    Check((string?)c52View.Evaluate("document.getElementById('host').dataset.source") == "wire", "node-surface: dataset reads data-* attributes");
+    Check((string?)c52View.Evaluate("document.getElementById('host').dataset.longName") == "x", "node-surface: dataset maps kebab-case to camelCase");
+    c52View.Evaluate("document.getElementById('host').dataset.newKey = 'v'");
+    Check((string?)c52View.Evaluate("document.getElementById('host').getAttribute('data-new-key')") == "v", "node-surface: dataset writes become attributes");
+    c52View.Evaluate("delete document.getElementById('host').dataset.source");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').getAttribute('data-source') === null") == true, "node-surface: dataset delete removes the attribute");
+    Check((double?)c52View.Evaluate("document.getElementById('host').cloneNode(false).childNodes.length") == 0, "node-surface: a shallow clone has no children");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').cloneNode(false).getAttribute('id') === 'host'") == true, "node-surface: a shallow clone copies attributes");
+    Check((double?)c52View.Evaluate("document.getElementById('host').cloneNode(true).childNodes.length") == 4, "node-surface: a deep clone copies the subtree");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').cloneNode(true).parentNode === null") == true, "node-surface: a clone is detached");
+    c52View.Evaluate("window.__clone = document.getElementById('host').cloneNode(true); __clone.setAttribute('id', 'clone')");
+    Check((bool?)c52View.Evaluate("document.getElementById('host') !== null && __clone.getAttribute('id') === 'clone'") == true, "node-surface: mutating a clone leaves the original alone");
+    c52View.Evaluate("window.__frag = document.createDocumentFragment(); window.__fp = document.createElement('em'); __frag.appendChild(__fp); __frag.appendChild(document.createElement('em'))");
+    Check((double?)c52View.Evaluate("__frag.nodeType") == 11, "node-surface: a fragment's nodeType is 11");
+    Check((double?)c52View.Evaluate("__frag.childNodes.length") == 2, "node-surface: a fragment holds children before insertion");
+    c52View.Evaluate("window.__hostCount = document.getElementById('host').childNodes.length; document.getElementById('host').appendChild(__frag)");
+    Check((bool?)c52View.Evaluate("__frag.childNodes.length === 0 && document.getElementById('host').childNodes.length === __hostCount + 2") == true, "node-surface: inserting a fragment splices its children and empties it");
+    c52View.Evaluate("window.__marker = document.createElement('b'); document.getElementById('host').insertBefore(__marker, document.getElementById('host').firstChild)");
+    Check((bool?)c52View.Evaluate("document.getElementById('host').firstChild === __marker") == true, "node-surface: insertBefore places the node at the reference");
+    c52View.Evaluate("document.getElementById('host').removeChild(__marker)");
+    Check((bool?)c52View.Evaluate("__marker.parentNode === null") == true, "node-surface: removeChild detaches the node");
+    Console.WriteLine("Browser live-collection checks passed");
+}
+else Console.WriteLine("skip: lexbor/JSC unavailable - live-collection checks not run");
+    }
+
+    // ---- 53. document.URL / document.location (Slashdot task): the
+    internal static async Task Section053()
+    {
+// ---- 53. document.URL / document.location (Slashdot task): the
+// document reads the same navigation bridge as window.location —
+// the final URL after redirects, refreshed on page replacement,
+// one shared Location object. Slashdot scripts 4/22/24/25 died on
+// document.URL.indexOf; script 29 on document.location.href.
+if (JavaScriptCoreEngine.IsAvailable)
+{
+    using var u53View = new BrowserPageView(new BrowserSession(new FakeParser(), new RedirectStubFetcher()), pageCapabilities: networkGrant);
+    await u53View.NavigateAsync(new Uri("https://docurl.test/start"));
+    Check(u53View.CurrentUri?.ToString() == "https://docurl.test/landing?from=start", "document-url: the stub redirect lands on the final URL");
+    Check(u53View.Evaluate("document.URL") as string == "https://docurl.test/landing?from=start", "document-url: document.URL reads the final (post-redirect) URL");
+    Check((double?)u53View.Evaluate("document.URL.indexOf('landing')") == 20, "document-url: the Slashdot script-4 pattern (document.URL.indexOf) works");
+    Check(u53View.Evaluate("document.location.href") as string == "https://docurl.test/landing?from=start", "document-url: document.location.href agrees");
+    Check((bool?)u53View.Evaluate("document.location === location") == true, "document-url: document.location is the window's Location object");
+    Check(u53View.Evaluate("document.location.pathname + document.location.search") as string == "/landing?from=start", "document-url: document.location parts come from the final URL");
+    await u53View.NavigateAsync(new Uri("https://docurl.test/other"));
+    Check(u53View.Evaluate("document.URL") as string == "https://docurl.test/other", "document-url: page replacement refreshes document.URL");
+    u53View.Evaluate("document.location.assign('https://docurl.test/start')");
+    for (int i = 0; i < 40 && u53View.CurrentUri?.ToString() != "https://docurl.test/landing?from=start"; i++) await Task.Delay(10);
+    Check(u53View.CurrentUri?.ToString() == "https://docurl.test/landing?from=start", "document-url: document.location.assign navigates (through the redirect)");
+    Console.WriteLine("Browser document-url checks passed");
+}
+else Console.WriteLine("skip: JavaScriptCore unavailable - document-url checks not run");
+    }
+
+    // ---- 137. document.scripts + lifecycle surface (YouTube parity
+    internal static async Task Section137()
+    {
+// ---- 137. document.scripts + lifecycle surface (YouTube parity
+// programme, A3.1): document.scripts is a live HTMLCollection of
+// the document's script elements in tree order -- the surface the
+// base build's module loader scans (Array.from(document.scripts))
+// to locate its late chunks, whose absence was the base build's
+// proven first blocker. The checks pin: tree order, the exact
+// Array.from locator pattern, stable identity, indexed / item /
+// namedItem access, insertion and removal liveness, no shadow-tree
+// or template-content leakage (and appearance once stamped into
+// the light tree), and wrapper identity with the other DOM APIs.
+// The lifecycle companions are recorded as unindicted
+// completeness, not blocker fixes: readyState transitions
+// loading -> interactive (at DOMContentLoaded) -> complete (at
+// load), visibilityState, hasFocus.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var scripts137Fetch = new Scripts137Fetcher();
+    using var view137 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), scripts137Fetch), scripts137Fetch, networkGrant);
+    await view137.NavigateAsync(new Uri("https://scripts137.test/"));
+    await view137.RunScriptsAsync();
+    string S137(string s) => view137.Evaluate(s) as string ?? "";
+    bool B137(string s) => S137(s) == "yes";
+    Check(B137("typeof document.scripts === 'object' && document.scripts !== null ? 'yes' : 'no'"),
+        "137: document.scripts exists and is an object");
+    Check(B137("document.scripts.length === 4 ? 'yes' : 'no'"),
+        "137: the collection counts the document's four light-tree scripts (the template-content script is not counted)");
+    Check(B137("Array.from(document.scripts).map(function (s) { return s.id; }).join(',') === 's1,s2,s3,s4' ? 'yes' : 'no'"),
+        "137: Array.from(document.scripts) yields the script elements in tree order (the base build's locator pattern, no throw)");
+    Check(B137("(function(){ var hits = Array.from(document.scripts).filter(function (s) { return (s.getAttribute('src') || '').indexOf('/b.js') >= 0; }); window.__gate137 = hits.length === 1 && hits[0] === document.getElementById('s3'); return window.__gate137 ? 'yes' : 'no'; })()"),
+        "137: the locator selects the intended script by its src and the gate proceeds");
+    Check(B137("document.scripts === document.scripts && (document.scripts instanceof HTMLCollection) ? 'yes' : 'no'"),
+        "137: the collection object is stable across reads and is an HTMLCollection");
+    Check(B137("document.scripts[0] === document.getElementById('s1') && document.scripts[2] === document.querySelector('#s3') ? 'yes' : 'no'"),
+        "137: collection entries are the same wrappers the other DOM APIs hand out");
+    Check(B137("document.scripts.item(0).id === 's1' && document.scripts.item(99) === null && document.scripts.namedItem('named3').id === 's3' && document.scripts.namedItem('s2').id === 's2' && document.scripts.namedItem('nope') === null ? 'yes' : 'no'"),
+        "137: item() and namedItem() (by name and by id) resolve; misses read null");
+    Check(B137("(function(){ var s = document.createElement('script'); s.id = 's5'; document.body.appendChild(s); var grew = document.scripts.length === 5 && document.scripts[4] === s; var h = document.createElement('script'); h.id = 's0'; document.head.insertBefore(h, document.getElementById('s1')); var ordered = document.scripts.length === 6 && document.scripts[0] === h; document.body.removeChild(s); document.head.removeChild(h); var shrank = document.scripts.length === 4 && document.scripts[0].id === 's1'; return (grew && ordered && shrank) ? 'yes' : 'no'; })()"),
+        "137: insertion and removal are live, and order follows the tree (head insertion lands first)");
+    Check(B137("(function(){ var host = document.getElementById('host'); var root = host.attachShadow({ mode: 'open' }); var ss = document.createElement('script'); root.appendChild(ss); var noShadow = document.scripts.length === 4; document.body.appendChild(document.getElementById('tpl').content); var stamped = document.scripts.length === 5 && Array.from(document.scripts).some(function (s) { return s.id === 'tscript'; }); return (noShadow && stamped) ? 'yes' : 'no'; })()"),
+        "137: shadow-tree scripts never leak in; template-content scripts appear only once stamped into the light tree");
+    Check(B137("window.__rsDuring === 'loading' && window.__rsDcl === 'interactive' && window.__rsLoad === 'complete' && document.readyState === 'complete' ? 'yes' : 'no'"),
+        "137: readyState reads loading during script execution, interactive inside DOMContentLoaded, complete inside load and after");
+    Check(B137("document.visibilityState === 'visible' && typeof document.hasFocus === 'function' && document.hasFocus() === true ? 'yes' : 'no'"),
+        "137: visibilityState reads 'visible' and hasFocus() reports true (unindicted completeness)");
+    Check(B137("(function(){ var before = document.scripts.length; var d = document.implementation.createHTMLDocument('t'); var empty = d.scripts.length === 0 && d.readyState === 'complete'; var sc = d.createElement('script'); d.body.appendChild(sc); var live = d.scripts.length === 1 && d.scripts[0] === sc; return (empty && live && document.scripts.length === before) ? 'yes' : 'no'; })()"),
+        "137: a detached document has its own live scripts collection and a complete readyState; the page's collection is unaffected");
+    Console.WriteLine("Browser document-scripts checks passed");
+}
+else Console.WriteLine("137: skipped (no Lexbor/JSC)");
+    }
+
+    // ---- 159. document.all (construction-state residuals tranche).
+    internal static async Task Section159()
+    {
+// ---- 159. document.all (construction-state residuals tranche).
+// document.all read undefined -- the HTMLAllCollection did not
+// exist. The absence is load-bearing through the undetectable
+// idiom `value === document.all`: with document.all itself
+// undefined, `undefined === document.all` is true, and kevlar's
+// resin DOM-value sanitizer -- whose guard is `if (!value &&
+// value !== document.all) return value` -- took its sanitize
+// branch for genuinely-undefined binding values and substituted
+// its innocuous string ("zClosurez", a raw string in NCT because
+// Trusted Types is absent) into them. Polymer's
+// _setUnmanagedPropertyToNode assigned that string to the
+// mini-guide entry icons' boolean hidden property
+// (hidden <- data.thumbnail, undefined for icon entries):
+// truthy -> attribute -> display:none, the -30 mini-guide
+// geometry residual. Chrome passes the value through untouched
+// because its document.all is an object. The checks pin the
+// collection surface and the guard semantics; the spec's
+// [[IsHTMLDDA]] falsiness of the real object (typeof
+// "undefined", loosely null) is NOT pinned -- it needs a native
+// undetectable factory and is recorded as the residual.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server159 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok159"));
+    server159.SetRoot("""
+        <html><head><title>159</title></head><body>
+        <div id="a159"><span id="b159" name="named159">x</span></div>
+        <form name="form159"><input id="c159" name="field159"></form>
+        </body></html>
+        """);
+    var fetcher159 = new PageFetcher();
+    using var view159 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher159), fetcher159, networkGrant);
+    await view159.NavigateAsync(new Uri($"http://127.0.0.1:{server159.Port}/"));
+    await view159.RunScriptsAsync();
+    string S159(string s) => view159.Evaluate(s) as string ?? "";
+    bool B159(string s) => S159(s) == "yes";
+    Check(B159("typeof document.all === 'object' && document.all !== null ? 'yes' : 'no'"),
+        "159: document.all exists and is an object (pre-fix: undefined)");
+    Check(B159("document.all === document.all ? 'yes' : 'no'"),
+        "159: the collection object is stable across reads");
+    Check(B159("document.all instanceof HTMLAllCollection && document.all instanceof HTMLCollection ? 'yes' : 'no'"),
+        "159: document.all is an HTMLAllCollection (and, by inheritance, an HTMLCollection)");
+    Check(B159("Object.prototype.toString.call(document.all) === '[object HTMLAllCollection]' ? 'yes' : 'no'"),
+        "159: the collection's @@toStringTag is HTMLAllCollection");
+    Check(B159("document.all.length === 8 && document.all[0] === document.documentElement && document.all[3] === document.body ? 'yes' : 'no'"),
+        "159: the collection holds every element in tree order (html, head, title, body, div, span, form, input)");
+    Check(B159("document.all.item(0) === document.documentElement && document.all.item(99) === null && document.all.namedItem('b159') === document.getElementById('b159') && document.all.namedItem('field159') === document.getElementById('c159') && document.all.namedItem('nope') === null ? 'yes' : 'no'"),
+        "159: item() and namedItem() (by id and by name) resolve; misses read null");
+    Check(B159("document.all.b159 === document.getElementById('b159') && document.all.form159 === document.querySelector('form') && document.all.named159 === document.getElementById('b159') ? 'yes' : 'no'"),
+        "159: the named getter resolves members by id and by name as properties of the collection");
+    Check(B159("(function(){ var d = document.createElement('div'); d.id = 'late159'; document.body.appendChild(d); var grew = document.all.length === 9 && document.all.namedItem('late159') === d && document.all[8] === d; document.body.removeChild(d); var shrank = document.all.length === 8 && document.all.namedItem('late159') === null; return (grew && shrank) ? 'yes' : 'no'; })()"),
+        "159: insertion and removal are live");
+    Check(B159("Array.from(document.all).length === 8 && Array.from(document.all)[0] === document.documentElement ? 'yes' : 'no'"),
+        "159: the collection is iterable in tree order");
+    Check(B159("(function(){ function guard(d) { return (!d && d !== document.all) ? d : 'SANITIZED'; } return (guard(undefined) === undefined && guard(null) === null && guard('') === '' && guard(0) === 0 && guard('x') === 'SANITIZED') ? 'yes' : 'no'; })()"),
+        "159: the resin guard idiom passes falsy values through untouched (pre-fix, undefined took the sanitize branch because undefined === document.all)");
+    Check(B159("(function(){ var el = document.getElementById('b159'); var v = undefined; if (!v && v !== document.all) { el.hidden = v; } return (el.hidden === false && !el.hasAttribute('hidden')) ? 'yes' : 'no'; })()"),
+        "159: an undefined value flowing through the guard never lands on a boolean reflected property (the mini-guide icon flow)");
+    Check(B159("(function(){ var d = document.implementation.createHTMLDocument('t'); var base = d.all.length === 4 && d.all[0] === d.documentElement; var el = d.createElement('div'); el.id = 'dd159'; d.body.appendChild(el); var live = d.all.length === 5 && d.all.namedItem('dd159') === el; return (base && live) ? 'yes' : 'no'; })()"),
+        "159: a detached document has its own live all collection, html element included (html, head, title, body)");
+
+    Console.WriteLine("document.all checks passed");
+}
+else Console.WriteLine("159: skipped (no Lexbor/JSC)");
+    }
+}
