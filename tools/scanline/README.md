@@ -78,6 +78,15 @@ Adopted as a standing census instrument, on five terms:
    script-state divergence signature) are labelled PAIRING
    ARTEFACTS in the output, not presented as layout steps.
    DuckDuckGo's 2.6% step share is the calibration case.
+   IMPLEMENTED 2026-12-12 (scanline.py): a step is labelled when
+   its level reaches PAIRING_ARTEFACT_PX (1000.0, the README
+   Caveats' thousand-pixel signature) or its page diverged
+   (unpaired elements at least PAIRING_DIVERGENCE_FRAC = 1.0 of
+   paired -- the two engines captured different page states).
+   The dump carries no per-box content, so divergence is read at
+   page level; detection is unchanged and the label never filters.
+   Term 3 is implemented alongside it: step share is shown only
+   where raw mass reaches SHARE_MIN_MASS (1000.0).
 3. Step share is reported only where a page's mass is large and
    structured (a stated threshold, in the spirit of the coherence
    test); near-clean pages report no step decomposition.

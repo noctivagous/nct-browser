@@ -1,9 +1,11 @@
-# Scanline prototype: step / line-internal analysis over paired layout dumps.
-# Read-only over C:\dev\cen1-census data. Writes only to C:\dev\scanline-proto.
+# Scanline: step / line-internal analysis over paired layout dumps.
+# Read-only over its census directory; writes only to OUTDIR.
+# Both default below and yield to NCT_SCAN_CENSUS / NCT_SCAN_OUTDIR so one
+# copy of the tool serves the prototype data and each fresh census run.
 import json, os, glob, statistics, sys
 
-CENSUS = r'C:\dev\cen1-census'
-OUTDIR = r'C:\dev\scanline-proto'
+CENSUS = os.environ.get('NCT_SCAN_CENSUS', r'C:\dev\cen1-census')
+OUTDIR = os.environ.get('NCT_SCAN_OUTDIR', r'C:\dev\scanline-proto')
 
 # ---- named parameters (the instrument as specified; nothing tuned silently) ----
 BAND = 8.0          # stage band: successive-top gap that starts a new sweep cluster (given)
@@ -11,6 +13,20 @@ STEP_MIN = 4.0      # reporting threshold for a level: half the band
 COHERENCE_TOL = 2.0 # a box agrees with its cluster level if within this of the median
 COHERENCE_FRAC = 0.6# a cluster level is a STEP only if >= this fraction of boxes agree
 RUN_AGREE = 2.0     # consecutive step clusters agreeing within this form one step run
+# Adoption term 2 (2026-12-12; reason: the README Caveats record that the
+# thousand-pixel steps on loc.gov, github, python and usa.gov coincide with
+# script-state DOM divergence, i.e. boxes paired across different content
+# states; geometrically steps, in substance pairing artefacts):
+PAIRING_ARTEFACT_PX = 1000.0 # a step at or beyond this magnitude is labelled PAIRING ARTEFACT
+PAIRING_DIVERGENCE_FRAC = 1.0# a page with at least this many unpaired elements
+                             # (onlyInNct + onlyInChrome + ambiguous) per paired
+                             # element captured different page states across
+                             # engines; every step on it is labelled PAIRING
+                             # ARTEFACT (calibration: DuckDuckGo, 2.6% share)
+# Adoption term 3 (2026-12-12; reason: on near-clean pages the removal is
+# noise, e.g. arxiv-org residual exceeding raw mass; in the spirit of the
+# coherence test the share figure needs a mass floor):
+SHARE_MIN_MASS = 1000.0      # step share is reported only where raw mass reaches this
 
 def load_boxes(path):
     d = json.load(open(path, encoding='utf-8'))
@@ -38,6 +54,26 @@ def load_boxes(path):
             'dw': dd.get('dw', 0), 'dh': dd.get('dh', 0),
         })
     return boxes, cat
+
+def pairing_stats(path):
+    """Page-level pairing coverage from a compare dump: paired boxes vs
+    elements present on one side only. The dump carries no per-box content,
+    so content divergence across engines is read at page level (the
+    script-state divergence signature: the two engines captured different
+    page states). Detection above is untouched; this only labels steps."""
+    d = json.load(open(path, encoding='utf-8'))
+    paired = len(d.get('elements', []))
+    unpaired = (len(d.get('onlyInNct', [])) + len(d.get('onlyInChrome', []))
+                + len(d.get('ambiguousIdentities', [])))
+    return {'paired': paired, 'unpaired': unpaired,
+            'diverged': paired > 0 and unpaired >= PAIRING_DIVERGENCE_FRAC * paired}
+
+def is_pairing_artefact(level, page_diverged):
+    """Adoption term 2 label. A step is a PAIRING ARTEFACT when its paired
+    boxes plausibly sit in different content states across engines: either
+    the page as a whole diverged (unpaired elements dominate the pairing)
+    or the level itself reaches the thousand-pixel signature."""
+    return bool(page_diverged or abs(level) >= PAIRING_ARTEFACT_PX)
 
 def edge_err(b, dy=None, dx=None):
     return max(abs(b['dx'] if dx is None else dx), abs(b['dy'] if dy is None else dy),
@@ -165,54 +201,97 @@ def validate():
         print(s); lines.append(s)
 
     P('=== VALIDATION 1: cppreference / LED-129 (expect STEP ~ -14.8 at #bodyContent, pre-fix data) ===')
+    v1 = []
     for r in (1, 2, 3):
-        boxes, cat = load_boxes(os.path.join(CENSUS, 'en-cppreference-com-r%d.json' % r))
+        p = os.path.join(CENSUS, 'en-cppreference-com-r%d.json' % r)
+        boxes, cat = load_boxes(p)
+        ps = pairing_stats(p)
         bc = [b for b in boxes if b['id'] == 'id:bodyContent']
         clusters, runs = v_steps(boxes)
-        P('run %d: paired=%d  #bodyContent dy=%s ctop=%s' % (
-            r, len(boxes), ('%+.2f' % bc[0]['dy']) if bc else 'ABSENT',
+        P('run %d: paired=%d unpaired=%d  #bodyContent dy=%s ctop=%s' % (
+            r, len(boxes), ps['unpaired'],
+            ('%+.2f' % bc[0]['dy']) if bc else 'ABSENT',
             ('%.1f' % bc[0]['ctop']) if bc else '-'))
+        hit = False
         for run in runs[:4]:
             first = run['clusters'][0]
             names = [b['id'] for b in first['boxes'][:3]]
-            P('   step run: level=%+.2f  first-cluster tops %.1f..%.1f  boxes=%d  first boxes: %s' % (
-                run['level'], first['top0'], first['top1'], len(run['boxes']), names))
+            tag = ' [PAIRING ARTEFACT]' if is_pairing_artefact(run['level'], ps['diverged']) else ''
+            P('   step run: level=%+.2f  first-cluster tops %.1f..%.1f  boxes=%d%s  first boxes: %s' % (
+                run['level'], first['top0'], first['top1'], len(run['boxes']), tag, names))
+            if (bc and abs(bc[0]['dy'] + 14.8) < 1.0 and abs(run['level'] + 14.8) < 1.5
+                    and run['top0'] <= bc[0]['ctop'] + BAND
+                    and not is_pairing_artefact(run['level'], ps['diverged'])):
+                hit = True
+        v1.append(hit)
+        P('   case-1 run %d: %s' % (r, 'PASS' if hit else 'FAIL'))
     P()
     P('=== VALIDATION 2: kernel.org banner h1 (expect LINE-INTERNAL -9.2 on #banner>h1>a, NOT a step) ===')
+    v2 = []
     for r in (1, 2, 3):
-        boxes, cat = load_boxes(os.path.join(CENSUS, 'kernel-org-r%d.json' % r))
+        p = os.path.join(CENSUS, 'kernel-org-r%d.json' % r)
+        boxes, cat = load_boxes(p)
+        ps = pairing_stats(p)
         link = [b for b in boxes if b['id'] == 'path:#banner>h1>a']
         h1 = [b for b in boxes if b['id'] == 'path:#banner>h1']
         clusters, runs = v_steps(boxes)
         banner_steps = [run for run in runs if run['top0'] < 160]
-        P('run %d: h1 dy=%s  link dy=%s  step runs starting above top=160: %d' % (
-            r, ('%+.2f' % h1[0]['dy']) if h1 else 'ABSENT',
+        P('run %d: paired=%d unpaired=%d  h1 dy=%s  link dy=%s  step runs starting above top=160: %d' % (
+            r, len(boxes), ps['unpaired'],
+            ('%+.2f' % h1[0]['dy']) if h1 else 'ABSENT',
             ('%+.2f' % link[0]['dy']) if link else 'ABSENT', len(banner_steps)))
         for run in banner_steps:
             P('   !! step run level=%+.2f at top %.1f' % (run['level'], run['top0']))
+        mate = line_internal_mate(link[0], boxes) if link else None
         if link:
-            mate = line_internal_mate(link[0], boxes)
             P('   link line-internal mate: %s' % (fmt_box(mate) if mate else 'NONE'))
             cl = [c for c in clusters if link[0] in c['boxes']]
             if cl:
                 P('   link sweep cluster: median dy=%+.2f n=%d coherent=%s' % (
                     cl[0]['median'], cl[0]['n'], cl[0]['coherent']))
+        ok = (link and h1 and len(banner_steps) == 0
+              and abs(link[0]['dy'] + 9.2) < 0.5 and abs(h1[0]['dy']) < 0.5
+              and mate is not None and mate['id'] == 'path:#banner>h1')
+        v2.append(bool(ok))
+        P('   case-2 run %d: %s' % (r, 'PASS' if ok else 'FAIL'))
     P()
     P('=== VALIDATION 3: nps.gov USWDS header step (expect ~ +120.3 at the header, found COLD) ===')
+    v3 = False
     mr = median_run('nps-gov')
     if mr is None:
         P('nps-gov: NO DATA')
     else:
         med_edge, r, boxes, cat = mr
+        ps = pairing_stats(os.path.join(CENSUS, 'nps-gov-r%d.json' % r))
         clusters, runs = v_steps(boxes)
-        P('median run = r%d (median edge %.2f), paired=%d, step runs=%d' % (r, med_edge, len(boxes), len(runs)))
+        P('median run = r%d (median edge %.2f), paired=%d, unpaired=%d, step runs=%d' % (
+            r, med_edge, len(boxes), ps['unpaired'], len(runs)))
         for run in sorted(runs, key=lambda x: -abs(x['level']))[:5]:
             first = run['clusters'][0]
             names = [(b['id'], b['tag']) for b in first['boxes'][:4]]
-            P('   step run: level=%+.2f  first-cluster tops %.1f..%.1f  boxes=%d  first boxes: %s' % (
-                run['level'], first['top0'], first['top1'], len(run['boxes']), names))
+            tag = ' [PAIRING ARTEFACT]' if is_pairing_artefact(run['level'], ps['diverged']) else ''
+            P('   step run: level=%+.2f  first-cluster tops %.1f..%.1f  boxes=%d%s  first boxes: %s' % (
+                run['level'], first['top0'], first['top1'], len(run['boxes']), tag, names))
+        for run in runs:
+            if (abs(run['level'] - 120.3) < 1.0 and run['top0'] < 200
+                    and not is_pairing_artefact(run['level'], ps['diverged'])):
+                v3 = True
+                P('   header step found cold: level=%+.2f at top %.1f boxes=%d' % (
+                    run['level'], run['top0'], len(run['boxes'])))
+                break
+        P('   case-3: %s' % ('PASS' if v3 else 'FAIL'))
+    P()
+    P('=== VERDICT (detection unchanged by the term-2 label; artefact is a label, not a filter) ===')
+    P('case 1 cppreference LED-129 step: %s' % ('PASS' if all(v1) else 'FAIL'))
+    P('case 2 kernel.org line-internal: %s' % ('PASS' if all(v2) else 'FAIL'))
+    P('case 3 nps.gov header step cold: %s' % ('PASS' if v3 else 'FAIL'))
+    ok = all(v1) and all(v2) and v3
+    P('OVERALL: %s' % ('3 of 3 -- trusted on unknown pages' if ok else 'FAILURE -- do not trust corpus output'))
+    os.makedirs(OUTDIR, exist_ok=True)
     with open(os.path.join(OUTDIR, 'validation.txt'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))
+    if not ok:
+        sys.exit(1)
 
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == 'validate':
@@ -238,6 +317,7 @@ def corpus():
             rows.append((slug, None))
             continue
         med_edge, r, boxes, cat = mr
+        ps = pairing_stats(os.path.join(CENSUS, '%s-r%d.json' % (slug, r)))
         vcl, vruns = v_steps(boxes)
         hcl, hruns = h_steps(boxes)
         # residual mass: remove each box's vertical-cluster median dy and
@@ -261,11 +341,16 @@ def corpus():
             first = run['clusters'][0]
             return {'axis': axis, 'level': round(run['level'], 2),
                     'at': round(first['top0'], 1), 'boxes': len(run['boxes']),
-                    'where': [b['id'] for b in first['boxes'][:3]]}
+                    'where': [b['id'] for b in first['boxes'][:3]],
+                    'artefact': is_pairing_artefact(run['level'], ps['diverged'])}
+        share = round(100.0 * (raw - res) / raw, 1) if raw else 0.0
+        share_shown = raw >= SHARE_MIN_MASS  # adoption term 3: no share figure below the mass floor
         srec = {'run': r, 'paired': len(pos_boxes),
                 'unpositionedExcluded': len(boxes) - len(pos_boxes), 'category': cat,
                 'rawMass': round(raw, 1), 'residualMass': round(res, 1),
-                'stepSharePct': round(100.0 * (raw - res) / raw, 1) if raw else 0.0,
+                'stepSharePct': share if share_shown else None,
+                'stepShareWithheld': not share_shown,
+                'unpaired': ps['unpaired'], 'pageDiverged': ps['diverged'],
                 'oobRaw': oob_raw, 'oobResidual': oob_res,
                 'vSteps': [runrec(x, 'v') for x in vruns],
                 'hSteps': [runrec(x, 'h') for x in hruns]}
@@ -275,19 +360,25 @@ def corpus():
     lines = []
     def P(s=''):
         print(s); lines.append(s)
-    P('SCANLINE PROTOTYPE - (m) CORPUS STEP TABLE (median run per site, cen1-analyze selection)')
+    P('SCANLINE CORPUS STEP TABLE (median run per site, cen1-analyze selection; dumps: %s)' % CENSUS)
     P('mass = sum over paired boxes of max(|dx|,|dy|,|dw|,|dh|); residual = same after removing')
     P('each box''s vertical-cluster median dy and horizontal-cluster median dx.')
+    P('[PAIRING ARTEFACT] = term-2 label: thousand-pixel level or page-level state divergence, not a layout step.')
     P('')
-    order = sorted([r for r in rows if r[1]], key=lambda t: -t[1]['stepSharePct'])
+    order = sorted([r for r in rows if r[1]],
+                   key=lambda t: (-(t[1]['stepSharePct'] or -1.0), -(t[1]['rawMass'] or 0.0)))
     for slug, s in order:
-        P('%-26s run=r%d paired=%5d  rawMass=%10.1f  residualMass=%10.1f  stepShare=%5.1f%%  oob %d -> %d' % (
-            slug, s['run'], s['paired'], s['rawMass'], s['residualMass'], s['stepSharePct'],
-            s['oobRaw'], s['oobResidual']))
+        share_txt = ('%5.1f%%' % s['stepSharePct']) if s['stepSharePct'] is not None else '  n/a '
+        div_txt = ' DIVERGED' if s['pageDiverged'] else ''
+        P('%-26s run=r%d paired=%5d unpaired=%5d  rawMass=%10.1f  residualMass=%10.1f  stepShare=%s  oob %d -> %d%s' % (
+            slug, s['run'], s['paired'], s['unpaired'], s['rawMass'], s['residualMass'], share_txt,
+            s['oobRaw'], s['oobResidual'], div_txt))
         for st in sorted(s['vSteps'], key=lambda x: -abs(x['level'])):
-            P('    V step %+9.2f at top %8.1f  boxes=%3d  %s' % (st['level'], st['at'], st['boxes'], st['where']))
+            art = ' [PAIRING ARTEFACT]' if st['artefact'] else ''
+            P('    V step %+9.2f at top %8.1f  boxes=%3d%s  %s' % (st['level'], st['at'], st['boxes'], art, st['where']))
         for st in sorted(s['hSteps'], key=lambda x: -abs(x['level'])):
-            P('    H step %+9.2f at left %7.1f  boxes=%3d  %s' % (st['level'], st['at'], st['boxes'], st['where']))
+            art = ' [PAIRING ARTEFACT]' if st['artefact'] else ''
+            P('    H step %+9.2f at left %7.1f  boxes=%3d%s  %s' % (st['level'], st['at'], st['boxes'], art, st['where']))
     for slug, s in rows:
         if s is None:
             P('%-26s NO DATA (no compare JSON - watchdog in the census)' % slug)
@@ -295,6 +386,7 @@ def corpus():
     P('AGGREGATE: paired=%d  rawMass=%.1f  residualMass=%.1f  stepShare=%.1f%%  boxes beyond 8px: %d -> %d' % (
         tot_boxes, tot_raw, tot_res, 100.0 * (tot_raw - tot_res) / tot_raw if tot_raw else 0,
         tot_oob_raw, tot_oob_res))
+    os.makedirs(OUTDIR, exist_ok=True)
     with open(os.path.join(OUTDIR, 'corpus-table.txt'), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines))
     with open(os.path.join(OUTDIR, 'corpus-steps.json'), 'w', encoding='utf-8') as f:
