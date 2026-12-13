@@ -54,14 +54,18 @@ namespace Nct.Browser.Rendering;
 /// establishes a paint clip of its own, the same exemption the
 /// engine's scrollable-overflow walk applies.
 ///
-/// The paths are layout-coordinate paths, applied inside the
-/// fragment's own transform save like the fragment's geometry;
-/// an overflow container inside a transformed subtree clips in
-/// the same composed space its fragments paint in. (A transformed
-/// DESCENDANT of the clip container whose transform carries it
-/// across the container's edge in a different space is the
-/// containing-block case above, and is handled by the escape
-/// rule, not by re-expressing the path.)
+/// The paths are PAGE-coordinate paths: each clip owner's
+/// composed transform is baked into its path at plan time, and
+/// the painter applies them outside the fragment's own transform
+/// save. A clip lives in its owner's space, not in the space of
+/// whatever it clips -- the first design applied the raw
+/// layout-coordinate path inside the fragment's transform, so a
+/// transformed descendant was clipped by its own matrix applied
+/// to the container's box: Apple's hero image (an overflow:hidden
+/// wrapper's absolutely positioned child, translate(-50%)) was
+/// clipped to the 19px sliver where the shifted container box
+/// still overlapped the viewport, and the image effectively
+/// vanished (render-fixes batch 2, cluster L2).
 /// </summary>
 internal static class OverflowClip
 {
@@ -203,6 +207,25 @@ internal static class OverflowClip
             return path;
         }
 
+        // The same path in page coordinates: the clip owner's
+        // composed transform baked in (see the class remarks). The
+        // raw path stays cached untransformed; the baked copy is
+        // cached per owner beside it.
+        var paintPathCache = new Dictionary<string, SKPath?>();
+        SKPath? PaintPathFor(string nodeId)
+        {
+            if (paintPathCache.TryGetValue(nodeId, out var cached)) return cached;
+            SKPath? path = PathFor(nodeId);
+            if (path is not null && transforms is not null && transforms.TryGetValue(nodeId, out var matrix))
+            {
+                var baked = new SKPath();
+                path.Transform(matrix, baked);
+                path = baked;
+            }
+            paintPathCache[nodeId] = path;
+            return path;
+        }
+
         bool Propagates(BrowserDocument.Node node)
         {
             // The root element's overflow goes to the viewport.
@@ -286,7 +309,7 @@ internal static class OverflowClip
                     else applies = containingBlock is not null && i >= containingIndex;
                     if (!applies) continue;
                     if (Propagates(ancestor)) continue;
-                    if (PathFor(ancestor.Id) is { } path) (list ??= new List<SKPath>()).Add(path);
+                    if (PaintPathFor(ancestor.Id) is { } path) (list ??= new List<SKPath>()).Add(path);
                 }
                 return list;
             }

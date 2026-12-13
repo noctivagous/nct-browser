@@ -99,6 +99,57 @@ body{margin:0;background:#ffffff}
         })));
 }
 
+sealed class RenderFixes311Fetcher : PageFetcher
+{
+    private const string H2Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+a{display:inline-block;color:#000000;font-size:20px}
+#u{text-decoration:underline}
+</style></head><body>
+<a id="u">Continue</a><br><a id="n">Continue</a>
+</body></html>
+""";
+
+    private const string H3Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#000000}
+#hd{color:#ffffff;width:200px;height:200px}
+</style></head><body>
+<div id="hd"><svg width="100" height="100" viewBox="0 0 100 100"><path d="M10 10 H90 V90 H10 Z" fill="currentcolor"/></svg></div>
+</body></html>
+""";
+
+    private const string J1Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+#g{width:200px;height:100px;background-image:linear-gradient(90deg,#ff0000 50%,#0000ff 50%);background-size:50% 100%;background-repeat:repeat-x}
+</style></head><body>
+<div id="g"></div>
+</body></html>
+""";
+
+    private const string L2Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#f5f5f7}
+#wrap{position:relative;width:1280px;height:580px;overflow:hidden}
+#hero{position:absolute;left:50%;width:2521px;height:100%;transform:translate(-50%);background:#ff0000}
+</style></head><body>
+<div id="wrap"><div id="hero"></div></div>
+</body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(uri.AbsolutePath switch
+        {
+            "/h2" => H2Html,
+            "/h3" => H3Html,
+            "/j1" => J1Html,
+            "/l2" => L2Html,
+            _ => H2Html,
+        })));
+}
+
 internal partial class Program
 {
     // 310: render-fixes tranche 2026-12-13 -- the view/paint-level
@@ -234,5 +285,98 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     }
 }
 else Console.WriteLine("310: skipped (native engines unavailable)");
+    }
+
+    // 311: render-fixes batch 2, 2026-12-13 -- the paint-level arms
+    // of the second tranche (GOV.UK underline + crown, MDN gradient
+    // tiles, Apple hero clip/transform). The engine arms (H1 color
+    // seed, I1 light-dark(), named grid lines + justify-self, K2
+    // flex-item z-index) are pinned in engine ParityChecks as the
+    // RF2 block. K1 (NPS overlay) was closed by section 310's
+    // stacking pass on re-verification; K2's engine arm is RF2-K2.
+    internal static async Task Section311()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var rfFetcher = new RenderFixes311Fetcher();
+
+    async Task<BrowserPageView> Load311(string path)
+    {
+        var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), rfFetcher), rfFetcher, networkGrant);
+        await view.NavigateAsync(new Uri("http://rf311.test" + path));
+        view.Relayout(1280, 800);
+        return view;
+    }
+
+    static SKBitmap Paint311(BrowserPageView view)
+    {
+        var surface = SKSurface.Create(new SKImageInfo(1280, 800));
+        view.Paint(surface.Canvas, 1280);
+        surface.Canvas.Flush();
+        var bitmap = SKBitmap.FromImage(surface.Snapshot());
+        surface.Dispose();
+        return bitmap;
+    }
+
+    static int DarkIn(SKBitmap bmp, Nct.Layout.Rect r)
+    {
+        int dark = 0;
+        for (int y = Math.Max(0, (int)r.Y); y < Math.Min(bmp.Height, r.Y + r.Height); y++)
+            for (int x = Math.Max(0, (int)r.X); x < Math.Min(bmp.Width, r.X + r.Width); x++)
+            { var p = bmp.GetPixel(x, y); if (p.Red < 100 && p.Green < 100 && p.Blue < 100) dark++; }
+        return dark;
+    }
+
+    // ---- H2: an inline-block link's own text-decoration applies to
+    // its text (the decoration walk reads the element's own line
+    // before the atomic-boundary break). Differential: the
+    // underlined link's box holds more dark pixels than the
+    // identical plain link's -- the underline run itself.
+    {
+        var viewH2 = await Load311("/h2");
+        using var _h2 = viewH2;
+        var uBox = viewH2.Layout!.Fragments.First(f => f.SourceNodeId == viewH2.Document!.GetElementById("u")!.Id && f.Text is null).BorderBox;
+        var nBox = viewH2.Layout!.Fragments.First(f => f.SourceNodeId == viewH2.Document!.GetElementById("n")!.Id && f.Text is null).BorderBox;
+        using var bmpH2 = Paint311(viewH2);
+        int darkU = DarkIn(bmpH2, uBox), darkN = DarkIn(bmpH2, nBox);
+        Check(darkU > darkN + 20, $"311: the inline-block link's underline paints (dark pixels {darkU} underlined vs {darkN} plain, want the underline run > 20)");
+    }
+
+    // ---- H3: an SVG fill="currentcolor" presentation attribute
+    // (authored lowercase, as GOV.UK ships it) resolves against the
+    // inherited color: the crown path paints white on the black
+    // header, not the default black.
+    {
+        var viewH3 = await Load311("/h3");
+        using var _h3 = viewH3;
+        using var bmpH3 = Paint311(viewH3);
+        var c = bmpH3.GetPixel(50, 50);
+        Check(c.Red > 200 && c.Green > 200 && c.Blue > 200, $"311: fill=currentcolor (lowercase) paints the inherited color (centre pixel {c}, want near-white)");
+    }
+
+    // ---- J1: a gradient layer tiles by background-size/-repeat
+    // instead of stretching one gradient across the whole area.
+    {
+        var viewJ1 = await Load311("/j1");
+        using var _j1 = viewJ1;
+        using var bmpJ1 = Paint311(viewJ1);
+        bool IsRed(int x) { var p = bmpJ1.GetPixel(x, 50); return p.Red > 200 && p.Green < 60 && p.Blue < 60; }
+        bool IsBlue(int x) { var p = bmpJ1.GetPixel(x, 50); return p.Blue > 200 && p.Red < 60 && p.Green < 60; }
+        Check(IsRed(25) && IsBlue(75) && IsRed(125) && IsBlue(175), "311: the 50%-sized gradient repeats as tiles (want red blue red blue at x=25/75/125/175)");
+    }
+
+    // ---- L2: an overflow clip lives in the clip owner's space: the
+    // translated hero inside an overflow:hidden wrapper paints
+    // across the full wrapper width instead of being clipped to
+    // the sliver where its own matrix leaves the wrapper's box.
+    {
+        var viewL2 = await Load311("/l2");
+        using var _l2 = viewL2;
+        using var bmpL2 = Paint311(viewL2);
+        bool IsRedAt(int x) { var p = bmpL2.GetPixel(x, 300); return p.Red > 200 && p.Green < 60 && p.Blue < 60; }
+        Check(IsRedAt(100) && IsRedAt(640) && IsRedAt(1200), "311: the translate(-50%) hero paints across the overflow:hidden wrapper (red at x=100/640/1200)");
+    }
+}
+else Console.WriteLine("311: skipped (native engines unavailable)");
     }
 }

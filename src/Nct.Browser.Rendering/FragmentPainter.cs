@@ -235,6 +235,18 @@ public static class FragmentPainter
             }
             if (visibility?.Trim().ToLowerInvariant() is "hidden" or "collapse")
             { if (PaintTrace.Enabled) PaintTrace.Culled++; continue; }
+            // The overflow clips of the fragment's ancestors apply
+            // OUTSIDE the fragment's own transform: the plan's paths
+            // are page coordinates (each clip owner's composed
+            // transform baked in), because a clip lives in its
+            // owner's space, not in the clipped fragment's.
+            bool overflowClipped = false;
+            if (overflow is not null && overflow.Clips[fi] is { } fragmentClips)
+            {
+                canvas.Save();
+                foreach (var clipPath in fragmentClips) canvas.ClipPath(clipPath);
+                overflowClipped = true;
+            }
             bool transformed = false;
             if (hasMatrix)
             {
@@ -245,17 +257,6 @@ public static class FragmentPainter
             // Group effects span fragments, so they sync outside the
             // per-fragment transform save (which stays innermost).
             if (effects is not null) CssVisualEffects.SyncPaint(canvas, effectOpen, effects.Chains[fi], maskPlanes, backgroundImages);
-            // The overflow clips of the fragment's ancestors sit
-            // inside both the transform save and the effect sync:
-            // the clip paths are layout coordinates, and the
-            // fragment's whole paint (box or text) is what clips.
-            bool overflowClipped = false;
-            if (overflow is not null && overflow.Clips[fi] is { } fragmentClips)
-            {
-                canvas.Save();
-                foreach (var clipPath in fragmentClips) canvas.ClipPath(clipPath);
-                overflowClipped = true;
-            }
             if (fragment.Text is null)
             {
                 // The box's used border radii (section 274),
@@ -412,8 +413,8 @@ public static class FragmentPainter
                 PaintTextDecorations(canvas, document, styles, fragment, rect.X + fragment.GlyphOffsetX, rect.X + advance, baselineY, font, fontSize, textPaint.Color);
                 if (textWatch is not null) PaintTrace.TextMs += textWatch.ElapsedMilliseconds;
             }
-            if (overflowClipped) canvas.Restore();
             if (transformed) canvas.Restore();
+            if (overflowClipped) canvas.Restore();
             if (PaintTrace.Enabled) PaintTrace.Drawn++;
 
         }
@@ -633,8 +634,11 @@ public static class FragmentPainter
     /// own none adds no decoration of its own; it does not erase
     /// an ancestor's). The walk stops at an out-of-flow or atomic
     /// boundary (a floated, absolutely positioned or inline-block
-    /// ancestor starts an independent formatting context the
-    /// decoration does not cross). The line colour is the
+    /// ancestor starts an independent formatting context an
+    /// ancestor's decoration does not cross) -- but the boundary
+    /// element's OWN declaration is read first: an inline-block
+    /// link's underline applies to its own text even though no
+    /// ancestor's decoration would cross into it. The line colour is the
     /// carrier's text-decoration-color, or its color when the
     /// decoration colour is currentcolor (the initial value);
     /// thickness is the carrier's text-decoration-thickness, or
@@ -652,6 +656,9 @@ public static class FragmentPainter
         {
             if (node.Kind == BrowserNodeKind.Element && styles.TryGetValue(node.Id, out var style))
             {
+                if (style.Get("text-decoration-line") is { } declared
+                    && !declared.Trim().Equals("none", StringComparison.OrdinalIgnoreCase))
+                { carrier = style; line = declared; break; }
                 if (!self)
                 {
                     var display = style.Get("display");
@@ -660,9 +667,6 @@ public static class FragmentPainter
                         || display is "inline-block" or "inline-table" or "inline-flex" or "inline-grid")
                         break;
                 }
-                if (style.Get("text-decoration-line") is { } declared
-                    && !declared.Trim().Equals("none", StringComparison.OrdinalIgnoreCase))
-                { carrier = style; line = declared; break; }
             }
             self = false;
             node = node.Parent;

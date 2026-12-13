@@ -259,7 +259,12 @@ public static class SvgPainter
     private static SKColor? ResolvePaintValue(string value, string color)
     {
         if (value is "none" or "transparent") return null;
-        var raw = value == "currentColor" ? color : value;
+        // CSS keywords are case-insensitive: GOV.UK's logotype writes
+        // fill="currentcolor" (lowercase), which the camelCase-only
+        // compare missed, so every path inheriting that fill was
+        // skipped and the crown never painted (render-fixes batch 2,
+        // cluster H3).
+        var raw = string.Equals(value, "currentColor", StringComparison.OrdinalIgnoreCase) ? color : value;
         if (CssColor.TryParse(raw, out var parsed))
             return ToSkColor(parsed, 1);
         return null;
