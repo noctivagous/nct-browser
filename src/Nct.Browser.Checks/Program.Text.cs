@@ -458,21 +458,29 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     Check(sView.GetSelectedText() == "Alpha", "selection: the endpoints are document-anchored across relayout");
     sView.Relayout(800, 600);
     // Painting: the highlight color covers the selected word.
-    using (var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200)))
+    // Gated paint: the snapshot fallback skips the highlight by design,
+    // so the pixel assertion needs the gated path.
+    int highlighted = 0;
+    var savedSelectionSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+    try
     {
-        sView.Paint(surface.Canvas, 800);
-        surface.Canvas.Flush();
-        using var snapshot = surface.Snapshot();
-        using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
-        int highlighted = 0;
-        for (int y = 0; y < bitmap.Height; y++)
-            for (int x = 0; x < bitmap.Width; x++)
-            {
-                var px = bitmap.GetPixel(x, y);
-                if (px.Red == 172 && px.Green == 206 && px.Blue == 247) highlighted++;
-            }
-        Check(highlighted > 200, $"selection: the highlight paints under the selected text ({highlighted}px)");
+        BrowserPageView.SnapshotPaintEnabled = false;
+        using (var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200)))
+        {
+            sView.Paint(surface.Canvas, 800);
+            surface.Canvas.Flush();
+            using var snapshot = surface.Snapshot();
+            using var bitmap = SkiaSharp.SKBitmap.FromImage(snapshot);
+            for (int y = 0; y < bitmap.Height; y++)
+                for (int x = 0; x < bitmap.Width; x++)
+                {
+                    var px = bitmap.GetPixel(x, y);
+                    if (px.Red == 172 && px.Green == 206 && px.Blue == 247) highlighted++;
+                }
+        }
     }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSelectionSnapshotPaint; }
+    Check(highlighted > 200, $"selection: the highlight paints under the selected text ({highlighted}px)");
     // Bidi: in the RTL paragraph the first logical word sits at
     // the right; dragging from its right edge to the second word's
     // left edge selects the logical string.

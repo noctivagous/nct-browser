@@ -387,8 +387,16 @@ if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='44px'");
     Check(prefixFenceView.PublishProvisionalForChecks(), "307: viewport prefix: stale fixture publishes provisional state");
     prefixFenceView.Evaluate("document.getElementById('bottom').style.height='45px'");
-    using (var staleSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768)))
-        prefixFenceView.Paint(staleSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+    // Gated paint: the snapshot fallback skips provisional handling by
+    // design, so the discard assertion needs the gated path (as above).
+    var savedStaleSnapshotPaint = BrowserPageView.SnapshotPaintEnabled;
+    try
+    {
+        BrowserPageView.SnapshotPaintEnabled = false;
+        using (var staleSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(400, 768)))
+            prefixFenceView.Paint(staleSurface.Canvas, 400, new SkiaSharp.SKRect(0, 0, 400, 768));
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedStaleSnapshotPaint; }
     Check(!prefixFenceView.HasProvisionalLayout && Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').offsetHeight")) == 45,
         "307: viewport prefix: stale provisional paint falls back to current complete layout");
     var belowY = Convert.ToDouble(prefixFenceView.Evaluate("document.getElementById('bottom').getBoundingClientRect().y"));
