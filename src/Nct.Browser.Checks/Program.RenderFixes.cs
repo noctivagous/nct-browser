@@ -176,9 +176,18 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         var c1 = bitmapC.GetPixel((int)(pill1!.BorderBox.X + pill1.BorderBox.Width / 2), (int)(pill1.BorderBox.Y + pill1.BorderBox.Height / 2));
         Check(Math.Abs(c1.Red - 207) <= 8 && Math.Abs(c1.Green - 232) <= 8 && Math.Abs(c1.Blue - 255) <= 8,
             $"310: opacity:0 ::after paints nothing (pill centre {c1}, want the cover #cfe8ff)");
-        var c2 = bitmapC.GetPixel((int)(pill2!.BorderBox.X + pill2.BorderBox.Width / 2), (int)(pill2.BorderBox.Y + pill2.BorderBox.Height / 2));
-        Check(c2.Red < 90 && c2.Green < 90 && c2.Blue < 90,
-            $"310: opacity:1 ::after paints its pill (pill centre {c2}, want the dark rgba(33,37,41,0.9) over the cover)");
+        // Sample inside the pill's horizontal padding, NOT its centre:
+        // the pill's white "Read free" text correctly paints OVER the
+        // pill background (word fragments sort after their element's
+        // box), so the centre pixel is a glyph pixel. Gate 2 passed
+        // the centre sample only because the pre-fix stacking pass
+        // sorted word fragments first and the pill background painted
+        // over its own text; gate 3's correct order exposed the pin.
+        var pillMidY = (int)(pill2!.BorderBox.Y + pill2.BorderBox.Height / 2);
+        var c2 = bitmapC.GetPixel((int)(pill2.BorderBox.X + 6), pillMidY);
+        var c2r = bitmapC.GetPixel((int)(pill2.BorderBox.X + pill2.BorderBox.Width - 6), pillMidY);
+        Check(c2.Red < 90 && c2.Green < 90 && c2.Blue < 90 && c2r.Red < 90 && c2r.Green < 90 && c2r.Blue < 90,
+            $"310: opacity:1 ::after paints its pill (pill padding pixels {c2} / {c2r}, want the dark rgba(33,37,41,0.9) over the cover)");
     }
 
     // ---- D: each flex item is exactly its anchor's width (padding
