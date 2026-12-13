@@ -736,7 +736,7 @@
 
     <section class="grid intro-block" aria-label="Introduction">
       <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
-      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (8,708 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (9,142 passing, 0 failing at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
 
     <section class="grid features" aria-label="Features, by state">
@@ -805,6 +805,12 @@
         <div class="fm-row">
           <div class="fm-name">Canvas 2D</div>
           <div class="fm-cell fm-built fm-filled" data-state="Built and working">the full 2D surface is built and gated end to end; OffscreenCanvas and ImageBitmap remain open, and the canvas width IDL reflection is a known deliberate gap</div>
+          <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
+          <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
+        </div>
+        <div class="fm-row">
+          <div class="fm-name">WebGL</div>
+          <div class="fm-cell fm-built fm-filled" data-state="Built and working">WebGL 1.0 and 2.0 over vendored ANGLE (2.1.29448, hashes verified), gated end to end by 137 section pins; the TexImageSource upload surface (OffscreenCanvas, ImageBitmap and HTMLVideoElement sources) stays out</div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
@@ -879,8 +885,8 @@
         <div class="fm-row">
           <div class="fm-name">Very long documents</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-notbuilt fm-filled" data-state="Not built">a specification-scale page (about 340,000 elements, ~1M fragments per pass) still does not complete: measured at roughly 70 to 100 seconds per full pass with a sampled peak of 3.4 GB, the redundant-relayout stage is landed and the rest remains a programme-level effort, not a patch</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a specification-scale page (about 340,000 elements, about 1M fragments per pass) now reaches a provisional paint at 30 seconds on the matched WHATWG mirror, with gated provisional and completed PNGs byte-identical; full layout is still recomputed at roughly 100 seconds a pass, so the rest remains a programme-level effort, not a patch</div>
+          <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
 
         </div>
       </details>
