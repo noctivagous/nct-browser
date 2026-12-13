@@ -2203,6 +2203,17 @@ internal sealed partial class DomBindings : IDisposable
     private string ControlKeyOf(Target target) =>
         target.Scope is null ? target.Node.Id : ChildScopeKey(target.Scope) + "\0" + target.Node.Id;
 
+    /// <summary>The interaction snapshot for script selector
+    /// matching: only the live-checked set rides it (hover/focus are
+    /// layout-side), so el.matches(':checked') and
+    /// querySelector(':checked') agree with the cascade and with
+    /// el.checked after script or clicks change checkedness
+    /// (render-fixes tranche 2026-12-13, cluster F). Null when the
+    /// host supplies no snapshot for the document -- matching then
+    /// falls back to the checked attribute.</summary>
+    private Nct.Layout.Browser.InteractionState? SelectorInteraction(BrowserDocument document) =>
+        controls?.GetLiveCheckedIds(document) is { } ids ? new Nct.Layout.Browser.InteractionState(CheckedNodeIds: ids) : null;
+
     /// <summary>The stable per-child scope key: the iframe node id
     /// whose child document this store is.</summary>
     private string ChildScopeKey(BrowserDocument scope) =>

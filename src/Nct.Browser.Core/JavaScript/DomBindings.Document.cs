@@ -1226,7 +1226,7 @@ internal sealed partial class DomBindings
         Guard(ctx, ref exception, () =>
         {
             var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
-            matched = selector.Matches(target.Bindings.DocOf(target), target.Bindings.DocOf(target).DocumentNode, target.Node);
+            matched = selector.Matches(target.Bindings.DocOf(target), target.Bindings.DocOf(target).DocumentNode, target.Node, target.Bindings.SelectorInteraction(target.Bindings.DocOf(target)));
         });
         return JSValueMakeBoolean(ctx, matched);
     }
@@ -1240,7 +1240,7 @@ internal sealed partial class DomBindings
         Guard(ctx, ref exception, () =>
         {
             var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
-            found = selector.QueryAll(target.Bindings.DocOf(target), target.Node).FirstOrDefault();
+            found = selector.QueryAll(target.Bindings.DocOf(target), target.Node, target.Bindings.SelectorInteraction(target.Bindings.DocOf(target))).FirstOrDefault();
         });
         if (QsTraceEnabled)
         {
@@ -1271,7 +1271,7 @@ internal sealed partial class DomBindings
         Guard(ctx, ref exception, () =>
         {
             var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
-            found = selector.QueryAll(target.Bindings.DocOf(target), target.Node);
+            found = selector.QueryAll(target.Bindings.DocOf(target), target.Node, target.Bindings.SelectorInteraction(target.Bindings.DocOf(target)));
         });
         if (QsTraceEnabled)
         {

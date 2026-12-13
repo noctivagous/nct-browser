@@ -364,6 +364,23 @@ public static class CssVisualEffects
         NodeChain ChainOf(string nodeId)
         {
             if (chains.TryGetValue(nodeId, out var hit)) return hit;
+            // A pseudo-element fragment's source id ("<origin>::after")
+            // is not a document node: GetById fails on it, so the walk
+            // below used to start from an empty chain and Extend's
+            // null-node guard dropped the pseudo's own effects -- an
+            // opacity:0 ::after painted at full strength (the
+            // Gutenberg hover pill visible at rest, render-fixes
+            // tranche 2026-12-13, cluster C). The pseudo's chain is
+            // its origin element's chain extended by the pseudo's own
+            // style, which the caller merged into the styles map.
+            if (nodeId.IndexOf("::", StringComparison.Ordinal) is var pseudoAt and > 0)
+            {
+                var originChain = ChainOf(nodeId[..pseudoAt]);
+                styles.TryGetValue(nodeId, out var pseudoStyle);
+                var pseudoChain = pseudoStyle is null ? originChain : Extend(originChain, nodeId, pseudoStyle, boxes, transforms);
+                chains[nodeId] = pseudoChain;
+                return pseudoChain;
+            }
             var stack = new List<string>();
             string? cursor = nodeId;
             while (cursor is not null && !chains.TryGetValue(cursor, out _))
@@ -374,9 +391,8 @@ public static class CssVisualEffects
             var acc = cursor is not null ? chains[cursor] : NodeChain.Empty;
             for (int k = stack.Count - 1; k >= 0; k--)
             {
-                var node = document.GetById(stack[k]);
                 styles.TryGetValue(stack[k], out var style);
-                acc = Extend(acc, node, style, boxes, transforms);
+                acc = Extend(acc, stack[k], style, boxes, transforms);
                 chains[stack[k]] = acc;
             }
             return acc;
@@ -408,39 +424,39 @@ public static class CssVisualEffects
 
     private static NodeChain Extend(
         NodeChain parent,
-        BrowserDocument.Node? node,
+        string? nodeId,
         ComputedStyle? style,
         IReadOnlyDictionary<string, Rect> boxes,
         IReadOnlyDictionary<string, SKMatrix>? transforms)
     {
-        if (node is null || style is null) return parent;
+        if (nodeId is null || style is null) return parent;
         bool hidden = parent.Hidden || IsHiddenCv(style);
         if (hidden) return new NodeChain([], true);
         var ops = new List<EffectOp>();
-        SKMatrix matrix = transforms is not null && transforms.TryGetValue(node.Id, out var m) ? m : SKMatrix.Identity;
+        SKMatrix matrix = transforms is not null && transforms.TryGetValue(nodeId, out var m) ? m : SKMatrix.Identity;
         // Group opacity is the element's outermost own op: the
         // element renders with its mask, clip and filters into the
         // group, and the group blends as a whole. Like the filter
         // it needs no own box, so it applies to box-less elements
         // too.
         if (GroupOpacity(style) is { } opacity)
-            ops.Add(new EffectOp(EffectKind.Opacity, node.Id, 0, null, null, null, SKMatrix.Identity, opacity));
-        if (boxes.TryGetValue(node.Id, out var box) && box.Width > 0 && box.Height > 0)
+            ops.Add(new EffectOp(EffectKind.Opacity, nodeId, 0, null, null, null, SKMatrix.Identity, opacity));
+        if (boxes.TryGetValue(nodeId, out var box) && box.Width > 0 && box.Height > 0)
         {
             double fontSize = FontSizeOf(style);
-            if (ParseImageMask(style, box, fontSize, node.Id) is { } imageMask)
-                ops.Add(new EffectOp(EffectKind.Mask, node.Id, 0, null, null, null, matrix, ImageMask: imageMask));
+            if (ParseImageMask(style, box, fontSize, nodeId) is { } imageMask)
+                ops.Add(new EffectOp(EffectKind.Mask, nodeId, 0, null, null, null, matrix, ImageMask: imageMask));
             else if (ParseMask(style, box, fontSize) is { } mask)
-                ops.Add(new EffectOp(EffectKind.Mask, node.Id, 0, null, null, mask, matrix));
+                ops.Add(new EffectOp(EffectKind.Mask, nodeId, 0, null, null, mask, matrix));
             if (ParseClip(style.Get("clip-path"), box, fontSize) is { } clip)
-                ops.Add(new EffectOp(EffectKind.Clip, node.Id, 0, null, clip, null, matrix));
+                ops.Add(new EffectOp(EffectKind.Clip, nodeId, 0, null, clip, null, matrix));
         }
         // Without an own box fragment (a box-less element) a clip or
         // mask has no reference box to resolve percentages against, so
         // those drop; the filter below still groups the descendants.
         if (ParseFilter(style.Get("filter"), style) is { } filters)
             for (int k = filters.Count - 1; k >= 0; k--)
-                ops.Add(new EffectOp(EffectKind.Filter, node.Id, k, filters[k], null, null, SKMatrix.Identity));
+                ops.Add(new EffectOp(EffectKind.Filter, nodeId, k, filters[k], null, null, SKMatrix.Identity));
         if (ops.Count == 0) return parent.Hidden ? parent : new NodeChain(parent.Ops, false);
         var combined = new EffectOp[parent.Ops.Length + ops.Count];
         parent.Ops.CopyTo(combined, 0);

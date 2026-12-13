@@ -367,6 +367,15 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// <summary>The interaction snapshot the current layout was built
     /// with; Relayout recomputes styles when it differs.</summary>
     internal Nct.Layout.Browser.InteractionState? LaidOutInteraction { get; set; }
+
+    /// <summary>The live-checked input id set the last interaction
+    /// snapshot carried (render-fixes tranche 2026-12-13, cluster F):
+    /// rebuilt per layout from Controls + attributes, but the SAME
+    /// instance is reused while its contents are unchanged, so the
+    /// record equality of InteractionState (which compares the set
+    /// by reference) only invalidates the layout when checkedness
+    /// actually changed.</summary>
+    internal HashSet<string>? LiveCheckedIdsCache { get; set; }
     internal List<string> StyleDiagnostics { get; } = [];
     internal List<string> ImageDiagnostics { get; } = [];
 

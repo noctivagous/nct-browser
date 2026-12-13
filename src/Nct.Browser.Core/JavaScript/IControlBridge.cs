@@ -20,6 +20,15 @@ public interface IControlBridge
     bool? GetControlChecked(string nodeId);
     void SetControlChecked(string nodeId, bool value);
 
+    /// <summary>The complete set of live-checked input ids in the
+    /// given document, for :checked selector matching (render-fixes
+    /// tranche 2026-12-13, cluster F): script queries must agree
+    /// with the style cascade, which answers from the same snapshot
+    /// through InteractionState. Null when the host keeps no live
+    /// snapshot for that document (the bindings then match on the
+    /// checked attribute, as before). Default: no snapshot.</summary>
+    IReadOnlySet<string>? GetLiveCheckedIds(Nct.Layout.Browser.BrowserDocument document) => null;
+
     /// <summary>The selected option index of a select; null when the
     /// control is not a select.</summary>
     int? GetControlSelectedIndex(string nodeId);

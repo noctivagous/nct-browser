@@ -1,0 +1,223 @@
+using System.Globalization;
+using System.IO.MemoryMappedFiles;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using Nct.Browser.Core;
+using Nct.Browser.Core.Bidi;
+using Nct.Browser.Core.IndexedDb;
+using Nct.Browser.Core.JavaScript;
+using Nct.Browser.Core.Lexbor;
+using Nct.Browser.Core.Resources;
+using Nct.Browser.Core.Debug;
+using Nct.Browser.Core.Network;
+using Nct.Browser.Core.Scheduling;
+using Nct.Browser.Rendering;
+using Nct.Browser.Rendering.Isolation;
+using Nct.Layout.Browser;
+using SkiaSharp;
+
+sealed class RenderFixes310Fetcher : PageFetcher
+{
+    private const string BHtml = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+#ig{position:relative;width:177px}
+#pad{height:50px}
+form{display:table;margin:0}
+#lb{position:absolute;font-weight:700}
+#qt{position:relative;z-index:2;background:#fafafa;height:21px;width:177px}
+</style></head><body>
+<div id="ig"><div id="pad"></div><form><label id="lb" for="qt">Search</label><div id="qt"></div></form></div>
+</body></html>
+""";
+
+    private const string CHtml = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+.cover{position:relative;display:block;width:200px;height:260px;background:#cfe8ff;margin:20px}
+.cover::after{content:"Read free";position:absolute;left:20px;bottom:20px;padding:6px 12px;background:rgba(33,37,41,0.9);color:#ffffff;border-radius:14px}
+#cover1::after{opacity:0}
+#cover2::after{opacity:1}
+</style></head><body>
+<a class="cover" id="cover1"></a><a class="cover" id="cover2"></a>
+</body></html>
+""";
+
+    private const string DHtml = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+nav{display:block}
+.vector-user-links-main{display:flex}
+.vector-menu-content{display:flex}
+ul.vector-menu-content-list{display:flex;margin:0;padding:0;list-style:none}
+li.mw-list-item{margin:0 4px}
+li.mw-list-item a{padding:0 4px;white-space:nowrap;text-decoration:none;color:#000}
+</style></head><body>
+<nav class="vector-user-links"><div class="vector-user-links-main"><div class="vector-menu-content"><ul class="vector-menu-content-list" id="menulist">
+<li class="mw-list-item" id="li1"><a id="a1" href="#">Donate</a></li>
+<li class="mw-list-item" id="li2"><a id="a2" href="#">Create account</a></li>
+<li class="mw-list-item" id="li3"><a id="a3" href="#">Log in</a></li>
+</ul></div></div></nav>
+</body></html>
+""";
+
+    private const string F1Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+.ctrl label{display:none}
+#g2:checked ~ .ctrl #l1{display:block}
+</style></head><body>
+<div><input type="radio" name="grp" id="g1"><input type="radio" name="grp" id="g2">
+<div class="ctrl"><label id="l1">One</label><label id="l2">Two</label></div></div>
+<script>document.getElementById('g2').checked = true;</script>
+</body></html>
+""";
+
+    private const string F2Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+body{margin:0;background:#ffffff}
+.column h1{text-transform:uppercase}
+</style></head><body>
+<div class="column"><h1 id="comm">The Community</h1></div>
+<p id="plain">The Community</p>
+</body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(uri.AbsolutePath switch
+        {
+            "/b" => BHtml,
+            "/c" => CHtml,
+            "/d" => DHtml,
+            "/f1" => F1Html,
+            "/f2" => F2Html,
+            _ => BHtml,
+        })));
+}
+
+internal partial class Program
+{
+    // 310: render-fixes tranche 2026-12-13 -- the view/paint-level
+    // arms of the six site clusters (Wikipedia menu + dot,
+    // kernel.org weights, Gutenberg pill, archives.gov label,
+    // Debian carousel + caps, python.org hero). Phase 0 diagnosis
+    // (C:\dev\render-fixes-2026-12-13\phase0-report.md) found the
+    // engine arms of A/E/G already correct -- those regression pins
+    // live in engine ParityChecks as the RF block -- and five real
+    // defects: intrinsic sizing dropped an inline box's own padding
+    // (D), paint ignored z-index stacking (B), the effect plan
+    // dropped a pseudo-element's own opacity (C), :checked read
+    // only the attribute (F1), and text-transform had no consumer
+    // (F2). The engine arms of D/B/F1/F2 are pinned in ParityChecks
+    // (RF-D/RF-B/RF-F1/RF-F2); this section pins the same shapes
+    // through the real view, plus the two paint-only arms (B pixel,
+    // C pixel) the engine cannot see.
+    internal static async Task Section310()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var rfFetcher = new RenderFixes310Fetcher();
+
+    async Task<(BrowserPageView View, Dictionary<string, Nct.Layout.Rect> Boxes)> Load310(string path)
+    {
+        var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), rfFetcher), rfFetcher, networkGrant);
+        await view.NavigateAsync(new Uri("http://rf310.test" + path));
+        view.Relayout(1280, 800);
+        var boxes = new Dictionary<string, Nct.Layout.Rect>();
+        foreach (var el in view.Document!.Descendants(view.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") is not null))
+        {
+            var frag = view.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == el.Id && f.Text is null);
+            if (frag is not null) boxes[el.GetAttribute("id")!] = frag.BorderBox;
+        }
+        return (view, boxes);
+    }
+
+    static (SKBitmap Bitmap, Dictionary<string, Nct.Layout.Rect> Boxes) Paint310(BrowserPageView view, Dictionary<string, Nct.Layout.Rect> boxes)
+    {
+        var surface = SKSurface.Create(new SKImageInfo(1280, 800));
+        view.Paint(surface.Canvas, 1280);
+        surface.Canvas.Flush();
+        var bitmap = SKBitmap.FromImage(surface.Snapshot());
+        surface.Dispose();
+        return (bitmap, boxes);
+    }
+
+    // ---- B: the abspos label takes its static position (the form's
+    // start, below the pad) and paints UNDER the opaque z-index:2
+    // box that follows it: no dark glyph pixels inside the box.
+    {
+        var (viewB, boxesB) = await Load310("/b");
+        using var _b = viewB;
+        Check(Math.Abs(boxesB["lb"].Y - boxesB["qt"].Y) < 0.6, $"310: label static position aligns with the input row (label y {boxesB["lb"].Y}, input y {boxesB["qt"].Y})");
+        var (bitmapB, _) = Paint310(viewB, boxesB);
+        using var __b = bitmapB;
+        var qt = boxesB["qt"];
+        int dark = 0;
+        for (int y = (int)qt.Y + 1; y < qt.Y + qt.Height - 1; y++)
+            for (int x = (int)qt.X + 1; x < qt.X + qt.Width - 1; x++)
+            { var p = bitmapB.GetPixel(x, y); if (p.Red < 100 && p.Green < 100 && p.Blue < 100) dark++; }
+        Check(dark == 0, $"310: the z-index:2 box paints over the abspos label (dark pixels inside: {dark}, want 0)");
+    }
+
+    // ---- C: an opacity:0 ::after paints nothing; the opacity:1
+    // control's ::after paints its dark pill.
+    {
+        var (viewC, _) = await Load310("/c");
+        using var _c = viewC;
+        var pill1 = viewC.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == viewC.Document!.GetElementById("cover1")!.Id + "::after" && f.Text is null);
+        var pill2 = viewC.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == viewC.Document!.GetElementById("cover2")!.Id + "::after" && f.Text is null);
+        Check(pill1 is not null && pill2 is not null, "310: both ::after pills generate boxes");
+        var (bitmapC, _) = Paint310(viewC, []);
+        using var __c = bitmapC;
+        var c1 = bitmapC.GetPixel((int)(pill1!.BorderBox.X + pill1.BorderBox.Width / 2), (int)(pill1.BorderBox.Y + pill1.BorderBox.Height / 2));
+        Check(Math.Abs(c1.Red - 207) <= 8 && Math.Abs(c1.Green - 232) <= 8 && Math.Abs(c1.Blue - 255) <= 8,
+            $"310: opacity:0 ::after paints nothing (pill centre {c1}, want the cover #cfe8ff)");
+        var c2 = bitmapC.GetPixel((int)(pill2!.BorderBox.X + pill2.BorderBox.Width / 2), (int)(pill2.BorderBox.Y + pill2.BorderBox.Height / 2));
+        Check(c2.Red < 90 && c2.Green < 90 && c2.Blue < 90,
+            $"310: opacity:1 ::after paints its pill (pill centre {c2}, want the dark rgba(33,37,41,0.9) over the cover)");
+    }
+
+    // ---- D: each flex item is exactly its anchor's width (padding
+    // included), and the list is the sum of items + margins.
+    {
+        var (viewD, boxesD) = await Load310("/d");
+        using var _d = viewD;
+        double WidthOf(string id) => viewD.Layout!.Fragments.First(f => f.SourceNodeId == viewD.Document!.GetElementById(id)!.Id).BorderBox.Width;
+        foreach (var (li, a) in new[] { ("li1", "a1"), ("li2", "a2"), ("li3", "a3") })
+            Check(Math.Abs(WidthOf(li) - WidthOf(a)) < 0.6, $"310: flex item {li} wraps its padded anchor exactly (li {WidthOf(li)}, a {WidthOf(a)})");
+        var sum = WidthOf("li1") + WidthOf("li2") + WidthOf("li3") + 3 * 8;
+        Check(Math.Abs(WidthOf("menulist") - sum) < 2.0, $"310: the menu list width is items + margins (ul {WidthOf("menulist")}, want ~{sum})");
+    }
+
+    // ---- F1: script-set checkedness (no attribute) flips the
+    // :checked-gated label into layout; the ungated label stays out.
+    {
+        var (viewF1, _) = await Load310("/f1");
+        using var _f1 = viewF1;
+        var l1Id = viewF1.Document!.GetElementById("l1")!.Id;
+        var l2Id = viewF1.Document!.GetElementById("l2")!.Id;
+        Check(viewF1.Layout!.Fragments.Any(f => f.SourceNodeId == l1Id), "310: script-set checked matches :checked -- the gated label lays out");
+        Check(!viewF1.Layout!.Fragments.Any(f => f.SourceNodeId == l2Id), "310: the ungated label stays display:none");
+        Check(viewF1.Styles![l1Id].Get("display") == "block", "310: the gated label's computed display is block after the script set");
+    }
+
+    // ---- F2: the transformed heading's fragments carry the
+    // uppercased text; the untransformed control keeps its case.
+    {
+        var (viewF2, _) = await Load310("/f2");
+        using var _f2 = viewF2;
+        var commId = viewF2.Document!.GetElementById("comm")!.Id;
+        var texts = viewF2.Layout!.Fragments.Where(f => f.Text is not null).Select(f => f.Text!).ToList();
+        Check(texts.Contains("THE") && texts.Contains("COMMUNITY"), "310: text-transform:uppercase reaches the laid-out text (THE COMMUNITY)");
+        Check(!texts.Contains("The"), "310: no verbatim 'The' fragment survives under the transform");
+        Check(texts.Count(t => t == "The") == 1 && texts.Count(t => t == "Community") == 1, "310: the untransformed control keeps its case exactly once");
+        _ = commId;
+    }
+}
+else Console.WriteLine("310: skipped (native engines unavailable)");
+    }
+}

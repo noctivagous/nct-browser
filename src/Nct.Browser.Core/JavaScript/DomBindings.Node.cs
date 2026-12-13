@@ -534,7 +534,7 @@ internal sealed partial class DomBindings
             for (var node = target.Node; node is not null; node = node.Parent)
             {
                 if (node.Kind != BrowserNodeKind.Element) continue;
-                if (selector.Matches(target.Bindings.DocOf(target), target.Bindings.DocOf(target).DocumentNode, node)) { found = node; break; }
+                if (selector.Matches(target.Bindings.DocOf(target), target.Bindings.DocOf(target).DocumentNode, node, target.Bindings.SelectorInteraction(target.Bindings.DocOf(target)))) { found = node; break; }
             }
         });
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(found);

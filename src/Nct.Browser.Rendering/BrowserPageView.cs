@@ -2170,6 +2170,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
     }
 
+    /// <summary>The document's live-checked input ids, for the
+    /// interaction snapshot's :checked answers (render-fixes tranche
+    /// 2026-12-13, cluster F): a checkbox/radio counts when its
+    /// control state says checked, or -- with no state yet (never
+    /// laid out or touched) -- when it carries the checked
+    /// attribute. That is the bridge-then-attribute rule the script
+    /// getter applies, so :checked and el.checked always agree. The
+    /// cached instance is returned while the contents hold, keeping
+    /// InteractionState's record equality (which compares the set
+    /// by reference) from invalidating the layout on every pass.</summary>
+    internal static IReadOnlySet<string> LiveCheckedIdsOf(PageContext context, BrowserDocument document)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in document.Descendants(document.DocumentNode))
+        {
+            if (node.Kind != BrowserNodeKind.Element) continue;
+            if (BoxGeneration.ClassifyControlNode(node) is not { } kind || kind is not (ControlKind.Checkbox or ControlKind.Radio)) continue;
+            bool live = context.Controls.TryGetValue(node.Id, out var state) ? state.Checked : node.GetAttribute("checked") is not null;
+            if (live) set.Add(node.Id);
+        }
+        if (context.LiveCheckedIdsCache is { } cache && cache.SetEquals(set)) return cache;
+        context.LiveCheckedIdsCache = set;
+        return set;
+    }
+
     private static void InitializeState(PageContext context, ControlState state, BrowserDocument document, BrowserDocument.Node node)
     {
         var kind = state.Kind;
@@ -6055,6 +6080,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public bool? GetControlChecked(string nodeId) =>
             StateFor(nodeId) is { } state && state.Kind is ControlKind.Checkbox or ControlKind.Radio ? state.Checked : null;
 
+        public IReadOnlySet<string>? GetLiveCheckedIds(BrowserDocument document) =>
+            context.Document is { } own && ReferenceEquals(own, document) ? LiveCheckedIdsOf(context, document) : null;
+
         public void SetControlChecked(string nodeId, bool value)
         {
             if (StateFor(nodeId) is not { } state) return;
@@ -6576,7 +6604,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // ended, focus moved, fragment changed) re-runs the cascade
         // even though the document itself is untouched.
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
-            context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
+            context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null,
+            LiveCheckedIdsOf(context, document));
         bool parentCurrent = context.Layout is not null && context.LaidOutLayoutEpoch == document.LayoutEpoch
             && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision
             && context.LaidOutAnimationRevision == context.AnimationRevision
@@ -7947,7 +7976,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (!ReferenceEquals(context.Provisional, prefix)) return false;
         var viewport = RequestedViewport();
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
-            context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
+            context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null,
+            LiveCheckedIdsOf(context, document));
         if (!ReferenceEquals(current, context) || document.LayoutEpoch != prefix.LayoutEpoch
             || context.StyleRevision != prefix.StyleRevision || context.ImageRevision != prefix.ImageRevision
             || context.FrameRevision != prefix.FrameRevision || context.AnimationRevision != prefix.AnimationRevision
