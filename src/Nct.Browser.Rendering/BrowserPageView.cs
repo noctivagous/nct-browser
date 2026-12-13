@@ -6236,6 +6236,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public (double X, double Y, double Width, double Height)? GetTransformedBorderBoxRect(string nodeId)
         {
+            EnsureComplete();
             if (context.Layout is not { } layout) return null;
             var transforms = context.Committed?.Transforms;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;
