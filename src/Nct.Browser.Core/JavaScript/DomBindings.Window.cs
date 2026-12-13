@@ -118,6 +118,40 @@ internal sealed partial class DomBindings
         if (host.Name.StartsWith("metric.", StringComparison.Ordinal)) return JSValueMakeNumber(ctx, bindings.ViewportMetric(host.Name[7..]));
         if (host.Name.StartsWith("base64.", StringComparison.Ordinal) || host.Name.StartsWith("perf.", StringComparison.Ordinal) || host.Name.StartsWith("crypto.", StringComparison.Ordinal))
             return bindings.PlatformDispatch(ctx, host.Name, args, out exception);
+        // Lost-context guard: while the context is lost the IDL
+        // pre-dispatch rule answers default return values with no
+        // error and no implementation call. Nullable and any returns
+        // answer null; the IDL-exempt entries run normally; locations
+        // answer -1, offsets and the block index answer 0, booleans
+        // answer false, and the framebuffer reads unsupported.
+        if (host.Name.StartsWith("webgl", StringComparison.Ordinal)
+            && host.Name is not ("webglGetError" or "webglIsContextLost" or "webglLoseContext" or "webglRestoreContext")
+            && host.State is WebGlState lost && lost.ContextLost)
+        {
+            if (host.Name is "webglGetAttribLocation" or "webglGetFragDataLocation") return JSValueMakeNumber(ctx, -1);
+            if (host.Name is "webglGetVertexAttribOffset" or "webglGetUniformBlockIndex") return JSValueMakeNumber(ctx, 0);
+            if (host.Name is "webglIsBuffer" or "webglIsEnabled" or "webglIsFramebuffer" or "webglIsProgram"
+                or "webglIsRenderbuffer" or "webglIsShader" or "webglIsTexture" or "webglIsQuery" or "webglIsSampler"
+                or "webglIsTransformFeedback" or "webglIsVertexArray" or "webglIsSync") return JSValueMakeBoolean(ctx, false);
+            if (host.Name == "webglCheckFramebufferStatus") return JSValueMakeNumber(ctx, 0x8CDD);
+            if (host.Name is
+                "webglGetContextAttributes" or "webglGetSupportedExtensions" or "webglGetExtension" or
+                "webglGetInternalformatParameter" or "webglGetUniformIndices" or "webglGetActiveUniforms" or
+                "webglGetActiveUniformBlockParameter" or "webglGetActiveUniformBlockName" or
+                "webglGetIndexedParameter" or "webglGetUniform" or "webglGetUniformLocation" or
+                "webglGetActiveAttrib" or "webglGetActiveUniform" or "webglGetShaderPrecisionFormat" or
+                "webglGetProgramInfoLog" or "webglGetShaderInfoLog" or
+                "webglGetTransformFeedbackVarying" or "webglGetParameter" or "webglGetShaderParameter" or
+                "webglGetProgramParameter" or "webglGetBufferParameter" or "webglGetRenderbufferParameter" or
+                "webglGetTexParameter" or "webglGetFramebufferAttachmentParameter" or "webglGetVertexAttrib" or
+                "webglGetSyncParameter" or "webglGetQueryParameter" or "webglGetQuery" or
+                "webglGetSamplerParameter" or "webglFenceSync" or
+                "webglCreateBuffer" or "webglCreateFramebuffer" or "webglCreateRenderbuffer" or
+                "webglCreateTexture" or "webglCreateProgram" or "webglCreateShader" or
+                "webglCreateQuery" or "webglCreateSampler" or "webglCreateTransformFeedback" or
+                "webglCreateVertexArray") return JSValueMakeNull(ctx);
+            return JSValueMakeUndefined(ctx);
+        }
         var result = host.Name switch
         {
             "constructEventTarget" => bindings.ConstructEventTargetFromHost(ctx, args),
@@ -196,6 +230,231 @@ internal sealed partial class DomBindings
                 "fetch" => bindings.StartFetch(ctx, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
             "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
+            "webglGetContextAttributes" => bindings.WebGlGetContextAttributes(ctx, host, args),
+            "webglIsContextLost" => WebGlIsContextLost(ctx, host, args),
+            "webglGetSupportedExtensions" => bindings.WebGlGetSupportedExtensions(ctx, host, args),
+            "webglGetExtension" => bindings.WebGlGetExtension(ctx, host, args),
+            "webglLoseContext" => bindings.WebGlLoseContext(ctx, host, args),
+            "webglRestoreContext" => bindings.WebGlRestoreContext(ctx, host, args),
+            "webglDrawBuffersWEBGL" => bindings.WebGlDrawBuffersWEBGL(ctx, host, args),
+            "webglCopyBufferSubData" => bindings.WebGlCopyBufferSubData(ctx, host, args),
+            "webglGetBufferSubData" => bindings.WebGlGetBufferSubData(ctx, host, args),
+            "webglBlitFramebuffer" => bindings.WebGlBlitFramebuffer(ctx, host, args),
+            "webglFramebufferTextureLayer" => bindings.WebGlFramebufferTextureLayer(ctx, host, args),
+            "webglInvalidateFramebuffer" => bindings.WebGlInvalidateFramebuffer(ctx, host, args),
+            "webglInvalidateSubFramebuffer" => bindings.WebGlInvalidateSubFramebuffer(ctx, host, args),
+            "webglReadBuffer" => bindings.WebGlReadBuffer(ctx, host, args),
+            "webglGetInternalformatParameter" => bindings.WebGlGetInternalformatParameter(ctx, host, args),
+            "webglRenderbufferStorageMultisample" => bindings.WebGlRenderbufferStorageMultisample(ctx, host, args),
+            "webglTexStorage2D" => bindings.WebGlTexStorage2D(ctx, host, args),
+            "webglTexStorage3D" => bindings.WebGlTexStorage3D(ctx, host, args),
+            "webglGetFragDataLocation" => bindings.WebGlGetFragDataLocation(ctx, host, args),
+            "webglUniform1ui" => bindings.WebGlUniformUi(ctx, host, args, 1),
+            "webglUniform2ui" => bindings.WebGlUniformUi(ctx, host, args, 2),
+            "webglUniform3ui" => bindings.WebGlUniformUi(ctx, host, args, 3),
+            "webglUniform4ui" => bindings.WebGlUniformUi(ctx, host, args, 4),
+            "webglUniform1uiv" => bindings.WebGlUniformUiv(ctx, host, args, 1),
+            "webglUniform2uiv" => bindings.WebGlUniformUiv(ctx, host, args, 2),
+            "webglUniform3uiv" => bindings.WebGlUniformUiv(ctx, host, args, 3),
+            "webglUniform4uiv" => bindings.WebGlUniformUiv(ctx, host, args, 4),
+            "webglUniformMatrix3x2fv" => bindings.WebGlUniformMatrixRect(ctx, host, args, 3, 2),
+            "webglUniformMatrix4x2fv" => bindings.WebGlUniformMatrixRect(ctx, host, args, 4, 2),
+            "webglUniformMatrix2x3fv" => bindings.WebGlUniformMatrixRect(ctx, host, args, 2, 3),
+            "webglUniformMatrix4x3fv" => bindings.WebGlUniformMatrixRect(ctx, host, args, 4, 3),
+            "webglUniformMatrix2x4fv" => bindings.WebGlUniformMatrixRect(ctx, host, args, 2, 4),
+            "webglUniformMatrix3x4fv" => bindings.WebGlUniformMatrixRect(ctx, host, args, 3, 4),
+            "webglVertexAttribI4i" => bindings.WebGlVertexAttribI(ctx, host, args, false, false),
+            "webglVertexAttribI4ui" => bindings.WebGlVertexAttribI(ctx, host, args, true, false),
+            "webglVertexAttribI4iv" => bindings.WebGlVertexAttribI(ctx, host, args, false, true),
+            "webglVertexAttribI4uiv" => bindings.WebGlVertexAttribI(ctx, host, args, true, true),
+            "webglVertexAttribIPointer" => bindings.WebGlVertexAttribIPointer(ctx, host, args),
+            "webglVertexAttribDivisor" => bindings.WebGlVertexAttribDivisor(ctx, host, args),
+            "webglDrawArraysInstanced" => bindings.WebGlDrawArraysInstanced(ctx, host, args),
+            "webglDrawElementsInstanced" => bindings.WebGlDrawElementsInstanced(ctx, host, args),
+            "webglDrawRangeElements" => bindings.WebGlDrawRangeElements(ctx, host, args),
+            "webglDrawBuffers" => bindings.WebGlDrawBuffers(ctx, host, args),
+            "webglClearBufferfv" => bindings.WebGlClearBuffer(ctx, host, args, 0),
+            "webglClearBufferiv" => bindings.WebGlClearBuffer(ctx, host, args, 1),
+            "webglClearBufferuiv" => bindings.WebGlClearBuffer(ctx, host, args, 2),
+            "webglClearBufferfi" => bindings.WebGlClearBuffer(ctx, host, args, 3),
+            "webglCreateQuery" => bindings.WebGlCreate(ctx, host, GlObjectKind.Query),
+            "webglDeleteQuery" => bindings.WebGlDeleteQuery(ctx, host, args),
+            "webglIsQuery" => bindings.WebGlIs(ctx, host, args, GlObjectKind.Query, false),
+            "webglBeginQuery" => bindings.WebGlBeginQuery(ctx, host, args),
+            "webglEndQuery" => bindings.WebGlEndQuery(ctx, host, args),
+            "webglGetQuery" => bindings.WebGlGetQuery(ctx, host, args),
+            "webglGetQueryParameter" => bindings.WebGlGetQueryParameter(ctx, host, args),
+            "webglCreateSampler" => bindings.WebGlCreate(ctx, host, GlObjectKind.Sampler),
+            "webglDeleteSampler" => bindings.WebGlDelete(ctx, host, args, GlObjectKind.Sampler, false, "deleteSampler"),
+            "webglIsSampler" => bindings.WebGlIs(ctx, host, args, GlObjectKind.Sampler, false),
+            "webglBindSampler" => bindings.WebGlBindSampler(ctx, host, args),
+            "webglSamplerParameteri" => bindings.WebGlSamplerParameter(ctx, host, args, false),
+            "webglSamplerParameterf" => bindings.WebGlSamplerParameter(ctx, host, args, true),
+            "webglGetSamplerParameter" => bindings.WebGlGetSamplerParameter(ctx, host, args),
+            "webglFenceSync" => bindings.WebGlFenceSync(ctx, host, args),
+            "webglIsSync" => bindings.WebGlIsSync(ctx, host, args),
+            "webglDeleteSync" => bindings.WebGlDeleteSync(ctx, host, args),
+            "webglClientWaitSync" => bindings.WebGlClientWaitSync(ctx, host, args),
+            "webglWaitSync" => bindings.WebGlWaitSync(ctx, host, args),
+            "webglGetSyncParameter" => bindings.WebGlGetSyncParameter(ctx, host, args),
+            "webglCreateTransformFeedback" => bindings.WebGlCreate(ctx, host, GlObjectKind.TransformFeedback),
+            "webglDeleteTransformFeedback" => bindings.WebGlDelete(ctx, host, args, GlObjectKind.TransformFeedback, false, "deleteTransformFeedback"),
+            "webglIsTransformFeedback" => bindings.WebGlIs(ctx, host, args, GlObjectKind.TransformFeedback, false),
+            "webglBindTransformFeedback" => bindings.WebGlBindTransformFeedback(ctx, host, args),
+            "webglBeginTransformFeedback" => bindings.WebGlBeginTransformFeedback(ctx, host, args),
+            "webglEndTransformFeedback" => bindings.WebGlEndTransformFeedback(ctx, host, args),
+            "webglPauseTransformFeedback" => bindings.WebGlPauseTransformFeedback(ctx, host, args, false),
+            "webglResumeTransformFeedback" => bindings.WebGlPauseTransformFeedback(ctx, host, args, true),
+            "webglTransformFeedbackVaryings" => bindings.WebGlTransformFeedbackVaryings(ctx, host, args),
+            "webglGetTransformFeedbackVarying" => bindings.WebGlGetTransformFeedbackVarying(ctx, host, args),
+            "webglBindBufferBase" => bindings.WebGlBindBufferBase(ctx, host, args, false),
+            "webglBindBufferRange" => bindings.WebGlBindBufferBase(ctx, host, args, true),
+            "webglGetIndexedParameter" => bindings.WebGlGetIndexedParameter(ctx, host, args),
+            "webglGetUniformIndices" => bindings.WebGlGetUniformIndices(ctx, host, args),
+            "webglGetActiveUniforms" => bindings.WebGlGetActiveUniforms(ctx, host, args),
+            "webglGetUniformBlockIndex" => bindings.WebGlGetUniformBlockIndex(ctx, host, args),
+            "webglGetActiveUniformBlockParameter" => bindings.WebGlGetActiveUniformBlockParameter(ctx, host, args),
+            "webglGetActiveUniformBlockName" => bindings.WebGlGetActiveUniformBlockName(ctx, host, args),
+            "webglUniformBlockBinding" => bindings.WebGlUniformBlockBinding(ctx, host, args),
+            "webglCreateVertexArray" => bindings.WebGlCreate(ctx, host, GlObjectKind.VertexArray),
+            "webglDeleteVertexArray" => bindings.WebGlDelete(ctx, host, args, GlObjectKind.VertexArray, false, "deleteVertexArray"),
+            "webglIsVertexArray" => bindings.WebGlIs(ctx, host, args, GlObjectKind.VertexArray, false),
+            "webglBindVertexArray" => bindings.WebGlBindVertexArray(ctx, host, args),
+            "webglGetParameter" => bindings.WebGlGetParameter(ctx, host, args),
+            "webglGetError" => bindings.WebGlGetError(ctx, host, args),
+            "webglEnable" => bindings.WebGlEnable(ctx, host, args),
+            "webglDisable" => bindings.WebGlDisable(ctx, host, args),
+            "webglIsEnabled" => bindings.WebGlIsEnabled(ctx, host, args),
+            "webglBlendColor" => bindings.WebGlBlendColor(ctx, host, args),
+            "webglBlendEquation" => bindings.WebGlBlendEquation(ctx, host, args),
+            "webglBlendEquationSeparate" => bindings.WebGlBlendEquationSeparate(ctx, host, args),
+            "webglBlendFunc" => bindings.WebGlBlendFunc(ctx, host, args),
+            "webglBlendFuncSeparate" => bindings.WebGlBlendFuncSeparate(ctx, host, args),
+            "webglClearColor" => bindings.WebGlClearColor(ctx, host, args),
+            "webglClearDepth" => bindings.WebGlClearDepth(ctx, host, args),
+            "webglClearStencil" => bindings.WebGlClearStencil(ctx, host, args),
+            "webglClear" => bindings.WebGlClear(ctx, host, args),
+            "webglColorMask" => bindings.WebGlColorMask(ctx, host, args),
+            "webglDepthMask" => bindings.WebGlDepthMask(ctx, host, args),
+            "webglDepthFunc" => bindings.WebGlDepthFunc(ctx, host, args),
+            "webglDepthRange" => bindings.WebGlDepthRange(ctx, host, args),
+            "webglStencilFunc" => bindings.WebGlStencilFunc(ctx, host, args),
+            "webglStencilFuncSeparate" => bindings.WebGlStencilFuncSeparate(ctx, host, args),
+            "webglStencilMask" => bindings.WebGlStencilMask(ctx, host, args),
+            "webglStencilMaskSeparate" => bindings.WebGlStencilMaskSeparate(ctx, host, args),
+            "webglStencilOp" => bindings.WebGlStencilOp(ctx, host, args),
+            "webglStencilOpSeparate" => bindings.WebGlStencilOpSeparate(ctx, host, args),
+            "webglCullFace" => bindings.WebGlCullFace(ctx, host, args),
+            "webglFrontFace" => bindings.WebGlFrontFace(ctx, host, args),
+            "webglLineWidth" => bindings.WebGlLineWidth(ctx, host, args),
+            "webglPolygonOffset" => bindings.WebGlPolygonOffset(ctx, host, args),
+            "webglSampleCoverage" => bindings.WebGlSampleCoverage(ctx, host, args),
+            "webglHint" => bindings.WebGlHint(ctx, host, args),
+            "webglPixelStorei" => bindings.WebGlPixelStorei(ctx, host, args),
+            "webglScissor" => bindings.WebGlScissor(ctx, host, args),
+            "webglViewport" => bindings.WebGlViewport(ctx, host, args),
+            "webglFinish" => bindings.WebGlFinish(ctx, host, args),
+            "webglFlush" => bindings.WebGlFlush(ctx, host, args),
+            "webglCreateBuffer" => bindings.WebGlCreateBuffer(ctx, host, args),
+            "webglDeleteBuffer" => bindings.WebGlDeleteBuffer(ctx, host, args),
+            "webglIsBuffer" => bindings.WebGlIsBuffer(ctx, host, args),
+            "webglCreateFramebuffer" => bindings.WebGlCreateFramebuffer(ctx, host, args),
+            "webglDeleteFramebuffer" => bindings.WebGlDeleteFramebuffer(ctx, host, args),
+            "webglIsFramebuffer" => bindings.WebGlIsFramebuffer(ctx, host, args),
+            "webglCreateRenderbuffer" => bindings.WebGlCreateRenderbuffer(ctx, host, args),
+            "webglDeleteRenderbuffer" => bindings.WebGlDeleteRenderbuffer(ctx, host, args),
+            "webglIsRenderbuffer" => bindings.WebGlIsRenderbuffer(ctx, host, args),
+            "webglCreateTexture" => bindings.WebGlCreateTexture(ctx, host, args),
+            "webglDeleteTexture" => bindings.WebGlDeleteTexture(ctx, host, args),
+            "webglIsTexture" => bindings.WebGlIsTexture(ctx, host, args),
+            "webglCreateProgram" => bindings.WebGlCreateProgram(ctx, host, args),
+            "webglDeleteProgram" => bindings.WebGlDeleteProgram(ctx, host, args),
+            "webglIsProgram" => bindings.WebGlIsProgram(ctx, host, args),
+            "webglCreateShader" => bindings.WebGlCreateShader(ctx, host, args),
+            "webglDeleteShader" => bindings.WebGlDeleteShader(ctx, host, args),
+            "webglIsShader" => bindings.WebGlIsShader(ctx, host, args),
+            "webglBindBuffer" => bindings.WebGlBindBuffer(ctx, host, args),
+            "webglBufferData" => bindings.WebGlBufferData(ctx, host, args),
+            "webglBufferSubData" => bindings.WebGlBufferSubData(ctx, host, args),
+            "webglGetBufferParameter" => bindings.WebGlGetBufferParameter(ctx, host, args),
+            "webglEnableVertexAttribArray" => bindings.WebGlEnableVertexAttribArray(ctx, host, args),
+            "webglDisableVertexAttribArray" => bindings.WebGlDisableVertexAttribArray(ctx, host, args),
+            "webglVertexAttribPointer" => bindings.WebGlVertexAttribPointer(ctx, host, args),
+            "webglVertexAttrib1f" => bindings.WebGlVertexAttrib(ctx, host, args, 1),
+            "webglVertexAttrib2f" => bindings.WebGlVertexAttrib(ctx, host, args, 2),
+            "webglVertexAttrib3f" => bindings.WebGlVertexAttrib(ctx, host, args, 3),
+            "webglVertexAttrib4f" => bindings.WebGlVertexAttrib(ctx, host, args, 4),
+            "webglVertexAttrib1fv" => bindings.WebGlVertexAttribV(ctx, host, args, 1),
+            "webglVertexAttrib2fv" => bindings.WebGlVertexAttribV(ctx, host, args, 2),
+            "webglVertexAttrib3fv" => bindings.WebGlVertexAttribV(ctx, host, args, 3),
+            "webglVertexAttrib4fv" => bindings.WebGlVertexAttribV(ctx, host, args, 4),
+            "webglGetVertexAttrib" => bindings.WebGlGetVertexAttrib(ctx, host, args),
+            "webglGetVertexAttribOffset" => bindings.WebGlGetVertexAttribOffset(ctx, host, args),
+            "webglBindFramebuffer" => bindings.WebGlBindFramebuffer(ctx, host, args),
+            "webglCheckFramebufferStatus" => bindings.WebGlCheckFramebufferStatus(ctx, host, args),
+            "webglFramebufferTexture2D" => bindings.WebGlFramebufferTexture2D(ctx, host, args),
+            "webglFramebufferRenderbuffer" => bindings.WebGlFramebufferRenderbuffer(ctx, host, args),
+            "webglGetFramebufferAttachmentParameter" => bindings.WebGlGetFramebufferAttachmentParameter(ctx, host, args),
+            "webglBindRenderbuffer" => bindings.WebGlBindRenderbuffer(ctx, host, args),
+            "webglRenderbufferStorage" => bindings.WebGlRenderbufferStorage(ctx, host, args),
+            "webglGetRenderbufferParameter" => bindings.WebGlGetRenderbufferParameter(ctx, host, args),
+            "webglBindTexture" => bindings.WebGlBindTexture(ctx, host, args),
+            "webglActiveTexture" => bindings.WebGlActiveTexture(ctx, host, args),
+            "webglTexParameteri" => bindings.WebGlTexParameter(ctx, host, args, false),
+            "webglTexParameterf" => bindings.WebGlTexParameter(ctx, host, args, true),
+            "webglGetTexParameter" => bindings.WebGlGetTexParameter(ctx, host, args),
+            "webglTexImage2D" => bindings.WebGlTexImage2D(ctx, host, args),
+            "webglTexSubImage2D" => bindings.WebGlTexSubImage2D(ctx, host, args),
+            "webglCopyTexImage2D" => bindings.WebGlCopyTexImage2D(ctx, host, args),
+            "webglCopyTexSubImage2D" => bindings.WebGlCopyTexSubImage2D(ctx, host, args),
+            "webglTexImage3D" => bindings.WebGlTexImage3D(ctx, host, args),
+            "webglTexSubImage3D" => bindings.WebGlTexSubImage3D(ctx, host, args),
+            "webglCopyTexSubImage3D" => bindings.WebGlCopyTexSubImage3D(ctx, host, args),
+            "webglCompressedTexImage3D" => bindings.WebGlCompressedTexImage3D(ctx, host, args),
+            "webglCompressedTexSubImage3D" => bindings.WebGlCompressedTexSubImage3D(ctx, host, args),
+            "webglGenerateMipmap" => bindings.WebGlGenerateMipmap(ctx, host, args),
+            "webglCompressedTexImage2D" => bindings.WebGlCompressedTexImage2D(ctx, host, args),
+            "webglCompressedTexSubImage2D" => bindings.WebGlCompressedTexSubImage2D(ctx, host, args),
+            "webglDrawArrays" => bindings.WebGlDrawArrays(ctx, host, args),
+            "webglDrawElements" => bindings.WebGlDrawElements(ctx, host, args),
+            "webglReadPixels" => bindings.WebGlReadPixels(ctx, host, args),
+            "webglShaderSource" => bindings.WebGlShaderSource(ctx, host, args),
+            "webglCompileShader" => bindings.WebGlCompileShader(ctx, host, args),
+            "webglGetShaderParameter" => bindings.WebGlGetShaderParameter(ctx, host, args),
+            "webglGetShaderInfoLog" => bindings.WebGlGetShaderInfoLog(ctx, host, args),
+            "webglAttachShader" => bindings.WebGlAttachShader(ctx, host, args),
+            "webglDetachShader" => bindings.WebGlDetachShader(ctx, host, args),
+            "webglLinkProgram" => bindings.WebGlLinkProgram(ctx, host, args),
+            "webglGetProgramParameter" => bindings.WebGlGetProgramParameter(ctx, host, args),
+            "webglGetProgramInfoLog" => bindings.WebGlGetProgramInfoLog(ctx, host, args),
+            "webglUseProgram" => bindings.WebGlUseProgram(ctx, host, args),
+            "webglValidateProgram" => bindings.WebGlValidateProgram(ctx, host, args),
+            "webglGetActiveAttrib" => bindings.WebGlGetActive(ctx, host, args, false),
+            "webglGetActiveUniform" => bindings.WebGlGetActive(ctx, host, args, true),
+            "webglGetAttribLocation" => bindings.WebGlGetAttribLocation(ctx, host, args),
+            "webglGetUniformLocation" => bindings.WebGlGetUniformLocation(ctx, host, args),
+            "webglGetUniform" => bindings.WebGlGetUniform(ctx, host, args),
+            "webglUniform1f" => bindings.WebGlUniform(ctx, host, args, 1, true),
+            "webglUniform2f" => bindings.WebGlUniform(ctx, host, args, 2, true),
+            "webglUniform3f" => bindings.WebGlUniform(ctx, host, args, 3, true),
+            "webglUniform4f" => bindings.WebGlUniform(ctx, host, args, 4, true),
+            "webglUniform1i" => bindings.WebGlUniform(ctx, host, args, 1, false),
+            "webglUniform2i" => bindings.WebGlUniform(ctx, host, args, 2, false),
+            "webglUniform3i" => bindings.WebGlUniform(ctx, host, args, 3, false),
+            "webglUniform4i" => bindings.WebGlUniform(ctx, host, args, 4, false),
+            "webglUniform1fv" => bindings.WebGlUniformV(ctx, host, args, 1, true),
+            "webglUniform2fv" => bindings.WebGlUniformV(ctx, host, args, 2, true),
+            "webglUniform3fv" => bindings.WebGlUniformV(ctx, host, args, 3, true),
+            "webglUniform4fv" => bindings.WebGlUniformV(ctx, host, args, 4, true),
+            "webglUniform1iv" => bindings.WebGlUniformV(ctx, host, args, 1, false),
+            "webglUniform2iv" => bindings.WebGlUniformV(ctx, host, args, 2, false),
+            "webglUniform3iv" => bindings.WebGlUniformV(ctx, host, args, 3, false),
+            "webglUniform4iv" => bindings.WebGlUniformV(ctx, host, args, 4, false),
+            "webglUniformMatrix2fv" => bindings.WebGlUniformMatrix(ctx, host, args, 2),
+            "webglUniformMatrix3fv" => bindings.WebGlUniformMatrix(ctx, host, args, 3),
+            "webglUniformMatrix4fv" => bindings.WebGlUniformMatrix(ctx, host, args, 4),
+            "webglBindAttribLocation" => bindings.WebGlBindAttribLocation(ctx, host, args),
+            "webglGetShaderPrecisionFormat" => bindings.WebGlGetShaderPrecisionFormat(ctx, host, args),
             "canvasStrokeRect" => bindings.CanvasRect(ctx, host, args, stroke: true),
             "canvasClearRect" => bindings.CanvasClearRect(ctx, host, args),
             "canvasBeginPath" => bindings.CanvasBeginPath(ctx, host),
@@ -310,6 +569,14 @@ internal sealed partial class DomBindings
         if (truncated < 0) truncated += 4294967296.0;
         if (truncated >= 2147483648.0) truncated -= 4294967296.0;
         return (int)truncated;
+    }
+
+    private static long ToUint32Long(double value)
+    {
+        if (!double.IsFinite(value) || value == 0) return 0;
+        var truncated = Math.Truncate(value) % 4294967296.0;
+        if (truncated < 0) truncated += 4294967296.0;
+        return (long)truncated;
     }
 
     private IntPtr StartTimer(IntPtr ctx, IntPtr[] args, bool interval)
@@ -813,6 +1080,13 @@ internal sealed partial class DomBindings
     }
 
     private void SetProp(IntPtr obj, string name, IntPtr value)
+    {
+        var jsName = JSStringCreateWithUTF8CString(name);
+        JSObjectSetProperty(context, obj, jsName, value, 0, out _);
+        JSStringRelease(jsName);
+    }
+
+    private static void SetProp(IntPtr context, IntPtr obj, string name, IntPtr value)
     {
         var jsName = JSStringCreateWithUTF8CString(name);
         JSObjectSetProperty(context, obj, jsName, value, 0, out _);

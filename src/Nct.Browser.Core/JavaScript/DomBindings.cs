@@ -705,6 +705,9 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly HasPropertyCallback hasNamedNodeMapProperty = NamedNodeMapHasProperty;
     private static readonly HasPropertyCallback hasClassListProperty = ClassListHasProperty;
     private static readonly GetPropertyCallback getClassListProperty = ClassListGetProperty;
+    private static readonly HasPropertyCallback hasWebGlObjectProperty = WebGlObjectHasProperty;
+    private static readonly GetPropertyCallback getWebGlObjectProperty = WebGlObjectGetProperty;
+    private static readonly SetPropertyCallback setWebGlObjectProperty = WebGlObjectSetProperty;
     private static readonly SetPropertyCallback setClassListProperty = ClassListSetProperty;
     private static readonly HasPropertyCallback hasNodeListProperty = NodeListHasProperty;
     private static readonly GetPropertyCallback getNodeListProperty = NodeListGetProperty;
@@ -1328,9 +1331,12 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr setPrototypeHelper;
     private readonly List<FetchCall> fetchCalls = [];
     private readonly Dictionary<string, CanvasState> canvasStates = new(StringComparer.Ordinal);
+    private IntPtr webglObjectClass;
+    private readonly Dictionary<string, WebGlState> webGlStates = new(StringComparer.Ordinal);
+    private readonly IGlBridge? gl;
     private bool disposed;
 
-    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null, CacheStore? cacheStore = null, string? cacheOrigin = null, IPageNetworkBridge? cacheNetwork = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null, CacheStore? cacheStore = null, string? cacheOrigin = null, IPageNetworkBridge? cacheNetwork = null, IGlBridge? gl = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -1356,6 +1362,7 @@ internal sealed partial class DomBindings : IDisposable
         this.cacheStore = cacheStore;
         this.cacheOrigin = cacheOrigin;
         this.cacheNetwork = cacheNetwork;
+        this.gl = gl;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
         TraceMt("registered");
@@ -1415,6 +1422,7 @@ internal sealed partial class DomBindings : IDisposable
             ("removeAllRanges", callSelectionRemoveAllRanges, 0),
         ]);
         classListClass = CreateClassListClass();
+        webglObjectClass = CreateWebGlObjectClass();
         liveCollectionClass = CreateLiveCollectionClass("HTMLCollection");
         allCollectionClass = CreateLiveCollectionClass("HTMLAllCollection");
         namedNodeMapClass = CreateNamedNodeMapClass();
@@ -3633,6 +3641,74 @@ internal sealed partial class DomBindings : IDisposable
         public string SmoothingQuality = "";
         public string Filter = "";
         public double A, B, C, D, E, F;
+    }
+
+    // Per-canvas WebGL state. The live JS context object is cached
+    // here (as CanvasState does for 2d); the backing GL surface lives
+    // behind the bridge under BridgeContextId. The full method table
+    // lands on the context object with B3.
+    private sealed class WebGlState
+    {
+        public required BrowserDocument.Node Node;
+        public required WebGlContextAttributes Attributes;
+        public string BridgeContextId = "";
+        public IntPtr ContextObject;
+        public int Error;
+        public bool FlipY = true;
+        public bool PremultiplyAlpha = true;
+        public uint UnpackColorspace = 0x9244;
+        public int PackAlignment = 4;
+        public int UnpackAlignment = 4;
+        public int UnpackRowLength;
+        public int UnpackImageHeight;
+        public int UnpackSkipPixels;
+        public int UnpackSkipRows;
+        public int UnpackSkipImages;
+        public int PackRowLength;
+        public int PackSkipPixels;
+        public int PackSkipRows;
+        public int MaxVertexAttribs;
+        public int StoreWidth = 300;
+        public int StoreHeight = 150;
+        public bool ContextLost;
+        public bool LossErrorPending;
+        public bool LossPrevented;
+        public bool IsWebGL2;
+        public Dictionary<int, int> ActiveQueries = new();
+        public bool TransformFeedbackActive;
+        public bool TransformFeedbackPaused;
+        public readonly Dictionary<string, IntPtr> Extensions = new(StringComparer.Ordinal);
+        public readonly List<IntPtr> Wrappers = new();
+        public readonly List<WebGlObjectState> Objects = [];
+        public readonly Dictionary<(int Program, string Name), IntPtr> UniformLocations = new();
+        public readonly Dictionary<IntPtr, (int Program, string Name, int Handle)> UniformLocationInfo = new();
+    }
+
+    // One live WebGL object (buffer, framebuffer, renderbuffer,
+    // texture, program, shader). The JS wrapper carries this record
+    // as private data, so label reads are live and delete/is resolve
+    // without a registry lookup. Shaders ride the same record with
+    // IsShader set, since their bridge calls take a type.
+    private sealed class WebGlObjectState
+    {
+        public required WebGlState Owner;
+        public GlObjectKind Kind;
+        public bool IsShader;
+        public int Handle;
+        public bool Deleted;
+        public string Label = "";
+        public IntPtr Wrapper;
+        public bool TexDefined;
+        public int TexWidth;
+        public int TexHeight;
+        public int TexDepth;
+        public int TexFormat;
+        public int TexInternal;
+        public long BufSize;
+        public long Handle64;
+        public int ShaderType;
+        public string? ShaderSource;
+        public string? ManagedCompileError;
     }
 
     private sealed class CanvasStyleHook(CanvasState state, string property)
@@ -7193,6 +7269,14 @@ internal sealed partial class DomBindings : IDisposable
             if (state.ContextObject != IntPtr.Zero) JSValueUnprotect(context, state.ContextObject);
         }
         canvasStates.Clear();
+        foreach (var webGl in webGlStates.Values)
+        {
+            if (webGl.ContextObject != IntPtr.Zero) JSValueUnprotect(context, webGl.ContextObject);
+            foreach (var extension in webGl.Extensions.Values) JSValueUnprotect(context, extension);
+            foreach (var wrapper in webGl.Wrappers) JSValueUnprotect(context, wrapper);
+            if (webGl.BridgeContextId.Length != 0) gl?.DestroyContext(webGl.BridgeContextId);
+        }
+        webGlStates.Clear();
         foreach (var proto in splicedClassPrototypes) JSValueUnprotect(context, proto);
         splicedClassPrototypes.Clear();
         foreach (var obj in wrappers.Values) JSValueUnprotect(context, obj);

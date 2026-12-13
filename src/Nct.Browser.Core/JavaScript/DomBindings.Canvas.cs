@@ -34,7 +34,13 @@ internal sealed partial class DomBindings
         var target = TargetOf(thisObject);
         if (target is null || !string.Equals(target.Node.Name, "canvas", StringComparison.OrdinalIgnoreCase)) return JSValueMakeUndefined(ctx);
         var kind = count >= 1 ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
+        if (string.Equals(kind, "webgl", StringComparison.Ordinal) || string.Equals(kind, "experimental-webgl", StringComparison.Ordinal))
+            return target.Bindings.GetOrCreateWebGlContext(ctx, target.Node, count >= 2 ? ReadArg(arguments, 1) : IntPtr.Zero, ref exception);
+        if (string.Equals(kind, "webgl2", StringComparison.Ordinal) || string.Equals(kind, "experimental-webgl2", StringComparison.Ordinal))
+            return target.Bindings.GetOrCreateWebGlContext(ctx, target.Node, count >= 2 ? ReadArg(arguments, 1) : IntPtr.Zero, ref exception, 3);
         if (!string.Equals(kind, "2d", StringComparison.Ordinal)) return JSValueMakeNull(ctx);
+        // A canvas that already holds a WebGL context cannot provide 2d.
+        if (target.Bindings.webGlStates.ContainsKey(target.Node.Id)) return JSValueMakeNull(ctx);
         var state = target.Bindings.GetOrCreateCanvasState(target.Node);
         if (state is null) return JSValueMakeNull(ctx);
         return state.ContextObject != IntPtr.Zero ? state.ContextObject : state.ContextObject = target.Bindings.BuildCanvasContext(state);

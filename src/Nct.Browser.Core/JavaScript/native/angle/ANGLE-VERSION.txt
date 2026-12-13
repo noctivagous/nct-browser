@@ -1,0 +1,13 @@
+ANGLE 2.1.29448 (git hash 0ffc161d3955) over D3D11.
+Provenance: Playwright WebKit WinCairo bundle (libEGL.pdb path).
+EGL 1.5, vendor "Google Inc. (NVIDIA)". Client APIs: OpenGL_ES.
+ES 2.0 and ES 3.0 pbuffer contexts created and made current on this rig.
+GL_VERSION: OpenGL ES 3.0 (ANGLE 2.1.29448 git hash 0ffc161d3955).
+GL_RENDERER: ANGLE (NVIDIA, NVIDIA GeForce GTX 1070 (0x00001B81)
+  Direct3D11 vs_5_0 ps_5_0, D3D11-32.0.15.6094).
+GLSL: OpenGL ES GLSL ES 3.00 (ANGLE 2.1.29448 git hash 0ffc161d3955).
+EGL extensions: 42. GL extensions: 117. MAX_TEXTURE_SIZE 16384.
+Staged file dates: 2026-11-26 23:48:04 UTC. PE version resources empty;
+identity from embedded strings (ANGLE entry points, "Google Inc.",
+CHROMIUM/ANGLE/OES extension names).
+Vendored: 2026-12-11, byte-identical to the staged pair per SHA-256.

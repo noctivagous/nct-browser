@@ -14,5 +14,7 @@
     <!-- JavaScriptCore + dependency DLLs, when the developer has placed them
          under JavaScript/native (not committed; see its README). -->
     <None Include="JavaScript\native\win-x64\*.dll" TargetPath="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('JavaScript\native\win-x64')" />
+    <!-- Vendored ANGLE, the named WebGL backend (see JavaScript/native/angle/README.md). -->
+    <None Include="JavaScript\native\angle\win-x64\*.dll" TargetPath="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('JavaScript\native\angle\win-x64')" />
   </ItemGroup>
 </Project>

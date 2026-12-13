@@ -32,6 +32,15 @@ build) will not do.
 when present; without them `JavaScriptCoreEngine.IsAvailable` is false
 and the engine throws `NotSupportedException` rather than falling back.
 
+## Vendored ANGLE (WebGL backend, user ruling Q3 (b) 2026-12-10)
+
+ANGLE 2.1.29448 (`win-x64/libEGL.dll` + `win-x64/libGLESv2.dll`) is
+committed under `angle/` as the named WebGL backend component: see
+`angle/README.md` for version, provenance and hashes. The `.csproj`
+copies `angle/win-x64/*.dll` to the output alongside this directory.
+The byte-identical passenger copies here are legacy and not
+authoritative.
+
 A stock WinCairo-family DLL (e.g. Playwright's WebKit r2403 bundle) runs
 classic scripts identically, but has no `NCTJSCSetModuleFetchCallback`
 export: the engine then reports native modules unavailable and module

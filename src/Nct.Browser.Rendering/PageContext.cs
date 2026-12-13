@@ -260,6 +260,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// pilot), drawn through the canvas bridge and painted
     /// through the image lookup; disposed with the context.</summary>
     internal CanvasStore CanvasStore { get; } = new();
+    /// <summary>The page's WebGL backend: the vendored ANGLE pair
+    /// behind IGlBridge, one pbuffer surface per canvas context.
+    /// Created eagerly like the canvas store; loading the DLLs is
+    /// lazy, so pages without WebGL pay nothing. Disposed with the
+    /// context.</summary>
+    internal AngleGlBridge GlBridge { get; } = new();
     internal Dictionary<string, SKImage> Images { get; } = new(StringComparer.Ordinal);
 
     // ---- Blob URLs (FileAPI, page-scoped) ----
@@ -741,6 +747,7 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
         JsEngine?.Dispose();
         JsEngine = null;
         CanvasStore.Dispose();
+        GlBridge.Dispose();
         BrowsingContexts.DiscardChildren();
         FontResolver.UnregisterWebFonts(this);
         lock (ResourceGate)
