@@ -207,15 +207,21 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 
     // ---- F2: the transformed heading's fragments carry the
     // uppercased text; the untransformed control keeps its case.
+    // (Fragment scopes are per text node: the page as a whole
+    // legitimately contains both "THE" and "The".)
     {
         var (viewF2, _) = await Load310("/f2");
         using var _f2 = viewF2;
-        var commId = viewF2.Document!.GetElementById("comm")!.Id;
-        var texts = viewF2.Layout!.Fragments.Where(f => f.Text is not null).Select(f => f.Text!).ToList();
-        Check(texts.Contains("THE") && texts.Contains("COMMUNITY"), "310: text-transform:uppercase reaches the laid-out text (THE COMMUNITY)");
-        Check(!texts.Contains("The"), "310: no verbatim 'The' fragment survives under the transform");
-        Check(texts.Count(t => t == "The") == 1 && texts.Count(t => t == "Community") == 1, "310: the untransformed control keeps its case exactly once");
-        _ = commId;
+        string TextNodeIdOf(string elementId) =>
+            viewF2.Document!.Descendants(viewF2.Document.GetElementById(elementId)!)
+                .First(n => n.Kind == BrowserNodeKind.Text).Id;
+        var headTexts = viewF2.Layout!.Fragments
+            .Where(f => f.SourceNodeId == TextNodeIdOf("comm") && f.Text is not null).Select(f => f.Text!).ToList();
+        var plainTexts = viewF2.Layout!.Fragments
+            .Where(f => f.SourceNodeId == TextNodeIdOf("plain") && f.Text is not null).Select(f => f.Text!).ToList();
+        Check(headTexts.Contains("THE") && headTexts.Contains("COMMUNITY"), "310: text-transform:uppercase reaches the laid-out text (THE COMMUNITY)");
+        Check(!headTexts.Contains("The") && !headTexts.Contains("Community"), "310: no verbatim-case fragment survives inside the transformed heading");
+        Check(plainTexts.Contains("The") && plainTexts.Contains("Community"), "310: the untransformed control keeps its authored case");
     }
 }
 else Console.WriteLine("310: skipped (native engines unavailable)");
