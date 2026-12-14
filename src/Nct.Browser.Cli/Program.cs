@@ -1,9 +1,25 @@
 using Nct.Browser.Core;
 using Nct.Browser.Core.JavaScript;
 using Nct.Browser.Core.Lexbor;
+using Nct.Browser.Core.Resources;
 using Nct.Browser.Core.Text;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
+
+if (args.Length == 2 && args[0] == "importprobe")
+{
+    var bytes = await File.ReadAllBytesAsync(args[1]);
+    var probeUri = new Uri("http://127.0.0.1:18765/standard.html");
+    var fetcher = new ImportProbeFetcher(probeUri, bytes);
+    using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher), fetcher);
+    view.SetViewport(1084, 768);
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    var diagnostics = await view.NavigateAsync(probeUri);
+    using var process = System.Diagnostics.Process.GetCurrentProcess();
+    process.Refresh();
+    Console.WriteLine($"navigation_ms={watch.Elapsed.TotalMilliseconds:F3} bytes={bytes.Length} diagnostics={diagnostics.Count} peak_working_set={process.PeakWorkingSet64} peak_pagefile={process.PeakPagedMemorySize64}");
+    return 0;
+}
 
 if (args.Length == 0 || args[0] == "demo")
 {
@@ -361,3 +377,15 @@ if (args[0] == "fallbackprobe")
 
 Console.WriteLine("usage: Nct.Browser.Cli [demo | fetch <url> | render <file.png> | fetchrender <url> <file.png> | fetchdump <url> | parsefile <file> | jseval <script> | jsdom <file> <script> | runfile <file.html> <file.png> | runpage <url> <file.png> | clickfile <file.html> <x> <y> | fontprobe [family] [size] | fallbackprobe]");
 return 1;
+
+// Measurement transport: one buffered navigation response, all other
+// resources fail. It never contacts the network or starts a server.
+sealed class ImportProbeFetcher(Uri pageUri, byte[] bytes) : IResourceFetcher
+{
+    public Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        uri == pageUri ? Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", bytes)) :
+        Task.FromException<FetchedPage>(new HttpRequestException("Probe resource unavailable: " + uri));
+
+    public Task<FetchedPage> FetchAsync(Uri uri, string method, byte[]? body, string? contentType, CancellationToken cancellationToken = default) =>
+        FetchAsync(uri, cancellationToken);
+}

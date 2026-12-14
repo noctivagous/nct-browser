@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using Nct.Browser.Core.Debug;
 using Nct.Layout.Browser;
 
 namespace Nct.Browser.Core.Lexbor;
@@ -12,7 +13,7 @@ namespace Nct.Browser.Core.Lexbor;
 /// absent the parser reports unavailable and Parse throws NotSupportedException:
 /// the browser never silently falls back to a different parser.
 /// </summary>
-public sealed class LexborHtmlParser : IHtmlByteParser
+public sealed class LexborHtmlParser : IStreamingHtmlParser
 {
     private const string HtmlNamespace = "http://www.w3.org/1999/xhtml";
     private const string SvgNamespace = "http://www.w3.org/2000/svg";
@@ -56,15 +57,42 @@ public sealed class LexborHtmlParser : IHtmlByteParser
         };
     }
 
+    /// <summary>Streaming production import: decode once, feed the
+    /// native chunk session in boundary-preserving segments, and build
+    /// the tree from the end-of-input snapshot. Script boundaries are
+    /// recorded and drained; scripts execute in the post-import pass
+    /// until Unit 3 adds per-boundary execution.</summary>
+    public ParsedHtml ParseStreaming(ReadOnlyMemory<byte> bytes, string? encodingOverride)
+    {
+        var effective = Prepare(bytes, encodingOverride);
+        using var session = new LexborStreamingParser.Session();
+        foreach (var (offset, length) in LexborStreamingParser.SplitSegments(effective))
+        {
+            session.Feed(effective, offset, length);
+            session.ClearRecorded();
+        }
+        session.Finish();
+        return StreamingHtmlImport.ToParsedHtml(session.Snapshot(), session.CompatMode());
+    }
+
     public ParsedHtml Parse(ReadOnlyMemory<byte> bytes, string? encodingOverride)
     {
         if (!IsAvailable)
             throw new NotSupportedException("The Lexbor native library (nctlexbor.dll) is not present in this build. Build it with src/Nct.Browser.Core/Lexbor/native/build-native.ps1.");
+        var probeStart = ImportProbe.Enabled ? ImportProbe.Capture() : default;
         var effective = Prepare(bytes, encodingOverride);
+        var prepared = ImportProbe.Enabled ? ImportProbe.Capture() : default;
         var builder = new Builder();
         EventCallback onEvent = builder.OnEvent;
         AttrCallback onAttr = builder.OnAttr;
         int rc = nct_parse_html(effective, (UIntPtr)effective.Length, onEvent, onAttr, IntPtr.Zero);
+        if (ImportProbe.Enabled && builder.FirstEvent is { } first)
+        {
+            var end = ImportProbe.Capture();
+            ImportProbe.Write("prepare", probeStart, prepared);
+            ImportProbe.Write("native-parse-and-first-callback", prepared, first);
+            ImportProbe.Write("native-walk-and-managed-parsed-tree", first, end);
+        }
         GC.KeepAlive(onEvent);
         GC.KeepAlive(onAttr);
         return rc switch
@@ -83,7 +111,7 @@ public sealed class LexborHtmlParser : IHtmlByteParser
     /// (e.g. an HTTP charset) is honored by transcoding to UTF-8 without a BOM;
     /// lexbor then sniffs the document's own meta, which for pages that carry both
     /// agrees with the header. Unknown encoding names fall back to the raw bytes.</summary>
-    private static byte[] Prepare(ReadOnlyMemory<byte> bytes, string? encodingOverride)
+    internal static byte[] Prepare(ReadOnlyMemory<byte> bytes, string? encodingOverride)
     {
         var span = bytes.Span;
         if (string.IsNullOrWhiteSpace(encodingOverride))
@@ -106,6 +134,7 @@ public sealed class LexborHtmlParser : IHtmlByteParser
     /// Attribute events always belong to the most recent element event.</summary>
     private sealed class Builder
     {
+        public ImportProbe.Sample? FirstEvent;
         private sealed class Pending(ImportedHtmlKind kind, string? name, string? ns)
         {
             public ImportedHtmlKind Kind = kind;
@@ -122,6 +151,7 @@ public sealed class LexborHtmlParser : IHtmlByteParser
 
         public int OnEvent(IntPtr ctx, int kind, IntPtr name, int ns, IntPtr text)
         {
+            if (ImportProbe.Enabled && FirstEvent is null) FirstEvent = ImportProbe.Capture();
             try
             {
                 switch (kind)
