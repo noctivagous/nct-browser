@@ -6579,6 +6579,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return GetOrCreateControlState(context, child, node, kind, nodeId);
         }
 
+        /// <summary>State for a script write: a boundary script runs
+        /// before any layout, so the control may have no state yet.
+        /// When the key names a plain top-level node that classifies
+        /// as a control, create its state on demand (initialized from
+        /// the synced mirror exactly as layout would); otherwise keep
+        /// the silent drop. Reads keep their attribute fallback.</summary>
+        private ControlState? StateForWriting(string nodeId)
+        {
+            if (StateFor(nodeId) is { } state) return state;
+            if (nodeId.IndexOf('\0') >= 0) return null;
+            if (context.Document is not { } document) return null;
+            var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
+            if (node is null || BoxGeneration.ClassifyControlNode(node) is not { } kind) return null;
+            return GetOrCreateControlState(context, document, node, kind, nodeId);
+        }
+
         public string? GetControlValue(string nodeId)
         {
             if (StateFor(nodeId) is not { } state) return null;
@@ -6594,7 +6610,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public void SetControlValue(string nodeId, string value)
         {
-            if (StateFor(nodeId) is not { } state) return;
+            if (StateForWriting(nodeId) is not { } state) return;
             if (state.Kind == ControlKind.Select && context.Document is { } document
                 && document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) is { } select)
             {
@@ -6629,7 +6645,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public void SetControlChecked(string nodeId, bool value)
         {
-            if (StateFor(nodeId) is not { } state) return;
+            if (StateForWriting(nodeId) is not { } state) return;
             if (state.Kind == ControlKind.Radio && value) CheckRadio(context, state);
             else state.Checked = value;
         }
@@ -6639,7 +6655,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public void SetControlSelectedIndex(string nodeId, int index)
         {
-            if (StateFor(nodeId) is { } state && state.Kind == ControlKind.Select)
+            if (StateForWriting(nodeId) is { } state && state.Kind == ControlKind.Select)
                 state.SelectedIndex = index;
         }
 
