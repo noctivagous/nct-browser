@@ -1145,6 +1145,29 @@ internal sealed partial class DomBindings
         return found is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(found);
     }
 
+    private static IntPtr CallDocumentWrite(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+        => CallDocumentWriteImpl(ctx, thisObject, count, arguments, out exception, newline: false);
+
+    private static IntPtr CallDocumentWriteln(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+        => CallDocumentWriteImpl(ctx, thisObject, count, arguments, out exception, newline: true);
+
+    /// <summary>document.write/writeln: concatenates the arguments
+    /// and hands the markup to the parser-insertion bridge. Without
+    /// a bridge the call is ignored; bridge failures surface as
+    /// script diagnostics through Guard, never as native-crossing
+    /// exceptions.</summary>
+    private static IntPtr CallDocumentWriteImpl(IntPtr ctx, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception, bool newline)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || target.Bindings.parserInsertion is not { } bridge) return JSValueMakeUndefined(ctx);
+        var builder = new StringBuilder();
+        for (var i = 0; i < (int)count; i++) builder.Append(ToManagedString(ctx, ReadArg(arguments, i)));
+        if (newline) builder.Append('\n');
+        Guard(ctx, ref exception, () => bridge.Write(builder.ToString()));
+        return JSValueMakeUndefined(ctx);
+    }
+
     private static IntPtr CallCreateElement(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;

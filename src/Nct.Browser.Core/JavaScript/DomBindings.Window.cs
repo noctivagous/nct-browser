@@ -1675,7 +1675,9 @@ internal sealed partial class DomBindings
             ("prepend", CallPrepend, 0),
             ("replaceChildren", CallReplaceChildren, 0),
             ("elementFromPoint", CallElementFromPoint, 2),
-            ("elementsFromPoint", CallElementsFromPoint, 2));
+            ("elementsFromPoint", CallElementsFromPoint, 2),
+            ("write", CallDocumentWrite, 1),
+            ("writeln", CallDocumentWriteln, 1));
         // DocumentFragment: the ParentNode surface, reached by
         // shadow roots through the spliced shadow chain.
         DefineRegisteredAccessors(documentFragmentPrototype, ReceiverBrand.Fragment,

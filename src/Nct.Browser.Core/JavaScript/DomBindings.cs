@@ -1334,9 +1334,10 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr webglObjectClass;
     private readonly Dictionary<string, WebGlState> webGlStates = new(StringComparer.Ordinal);
     private readonly IGlBridge? gl;
+    private readonly IParserInsertionBridge? parserInsertion;
     private bool disposed;
 
-    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null, CacheStore? cacheStore = null, string? cacheOrigin = null, IPageNetworkBridge? cacheNetwork = null, IGlBridge? gl = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null, CacheStore? cacheStore = null, string? cacheOrigin = null, IPageNetworkBridge? cacheNetwork = null, IGlBridge? gl = null, IParserInsertionBridge? parserInsertion = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -1363,6 +1364,7 @@ internal sealed partial class DomBindings : IDisposable
         this.cacheOrigin = cacheOrigin;
         this.cacheNetwork = cacheNetwork;
         this.gl = gl;
+        this.parserInsertion = parserInsertion;
         lock (microtaskGate) microtaskBindings[context] = new WeakReference<DomBindings>(this);
         TraceRej("bindings constructed and registered");
         TraceMt("registered");
