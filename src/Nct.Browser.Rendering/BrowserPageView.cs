@@ -5,6 +5,7 @@ using Nct.Browser.Core;
 using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Bidi;
 using Nct.Browser.Core.JavaScript;
+using Nct.Browser.Core.Lexbor;
 using Nct.Browser.Core.Scheduling;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -306,17 +307,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public int AuthorSheetCount => current?.AuthorSheets.Count ?? 0;
 
     /// <summary>The animated computed value of a kebab-case property
-    /// for the element in the current snapshot (cascade plus the
-    /// animation/transition overlay), or null when unknown. Backs
+    /// for the element in the given context's snapshot (cascade plus
+    /// the animation/transition overlay), or null when unknown. Backs
     /// getComputedStyle(); Checks read it through the same path.</summary>
     internal string? GetAnimatedProperty(string nodeId, string property)
+        => current is { } c ? GetAnimatedPropertyFor(c, nodeId, property) : null;
+
+    internal string? GetAnimatedPropertyFor(PageContext context, string nodeId, string property)
     {
-        if (current?.Styles is not { } styles) return null;
+        if (context.Styles is not { } styles) return null;
         var key = property.Trim().ToLowerInvariant();
         if (styles.TryGetValue(nodeId, out var style) && style.Get(key) is { } value) return value;
         // The overlay cache covers sampled records between style
         // passes; the snapshot above covers everything laid out.
-        return current.Animations.GetAnimatedValue(nodeId, key);
+        return context.Animations.GetAnimatedValue(nodeId, key);
     }
 
     /// <summary>Running animations for script and Checks: the
@@ -419,6 +423,158 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.JsEngine?.SyncRoot is { } sync) { lock (sync) Publish(true); }
         else Publish(false);
         return context.Provisional is not null;
+    }
+
+    // Stage 4 Step 3 Unit 3: prefix publication for the importing
+    // context of a streaming navigation. Same path as the
+    // Checks-callable provisional above, but the importing context is
+    // never current mid-import, so it takes the context explicitly.
+    // The revision tuple (generation, frontier, document, style)
+    // still labels the result FrontierLayoutComplete, never final.
+    public bool PublishFrontierPrefixForChecks(PageContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        if (context.Document is null) return false;
+        lock (context.LayoutGate)
+        {
+            var viewport = RequestedViewport();
+            RelayoutCore(context, viewport.Width, viewport.Height, ungated: false, prefixOnly: true, importing: true);
+        }
+        return context.Provisional is not null;
+    }
+
+    /// <summary>Stage 4 Step 4: fences a boundary script's geometry
+    /// read to a full layout of its frontier tree, cached apart
+    /// from Layout. Skips the work when the cached tuple already
+    /// describes the current tree and revisions.</summary>
+    internal void EnsureFrontierLayout(PageContext context)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        if (context.Document is null) return;
+        lock (context.LayoutGate)
+        {
+            if (context.Layout is not null) return;
+            var viewport = RequestedViewport();
+            var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
+                context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null,
+                LiveCheckedIdsOf(context, context.Document));
+            if (context.Frontier is { } cached
+                && cached.LayoutEpoch == context.Document.LayoutEpoch
+                && cached.StyleRevision == context.StyleRevision && cached.ImageRevision == context.ImageRevision
+                && cached.FrameRevision == context.FrameRevision && cached.AnimationRevision == context.AnimationRevision
+                && cached.Interaction == interaction
+                && Math.Abs(cached.ViewportWidth - viewport.Width) < 0.5 && Math.Abs(cached.ViewportHeight - viewport.Height) < 0.5)
+                return;
+            RelayoutCore(context, viewport.Width, viewport.Height, ungated: false, prefixOnly: false, importing: true, storeFrontier: true);
+        }
+    }
+
+    /// <summary>Stage 4 Step 3 Unit 3: the streaming import's record,
+    /// for Checks. Empty on the one-shot path.</summary>
+    public IReadOnlyList<long> LastStreamingPresentationsForChecks { get; private set; } = [];
+    public bool LastStreamingInvalidatedForChecks { get; private set; }
+    public long LastStreamingFirstPresentationMsForChecks { get; private set; } = -1;
+    public long LastStreamingImportEndMsForChecks { get; private set; } = -1;
+    public long LastStreamingFeedUsForChecks { get; private set; }
+    public long LastStreamingSyncUsForChecks { get; private set; }
+    public long LastStreamingScriptUsForChecks { get; private set; }
+    public int LastStreamingBoundariesForChecks { get; private set; }
+
+    /// <summary>Stage 4 Step 4: the host side of document.write and
+    /// writeln during a streaming import. Routes to the active
+    /// import driver when one owns the context; otherwise records
+    /// a host diagnostic and ignores the write (there is no
+    /// implicit document.open in this subset).</summary>
+    internal sealed class ParserInsertionBridge(BrowserPageView view, PageContext context) : Nct.Browser.Core.JavaScript.IParserInsertionBridge
+    {
+        public void Write(string html) => view.WriteAtInsertionPoint(context, html);
+    }
+
+    StreamingPrefixDriver? activeDriver;
+    PageContext? activeDriverContext;
+
+    /// <summary>Stage 4 Step 4: creates the script pass for a
+    /// streaming import, ensuring the engine against the importing
+    /// mirror document. The caller runs boundaries through the pass
+    /// during the import and finishes it after EOF.</summary>
+    internal ScriptPass CreateImportScriptPass(PageContext context, CancellationToken token)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        var engine = EnsureEngine(context, context.Document ?? throw new InvalidOperationException("No importing document."));
+        return new ScriptPass(this, context, engine, token, midImport: true);
+    }
+
+    internal void TrackImportDriver(PageContext context, StreamingPrefixDriver? driver)
+    {
+        lock (importDriverGate)
+        {
+            if (driver is not null) { activeDriver = driver; activeDriverContext = context; }
+            else if (ReferenceEquals(activeDriverContext, context)) { activeDriver = null; activeDriverContext = null; }
+        }
+    }
+
+    readonly object importDriverGate = new();
+
+    void WriteAtInsertionPoint(PageContext context, string html)
+    {
+        StreamingPrefixDriver? driver;
+        lock (importDriverGate)
+            driver = ReferenceEquals(activeDriverContext, context) && context is { IsDisposed: false } ? activeDriver : null;
+        if (driver is null)
+        {
+            BrowserDebugLog.Log("script", $"document.write outside an active import ignored (gen={context.Generation})");
+            return;
+        }
+        driver.Write(html);
+    }
+
+    /// <summary>Stage 4 Step 3 Unit 3: paint an importing context's
+    /// provisional prefix, for Checks. Mirrors the current-page
+    /// provisional paint without the currency check; returns false
+    /// when no provisional is present or it went stale.</summary>
+    public bool PaintImportingPrefixForChecks(PageContext context, SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(canvas);
+        if (context.Document is not { } document || context.Provisional is not { } prefix) return false;
+        using var lease = context.AcquirePaintLease();
+        if (lease is null) return false;
+        if (!Monitor.TryEnter(context.LayoutGate, 0)) return false;
+        try
+        {
+            if (!ReferenceEquals(context.Provisional, prefix)) return false;
+            var viewport = RequestedViewport();
+            var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
+                context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null,
+                LiveCheckedIdsOf(context, document));
+            if (document.LayoutEpoch != prefix.LayoutEpoch
+                || context.StyleRevision != prefix.StyleRevision || context.ImageRevision != prefix.ImageRevision
+                || context.FrameRevision != prefix.FrameRevision || context.AnimationRevision != prefix.AnimationRevision
+                || interaction != prefix.Interaction || Math.Abs(viewportWidth - prefix.ViewportWidth) >= 0.5
+                || Math.Abs(viewport.Height - prefix.ViewportHeight) >= 0.5)
+            {
+                context.DiscardProvisional(prefix);
+                BrowserDebugLog.Log("layout", $"prefix discarded gen={context.Generation} reason=stale");
+                return false;
+            }
+            if (visibleRect is { } rect && (rect.Bottom <= 0 || rect.Top >= prefix.StopY)) return false;
+            if (!OverflowClip.OnlyEmptyRules(document, prefix.Boxes, prefix.Styles))
+            {
+                context.DiscardProvisional(prefix);
+                BrowserDebugLog.Log("layout", $"prefix discarded gen={context.Generation} reason=overflow-proof");
+                return false;
+            }
+            if (!FragmentPainter.PaintProvisional(canvas, context, prefix, ImageLookupFor(context),
+                PageBackgroundFor(context, prefix.Styles), context.SvgRoots, document, nodeId => ControlPaintOf(context, nodeId),
+                visibleRect, FragmentPainter.ComputeShadowNodes(prefix.Styles), ImageLookupFor(context)))
+            {
+                context.DiscardProvisional(prefix);
+                return false;
+            }
+            prefix.Painted.TrySetResult(true);
+            return true;
+        }
+        finally { Monitor.Exit(context.LayoutGate); }
     }
 
     /// <summary>One coherent layout-capture generation for headless
@@ -629,8 +785,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// hop before any request is sent, the navigation fails, and the
     /// current page stays. User-initiated navigation (NavigateAsync)
     /// keeps the plain transport and its exemption by design.</summary>
-    internal Task<IReadOnlyList<string>> NavigateScriptInitiatedAsync(PageContext fromContext, Uri target)
-        => NavigateCoreAsync(target, token => FetchScriptNavigationAsync(fromContext, target, token));
+    internal async Task<IReadOnlyList<string>> NavigateScriptInitiatedAsync(PageContext fromContext, Uri target)
+    {
+        // The checked fetch (policy + address gate) runs BEFORE the
+        // new generation begins: a denied target fails without
+        // superseding the page that is still importing (section 66:
+        // a boundary script's denied navigation must leave the
+        // importing page to publish). An allowed target supersedes
+        // on entry to the core as before, aborting the old parse.
+        FetchedPage prefetched;
+        try { prefetched = await FetchScriptNavigationAsync(fromContext, target, fromContext.Token).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            // Denied before any generation began: record it the way
+            // a failed navigation would (section 93b polls it),
+            // under the pipeline's own latest-generation guard.
+            if (IsLatest(fromContext)) LastNavigationError = ex.Message;
+            throw;
+        }
+        return await NavigateCoreAsync(target, _ => Task.FromResult(prefetched)).ConfigureAwait(false);
+    }
 
     private async Task<FetchedPage> FetchScriptNavigationAsync(PageContext fromContext, Uri target, CancellationToken cancellationToken)
     {
@@ -866,6 +1040,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// caller: a plain GET for NavigateAsync, a method+body fetch for
     /// form submission. Everything else — generation gating, parsing,
     /// collection, publishing — is the one path.</summary>
+    /// <summary>Stage 4 Step 3 Unit 2: the production import path is the
+    /// streaming chunk session; the probe keeps the one-shot path so its
+    /// scoping measurements stay comparable, and NCT_ONE_SHOT_IMPORT=1
+    /// forces the legacy path for diagnosis.</summary>
+    private static HtmlImportResult ImportPage(IHtmlByteParser parser, ReadOnlyMemory<byte> bytes, string? charset)
+    {
+        return StreamingHtmlImport.Parse(parser, bytes, charset);
+    }
+
     private async Task<IReadOnlyList<string>> NavigateCoreAsync(Uri uri, Func<CancellationToken, Task<FetchedPage>> fetch, CancellationToken cancellationToken = default)
     {
         var context = BeginContext(uri);
@@ -881,7 +1064,54 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Timing.ResponseEndMs = context.Clock.ElapsedMilliseconds;
             Stage(context, "parse-start");
             context.Timing.DomLoadingMs = context.Clock.ElapsedMilliseconds;
-            var result = new BrowserDocumentSlot().Load(session.Parser, page.Bytes, page.CharacterSet);
+            var measuredParser = ImportProbe.Enabled ? new ImportProbe.TimedParser(session.Parser) : null;
+            var importStart = ImportProbe.Enabled ? ImportProbe.Capture() : default;
+            HtmlImportResult result;
+            ScriptPass? importPass = null;
+            bool importAborted = false;
+            // The document's URL is known (the fetch landed) before
+            // parsing begins, per HTML; boundary scripts resolve
+            // subresources and observe document.URL against it.
+            // (Streaming imports used to see a null base URI here,
+            // so every external boundary script was skipped.)
+            context.Uri = page.FinalUri;
+            if (StreamingPrefixDriver.CanRun(session.Parser))
+            {
+                var driver = new StreamingPrefixDriver(this);
+                TrackImportDriver(context, driver);
+                StreamingPrefixDriver.Result streamed;
+                try { streamed = await driver.ImportAsync(context, page.Bytes, page.CharacterSet, page.FinalUri, allowPrefix: true, linked.Token); }
+                finally { TrackImportDriver(context, null); }
+                result = streamed.Import;
+                LastStreamingPresentationsForChecks = streamed.PresentedFrontiers;
+                LastStreamingInvalidatedForChecks = streamed.Invalidated;
+                LastStreamingFirstPresentationMsForChecks = streamed.FirstPresentationMs;
+                LastStreamingImportEndMsForChecks = streamed.ImportEndMs;
+                LastStreamingFeedUsForChecks = streamed.FeedUs;
+                LastStreamingSyncUsForChecks = streamed.SyncUs;
+                LastStreamingScriptUsForChecks = streamed.ScriptUs;
+                LastStreamingBoundariesForChecks = streamed.Boundaries;
+                importPass = driver.CompletedPass;
+                importAborted = driver.AbortedImport;
+            }
+            else
+            {
+                result = ImportPage((IHtmlByteParser?)measuredParser ?? session.Parser, page.Bytes, page.CharacterSet);
+                LastStreamingPresentationsForChecks = [];
+                LastStreamingInvalidatedForChecks = false;
+                LastStreamingFirstPresentationMsForChecks = -1;
+                LastStreamingImportEndMsForChecks = -1;
+                LastStreamingFeedUsForChecks = 0;
+                LastStreamingSyncUsForChecks = 0;
+                LastStreamingScriptUsForChecks = 0;
+                LastStreamingBoundariesForChecks = 0;
+            }
+            var importEnd = ImportProbe.Enabled ? ImportProbe.Capture() : default;
+            if (measuredParser is not null)
+            {
+                ImportProbe.Write("slot-load-total", importStart, importEnd);
+                ImportProbe.Write("dom-construction-and-slot", measuredParser.End, importEnd);
+            }
             context.Document = result.Document;
             context.SourceByteLength = page.Bytes.Length;
             context.Uri = page.FinalUri;
@@ -890,7 +1120,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             BrowserDebugLog.Log("nav", $"loaded {page.FinalUri} status={page.StatusCode} bytes={page.Bytes.Length} charset={page.CharacterSet ?? "-"} diagnostics={result.Diagnostics.Count}");
             foreach (var diagnostic in result.Diagnostics) BrowserDebugLog.Log("import", diagnostic);
             Stage(context, "styles-start");
+            var collectStart = ImportProbe.Enabled ? ImportProbe.Capture() : default;
+            if (ImportProbe.Enabled) ImportProbe.Write("post-import-bookkeeping", importEnd, collectStart);
             await CollectAuthorStylesAsync(context, page.FinalUri, linked.Token, includeFonts: false);
+            var collectEnd = ImportProbe.Enabled ? ImportProbe.Capture() : default;
+            if (ImportProbe.Enabled) ImportProbe.Write("author-style-collection", collectStart, collectEnd);
             ThrowIfSuperseded(context);
             Stage(context, "styles");
             CollectSvgRoots(context);
@@ -900,7 +1134,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // in the background and update the published page as
             // they land; a failure before this point leaves the
             // previous page displayed, as before.
+            var publishStart = ImportProbe.Enabled ? ImportProbe.Capture() : default;
             Publish(context);
+            if (ImportProbe.Enabled)
+            {
+                var published = ImportProbe.Capture();
+                ImportProbe.Write("svg-and-prepublish-bookkeeping", collectEnd, publishStart);
+                ImportProbe.Write("publish", publishStart, published);
+            }
             Stage(context, "images-start");
             StartImageCollection(context, page.FinalUri);
             StartFontCollection(context);
@@ -910,9 +1151,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // so EVERY navigation (shell, form submission, location)
             // executes them exactly once in the page's own context.
             // Script failures are diagnostics, never navigation failures.
+            // Streaming imports already ran parser-blocking scripts at
+            // their frontier; the finish runs the checkpoint, the
+            // deferred queue and the lifecycle, or the legacy walk
+            // when no boundary was recorded.
             Stage(context, "scripts-start");
-            try { await RunScriptsAsync(context.Token); }
-            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); BrowserDebugLog.Log("script", $"script failure detail: {ex}"); }
+            await FinishStreamingImportAsync(importPass, importAborted, context, context.Token);
             SettleOwnership(context);
             Stage(context, "scripts");
             context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
@@ -949,7 +1193,40 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Timing.FetchStartMs = context.Clock.ElapsedMilliseconds;
             context.Timing.ResponseEndMs = context.Clock.ElapsedMilliseconds;
             context.Timing.DomLoadingMs = context.Clock.ElapsedMilliseconds;
-            var result = new BrowserDocumentSlot().Load(session.Parser, bytes, encodingOverride);
+            HtmlImportResult result;
+            ScriptPass? importPass = null;
+            bool importAborted = false;
+            if (StreamingPrefixDriver.CanRun(session.Parser))
+            {
+                var driver = new StreamingPrefixDriver(this);
+                TrackImportDriver(context, driver);
+                StreamingPrefixDriver.Result streamed;
+                try { streamed = await driver.ImportAsync(context, bytes, encodingOverride, null, allowPrefix: true, context.Token); }
+                finally { TrackImportDriver(context, null); }
+                result = streamed.Import;
+                LastStreamingPresentationsForChecks = streamed.PresentedFrontiers;
+                LastStreamingInvalidatedForChecks = streamed.Invalidated;
+                LastStreamingFirstPresentationMsForChecks = streamed.FirstPresentationMs;
+                LastStreamingImportEndMsForChecks = streamed.ImportEndMs;
+                LastStreamingFeedUsForChecks = streamed.FeedUs;
+                LastStreamingSyncUsForChecks = streamed.SyncUs;
+                LastStreamingScriptUsForChecks = streamed.ScriptUs;
+                LastStreamingBoundariesForChecks = streamed.Boundaries;
+                importPass = driver.CompletedPass;
+                importAborted = driver.AbortedImport;
+            }
+            else
+            {
+                result = ImportPage(session.Parser, bytes, encodingOverride);
+                LastStreamingPresentationsForChecks = [];
+                LastStreamingInvalidatedForChecks = false;
+                LastStreamingFirstPresentationMsForChecks = -1;
+                LastStreamingImportEndMsForChecks = -1;
+                LastStreamingFeedUsForChecks = 0;
+                LastStreamingSyncUsForChecks = 0;
+                LastStreamingScriptUsForChecks = 0;
+                LastStreamingBoundariesForChecks = 0;
+            }
             context.Document = result.Document;
             context.SourceByteLength = bytes.Length;
             Stage(context, "parse");
@@ -968,9 +1245,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // so EVERY navigation (shell, form submission, location)
             // executes them exactly once in the page's own context.
             // Script failures are diagnostics, never navigation failures.
+            // Streaming imports already ran parser-blocking scripts at
+            // their frontier; the finish runs the checkpoint, the
+            // deferred queue and the lifecycle, or the legacy walk
+            // when no boundary was recorded.
             Stage(context, "scripts-start");
-            try { await RunScriptsAsync(context.Token); }
-            catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); BrowserDebugLog.Log("script", $"script failure detail: {ex}"); }
+            await FinishStreamingImportAsync(importPass, importAborted, context, context.Token);
             SettleOwnership(context);
             Stage(context, "scripts");
             context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
@@ -1433,7 +1713,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     // (process the iframe attributes, steps 1-2).
                     if (srcdoc is not null)
                     {
-                        var child = new BrowserDocumentSlot().Load(session.Parser, Encoding.UTF8.GetBytes(srcdoc), "utf-8");
+                        var child = ImportPage(session.Parser, Encoding.UTF8.GetBytes(srcdoc), "utf-8");
                         var srcdocSheets = await CollectChildSheetsAsync(context, child.Document, baseUri);
                         if (context.Token.IsCancellationRequested) return;
                         context.BrowsingContexts.StoreChild(nodeId, baseUri, child.Document, srcdocSheets);
@@ -1456,7 +1736,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                                 throw new UnauthorizedAccessException("Cross-origin iframe redirects are outside the same-origin pilot.");
                         }, context.Token, cookieInitiator: context.Uri, cookieKind: CookieJar.RequestKind.Subresource);
                     }
-                    var srcChild = new BrowserDocumentSlot().Load(session.Parser, fetched.Bytes, fetched.CharacterSet);
+                    var srcChild = ImportPage(session.Parser, fetched.Bytes, fetched.CharacterSet);
                     var sheets = await CollectChildSheetsAsync(context, srcChild.Document, fetched.FinalUri);
                     if (context.Token.IsCancellationRequested) return;
                     context.BrowsingContexts.StoreChild(nodeId, fetched.FinalUri, srcChild.Document, sheets);
@@ -2958,18 +3238,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // imported sheet's key extends its importer's with the
         // import's position, so the same URL imported from two
         // places is two occurrences.
+        // The sheet's own base is its final URI, or the document
+        // base for an inline style (documentBase): the @font-face
+        // identity (section 199) and relative-URL resolution must
+        // match the frontier and dynamic parses of the same
+        // element, or one rule seeds twice (section 119).
+        var sheetBase = sheetUri ?? documentBase;
         var probe = under is null
-            ? CssStylesheetParser.Parse(cssText, sheetUri, null, sheetKey)
-            : CssStylesheetParser.ParseImported(cssText, sheetUri, under, null, sheetKey);
+            ? CssStylesheetParser.Parse(cssText, sheetBase, null, sheetKey)
+            : CssStylesheetParser.ParseImported(cssText, sheetBase, under, null, sheetKey);
         if (probe.Imports.Count == 0) return probe;
         var expanded = new List<CssStylesheet?>();
         for (var importIndex = 0; importIndex < probe.Imports.Count; importIndex++)
-            expanded.Add(await ExpandImportAsync(context, probe.Imports[importIndex], sheetUri ?? documentBase, chain, importedSegments, sheetKey + "/" + importIndex, cancellationToken));
+            expanded.Add(await ExpandImportAsync(context, probe.Imports[importIndex], sheetBase, chain, importedSegments, sheetKey + "/" + importIndex, cancellationToken));
         var queue = new Queue<CssStylesheet?>(expanded);
         CssStylesheet? Next(CssImportRule _) => queue.Count > 0 ? queue.Dequeue() : null;
         return under is null
-            ? CssStylesheetParser.Parse(cssText, sheetUri, Next, sheetKey)
-            : CssStylesheetParser.ParseImported(cssText, sheetUri, under, Next, sheetKey);
+            ? CssStylesheetParser.Parse(cssText, sheetBase, Next, sheetKey)
+            : CssStylesheetParser.ParseImported(cssText, sheetBase, under, Next, sheetKey);
     }
 
     /// <summary>Fetches and expands one @import: the URL
@@ -3096,7 +3382,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         async Task<(CssStylesheet?, string?, string?, string?, List<(string Text, CssImportRule? Context)>)> SlotFromResourceAsync(Task<PageContext.SheetResource> resourceTask, string href, Uri? target)
         {
-            var resource = await resourceTask;
+            // A shared sheet task can fault outright (a dynamic fetch
+            // started mid-import for the same element faults the
+            // task the collection later awaits): like a transport
+            // error, that settles the element with an error, never
+            // the navigation. The apply loop below turns the error
+            // into the element's error event and a diagnostic.
+            PageContext.SheetResource resource;
+            try { resource = await resourceTask; }
+            catch (Exception ex) { return (null, $"stylesheet fetch failed ({href}): {ex.Message}", null, null, []); }
             if (resource.TransportError is { } transportError) return (null, $"stylesheet fetch failed ({href}): {transportError}", null, null, []);
             if (!resource.Parsed)
             {
@@ -3295,7 +3589,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     // and diagnoses it unresolved. A collected <style> does
     // expand its imports, during the collection.
 
-    private static PageContext.DynamicSheetState GetOrCreateDynamicSheetState(PageContext context, string nodeId)
+    internal static PageContext.DynamicSheetState GetOrCreateDynamicSheetState(PageContext context, string nodeId)
     {
         if (!context.DynamicSheets.TryGetValue(nodeId, out var state))
             context.DynamicSheets[nodeId] = state = new PageContext.DynamicSheetState();
@@ -3427,7 +3721,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var text = TextOf(node);
             if (state is not null && state.AppliedKey == text && context.AuthorSheetOrigins.Contains(nodeId)) return;
-            InsertDynamicSheet(context, document, node, CssStylesheetParser.Parse(text, null, null, node.Id), text);
+            // The inline sheet's base is the document base, matching
+            // the collection and frontier parses (section 119).
+            InsertDynamicSheet(context, document, node, CssStylesheetParser.Parse(text, context.Uri, null, node.Id), text);
             GetOrCreateDynamicSheetState(context, nodeId).AppliedKey = text;
             return;
         }
@@ -3574,7 +3870,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// later collection rebuild finds the same order and a
     /// dynamic sheet is never simply appended after the
     /// pass-collected ones.</summary>
-    private void InsertDynamicSheet(PageContext context, BrowserDocument document, BrowserDocument.Node node, CssStylesheet sheet, string cssText, List<(string Text, CssImportRule? Context)>? segments = null)
+    internal void InsertDynamicSheet(PageContext context, BrowserDocument document, BrowserDocument.Node node, CssStylesheet sheet, string cssText, List<(string Text, CssImportRule? Context)>? segments = null)
     {
         var existing = context.AuthorSheetOrigins.IndexOf(node.Id);
         if (existing >= 0)
@@ -3939,23 +4235,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (string.Equals(type, "module", StringComparison.OrdinalIgnoreCase)) { isModule = true; return false; }
         return type.ToLowerInvariant() is "text/javascript" or "application/javascript" or "text/ecmascript" or "application/ecmascript" or "text/jscript";
     }
-    public async Task<IReadOnlyList<string>> RunScriptsAsync(CancellationToken cancellationToken = default)
+
+    // Stage 4 Step 4: the pre-script layout checkpoint as a method so
+    // both the one-shot walk and the streaming finish run it. Timed
+    // separately from script execution; fires the provisional for a
+    // live paint before the complete pass.
+    async Task RunPreScriptCheckpointAsync(PageContext context, CancellationToken ct)
     {
-        var diagnostics = new List<string>();
-        var context = current;
-        if (context?.Document is not { } document) return diagnostics;
-        if (context.ScriptsRun) return ScriptDiagnostics;
-        context.ScriptsRun = true;
-        // A published page holds a layout snapshot even when no
-        // script will ever read one: for a scriptless page the
-        // paint path used to be the only layout trigger, so a
-        // window that never presented (an unattended session, a
-        // debug-driven run) left the page unlaid-out indefinitely —
-        // the mechanism behind the follow-on programme's 0/25
-        // suite run. The guarantee is unconditional and sits ahead
-        // of the script machinery (and of the JSC-availability
-        // branch: a scriptless page on a JSC-less build deserves
-        // its layout too).
         if (ReferenceEquals(current, context))
         {
             // The pre-script layout checkpoint, timed separately
@@ -3986,8 +4272,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (context.Provisional is { } prefix && ReferenceEquals(current, context))
                 {
                     ContentChanged?.Invoke();
-                    await Task.WhenAny(prefix.Painted.Task, Task.Delay(250, cancellationToken)).ConfigureAwait(false);
-                    cancellationToken.ThrowIfCancellationRequested();
+                    await Task.WhenAny(prefix.Painted.Task, Task.Delay(250, ct)).ConfigureAwait(false);
+                    ct.ThrowIfCancellationRequested();
                 }
             }
             // A reported viewport is recorded before its layout starts;
@@ -4003,7 +4289,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     {
                         context.Token.ThrowIfCancellationRequested();
                         var viewport = RequestedViewport();
-                        RelayoutCore(context, viewport.Width, viewport.Height, ungated: !engineGateHeld);
+                        // A snapshot, not a frame: callbacks a
+                        // boundary script registered wait for a real
+                        // frame (section 245).
+                        RelayoutCore(context, viewport.Width, viewport.Height, ungated: !engineGateHeld, pulseFrame: false);
                         if (RequestedViewport() == viewport) break;
                     }
                 }
@@ -4015,6 +4304,26 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             else CheckpointUnderLayoutGate(false);
             BrowserDebugLog.Log("script", $"pre-script layout checkpoint: {checkpointWatch.ElapsedMilliseconds}ms (gen={context.Generation})");
         }
+    }
+
+    public async Task<IReadOnlyList<string>> RunScriptsAsync(CancellationToken cancellationToken = default)
+    {
+        var diagnostics = new List<string>();
+        var context = current;
+        if (context?.Document is not { } document) return diagnostics;
+        if (context.ScriptsRun) return ScriptDiagnostics;
+        context.ScriptsRun = true;
+        // A published page holds a layout snapshot even when no
+        // script will ever read one: for a scriptless page the
+        // paint path used to be the only layout trigger, so a
+        // window that never presented (an unattended session, a
+        // debug-driven run) left the page unlaid-out indefinitely —
+        // the mechanism behind the follow-on programme's 0/25
+        // suite run. The guarantee is unconditional and sits ahead
+        // of the script machinery (and of the JSC-availability
+        // branch: a scriptless page on a JSC-less build deserves
+        // its layout too).
+        await RunPreScriptCheckpointAsync(context, cancellationToken);
         if (!JavaScriptCoreEngine.IsAvailable)
         {
             diagnostics.Add("JavaScriptCore is not present in this build; scripts skipped.");
@@ -4054,6 +4363,110 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // next paint relayouts from the mutated document as usual.
         BrowserDebugLog.Log("script", $"running {scripts.Length} script(s) in page context gen={context.Generation}");
 
+        var pass = new ScriptPass(this, context, engine, cancellationToken);
+        int passIndex = 0;
+        foreach (var script in scripts)
+        {
+            passIndex++;
+            ReportProgress(context, "Running scripts", $"script {passIndex} of {scripts.Length}");
+            if (!await pass.ExecuteBoundaryAsync(script, passIndex, scripts.Length)) return pass.Diagnostics;
+        }
+        return await pass.FinishAsync();
+    }
+
+    // Stage 4 Step 4: finishes a streaming import's script pass after
+    // publication. Boundaries already ran at their frontier during
+    // the import; the pre-script checkpoint, the deferred queue, the
+    // async drain, the recollection and the lifecycle run here, in
+    // the one-shot order. A pass that never recorded a boundary
+    // takes the legacy walk (identical code for a scriptless page).
+    // A degraded import (a boundary declined to continue) skips the
+    // deferred phase and lifecycle and publishes the pass
+    // diagnostics instead, like the one-shot degraded pass.
+    async Task FinishStreamingImportAsync(ScriptPass? pass, bool aborted, PageContext context, CancellationToken token)
+    {
+        try
+        {
+            if (pass is null) await RunScriptsAsync(token);
+            else if (!aborted)
+            {
+                await RunPreScriptCheckpointAsync(context, token);
+                var scriptDiagnostics = await pass.FinishAsync();
+                if (ReferenceEquals(current, context)) ScriptDiagnostics = scriptDiagnostics;
+            }
+            else if (ReferenceEquals(current, context)) ScriptDiagnostics = pass.Diagnostics;
+        }
+        catch (Exception ex) { if (ReferenceEquals(current, context)) ScriptDiagnostics = [$"Script execution failed: {ex.Message}"]; BrowserDebugLog.Log("script", $"script run after publication failed: {ex.Message}"); BrowserDebugLog.Log("script", $"script failure detail: {ex}"); }
+        context.ScriptsRun = true;
+    }
+
+    // Stage 4 Step 4: the script pass as an object, so a streaming
+    // import can execute parser-blocking scripts at their frontier
+    // instead of collecting them for a post-import walk. One pass
+    // per navigation: the one-shot path walks its collected scripts
+    // in order, the streaming path feeds one boundary at a time,
+    // and both finish through the same deferred phase and
+    // lifecycle below.
+    internal sealed class ScriptPass
+    {
+        readonly BrowserPageView view;
+        readonly PageContext context;
+        readonly JavaScriptCoreEngine engine;
+        readonly CancellationToken cancellationToken;
+        // True while the pass runs at parser boundaries ahead of
+        // publication (currency tripwires off; supersede and
+        // disposal unwind through the token and the engine
+        // instead). Cleared when the import reaches EOF: the same
+        // pass then runs its deferred phase post-publication,
+        // where the tripwires apply again. The legacy
+        // post-publish walk leaves this false throughout.
+        bool midImport;
+        internal bool MidImport
+        {
+            get => midImport;
+            set => midImport = value;
+        }
+        readonly List<string> diagnostics = [];
+
+        public ScriptPass(BrowserPageView view, PageContext context, JavaScriptCoreEngine engine, CancellationToken cancellationToken, bool midImport = false)
+        {
+            this.view = view;
+            this.context = context;
+            this.engine = engine;
+            this.cancellationToken = cancellationToken;
+            this.midImport = midImport;
+        }
+
+        bool Superseded() => !midImport && !ReferenceEquals(view.current, context);
+
+        public IReadOnlyList<string> Diagnostics => diagnostics;
+
+        /// <summary>Stage 4 Step 4: true while a script the pass has
+        /// seen is still queued to run (an async fetch outstanding,
+        /// a deferred entry waiting for EOF). Blocking scripts
+        /// execute synchronously at their boundary, so they never
+        /// show up here; the prefix gate reads this to decide
+        /// whether the frontier is settled.</summary>
+        public bool HasUnsettledScripts => pendingAsync.Count > 0 || deferred.Count > 0;
+        // Script-ownership banking: while a boundary script runs,
+        // the mirror is importing, so its mutations record (like
+        // post-import mutations) and bank tombstones the next sync
+        // must not revert. Save/restore discipline: nested writes
+        // nest, and parser/sync operations outside evaluation keep
+        // the flag as they found it (plain loads never set it, so
+        // they stay silent with the journal base pinned).
+        void WithScriptBanking(Action body)
+        {
+            var doc = context.Document;
+            if (doc is null) { body(); return; }
+            using (doc.BankScriptMutations()) body();
+        }
+        async Task<T> WithScriptBankingAsync<T>(Func<Task<T>> body)
+        {
+            var doc = context.Document;
+            if (doc is null) return await body();
+            using (doc.BankScriptMutations()) return await body();
+        }
         // Executes one fetched/inline source. Returns false when the
         // run must stop (the page's context was disposed mid-flight).
         bool ExecuteSource(BrowserDocument.Node scriptNode, int idx, string source, string label = "inline", string? sourceUrl = null)
@@ -4070,7 +4483,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // record (a later clone inherits already-started). A
             // throw still counts as executed: the script ran.
             engine.PushCurrentScript(scriptNode);
-            try { engine.Evaluate(source, sourceUrl); engine.MarkScriptExecuted(scriptNode); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
+            try { WithScriptBanking(() => engine.Evaluate(source, sourceUrl)); engine.MarkScriptExecuted(scriptNode); context.Trace.End(executeTrace); context.Trace.End(scriptTrace); if (evalWatch.ElapsedMilliseconds >= 50) BrowserDebugLog.Log("script", $"script {idx} ({label}) evaluated in {evalWatch.ElapsedMilliseconds}ms"); return true; }
             catch (JavaScriptException ex) { engine.MarkScriptExecuted(scriptNode); context.Trace.End(executeTrace, TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, TraceState.Failed, ex.Message); diagnostics.Add($"script {idx}: {ex.Message}"); BrowserDebugLog.Log("script", $"script {idx} threw: {ex.Message}"); return true; }
             catch (ObjectDisposedException) { context.Trace.End(executeTrace, TraceState.Cancelled, "Page disposed"); context.Trace.End(scriptTrace, TraceState.Cancelled, "Page disposed"); diagnostics.Add($"script {idx}: the page's script context was disposed (page replaced)"); return false; }
             finally { engine.PopCurrentScript(); }
@@ -4098,10 +4511,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // engine's resolve step canonicalizes through — so two
         // requested URLs landing on one final URL are one module,
         // and import.meta.url reports the final URL.
-        var moduleSources = new Dictionary<string, string>(StringComparer.Ordinal);
-        var moduleFailures = new Dictionary<string, string>(StringComparer.Ordinal);
-        var moduleDiscovered = new HashSet<string>(StringComparer.Ordinal);
-        var moduleAliases = new Dictionary<string, string>(StringComparer.Ordinal);
+        readonly Dictionary<string, string> moduleSources = new(StringComparer.Ordinal);
+        readonly Dictionary<string, string> moduleFailures = new(StringComparer.Ordinal);
+        readonly HashSet<string> moduleDiscovered = new(StringComparer.Ordinal);
+        readonly Dictionary<string, string> moduleAliases = new(StringComparer.Ordinal);
 
         async Task<bool> DiscoverModuleAsync(string key, Uri baseUri, string? inlineSource, Uri? fetchUri, PageScriptCorsMode corsMode)
         {
@@ -4117,9 +4530,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             else
             {
                 FetchedPage fetched;
-                try { fetched = await FetchModuleAsync(context, fetchUri!, corsMode, cancellationToken); }
+                try { fetched = await view.FetchModuleAsync(context, fetchUri!, corsMode, cancellationToken); }
                 catch (Exception ex) { moduleFailures[key] = $"fetch failed: {ex.Message}"; return true; }
-                if (!ReferenceEquals(current, context)) return false;
+                if (Superseded()) return false;
                 if (fetched.ContentType is { } contentType && !IsJavaScriptMime(contentType))
                 {
                     moduleFailures[key] = $"the response MIME type '{contentType}' is not a JavaScript MIME type; the module was not executed";
@@ -4186,7 +4599,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var key = prep.Key;
             if (!await discovery) return false;
-            if (!ReferenceEquals(current, context)) return false;
+            if (Superseded()) return false;
             if (moduleFailures.TryGetValue(key, out var failure))
             {
                 diagnostics.Add($"module {key}: {failure}");
@@ -4207,27 +4620,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             BrowserDebugLog.Log("script", $"module {idx} evaluation started: {key}");
             try
             {
-                var evaluation = engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, moduleTimeout.Token);
-                // Turn the page's task queue while the module settles:
-                // a top-level await on a timer, a fetch completion or
-                // a posted task can only resolve if the queue is
-                // pumped, and during the script stage nothing else
-                // pumps it (the shell's pump timer does not run the
-                // stage). Without this, such a module could never
-                // settle and the 15-second limit was the only exit —
-                // the fwcdn module on Tom's Hardware hit exactly that.
-                while (!evaluation.IsCompleted && !moduleTimeout.Token.IsCancellationRequested)
+                error = await WithScriptBankingAsync(async () =>
                 {
-                    try { context.JsEngine?.RunTasks(32); } catch (ObjectDisposedException) { break; }
-                    await Task.WhenAny(evaluation, Task.Delay(5, moduleTimeout.Token)).ConfigureAwait(false);
-                }
-                error = await evaluation;
+                    var evaluation = engine.EvaluateModuleEntryAsync(key, context.Uri!.AbsoluteUri, moduleTimeout.Token);
+                    // Turn the page's task queue while the module settles:
+                    // a top-level await on a timer, a fetch completion or
+                    // a posted task can only resolve if the queue is
+                    // pumped, and during the script stage nothing else
+                    // pumps it (the shell's pump timer does not run the
+                    // stage). Without this, such a module could never
+                    // settle and the 15-second limit was the only exit —
+                    // the fwcdn module on Tom's Hardware hit exactly that.
+                    while (!evaluation.IsCompleted && !moduleTimeout.Token.IsCancellationRequested)
+                    {
+                        try { context.JsEngine?.RunTasks(32); } catch (ObjectDisposedException) { break; }
+                        await Task.WhenAny(evaluation, Task.Delay(5, moduleTimeout.Token)).ConfigureAwait(false);
+                    }
+                    return await evaluation;
+                });
             }
             catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
             {
                 var message = $"module {key}: evaluation did not settle within 15 seconds; remaining scripts stopped";
                 diagnostics.Add(message);
-                if (ReferenceEquals(current, context)) ScriptDiagnostics = diagnostics.ToArray();
+                if (ReferenceEquals(view.current, context)) view.ScriptDiagnostics = diagnostics.ToArray();
                 BrowserDebugLog.Log("script", message);
                 context.Trace.End(moduleTrace, TraceState.Failed, message);
                 return false;
@@ -4256,7 +4672,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // while an in-order fetch is outstanding (the parser-blocking
         // window, in this architecture), and in completion order at
         // the end of the pass.
-        var pendingAsync = new List<Task<(int Index, string Src, string? Source, string? Error, BrowserDocument.Node Node)>>();
+        readonly List<Task<(int Index, string Src, string? Source, string? Error, BrowserDocument.Node Node)>> pendingAsync = [];
         // A parser-inserted classic fetch (surface 4): the element's
         // crossorigin state, snapshotted when its fetch starts (the
         // DS4 rule). No CORS mode is the ordinary checked fetch --
@@ -4268,8 +4684,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var corsMode = Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(node.GetAttribute("crossorigin"));
             return corsMode == PageScriptCorsMode.None
-                ? FetchCheckedForContextAsync(context, target, ct)
-                : FetchCorsModeSubresourceAsync(context, context.Uri, target,
+                ? view.FetchCheckedForContextAsync(context, target, ct)
+                : view.FetchCorsModeSubresourceAsync(context, context.Uri, target,
                     corsMode == PageScriptCorsMode.UseCredentials ? ScriptCredentials.Include : ScriptCredentials.SameOrigin,
                     credentialedGrant: corsMode == PageScriptCorsMode.UseCredentials,
                     resourceNoun: "script", useNoun: "source", ct);
@@ -4293,7 +4709,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 foreach (var t in completed)
                 {
                     var (idx, src, source, error, node) = await t;
-                    if (!ReferenceEquals(current, context)) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
+                    if (Superseded()) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
                     if (error is not null) { diagnostics.Add($"script {idx}: fetch failed ({src}): {error}"); continue; }
                     if (!ExecuteSource(node, idx, source!, src, context.Uri is null ? null : new Uri(context.Uri, src).AbsoluteUri)) return false;
                 }
@@ -4329,7 +4745,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     context.Trace.End(fetchTrace); context.Trace.End(scriptTrace);
                 }
                 catch (Exception ex) { diagnostics.Add($"script {idx}: fetch failed ({src}): {ex.Message}"); context.Trace.End(fetchTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return true; }
-                if (!ReferenceEquals(current, context))
+                if (Superseded())
                 {
                     diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded");
                     return false;
@@ -4346,13 +4762,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // entry is a closure over its element and its document
         // index (and, for a module, its preparation and its
         // discovery task).
-        var deferred = new List<Func<Task<bool>>>();
+        readonly List<Func<Task<bool>>> deferred = [];
         // Module discoveries chain in document order: a module's
         // graph fetch begins when its element is reached, but
         // behind the previous module's discovery, so the shared
         // registry dictionaries are written by one discovery at a
         // time and first-registration order stays document order.
-        var discoveryChain = Task.FromResult(true);
+        Task<bool> discoveryChain = Task.FromResult(true);
         // The registration barrier: the next discovery waits not
         // only for the previous discovery but for the previous
         // module's evaluation to hand the shared dictionaries to
@@ -4366,7 +4782,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // re-impose the order. (Checks section 194A caught exactly
         // this: an enumeration-modified exception at the first
         // discovery boundary.)
-        var registrationBarrier = Task.FromResult(true);
+        Task registrationBarrier = Task.FromResult(true);
         async Task<bool> DiscoverAfter(Task<bool> previous, Task registration, (string Key, Uri BaseUri, string? InlineSource, Uri? FetchUri, PageScriptCorsMode CorsMode) prep)
         {
             if (!await previous) return false;
@@ -4374,11 +4790,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return await DiscoverModuleAsync(prep.Key, prep.BaseUri, prep.InlineSource, prep.FetchUri, prep.CorsMode);
         }
 
-        int index = 0;
-        foreach (var script in scripts)
+        public async Task<bool> ExecuteBoundaryAsync(BrowserDocument.Node script, int idx, int total)
         {
-            index++;
-            ReportProgress(context, "Running scripts", $"script {index} of {scripts.Length}");
             if (!IsExecutableScriptType(script, out var isModule))
             {
                 if (isModule)
@@ -4390,17 +4803,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     // Its graph discovery starts now -- the fetch
                     // is not deferred, only the evaluation is --
                     // chained behind the previous module's.
-                    if (!await DrainAsync(waitForAll: false)) return diagnostics;
-                    if (PrepareModuleElement(script, index) is { } modulePrep)
+                    if (!await DrainAsync(waitForAll: false)) return false;
+                    if (PrepareModuleElement(script, idx) is { } modulePrep)
                     {
                         var moduleRegistered = new TaskCompletionSource<bool>();
                         var moduleDiscovery = DiscoverAfter(discoveryChain, registrationBarrier, modulePrep);
                         discoveryChain = moduleDiscovery;
                         registrationBarrier = moduleRegistered.Task;
-                        var moduleIndex = index;
+                        var moduleIndex = idx;
                         deferred.Add(async () =>
                         {
-                            ReportProgress(context, "Running scripts", $"script {moduleIndex} of {scripts.Length}");
+                            view.ReportProgress(context, "Running scripts", $"script {moduleIndex} of {total}");
                             try
                             {
                                 return await EvaluateModuleElementAsync(script, moduleIndex, modulePrep, moduleDiscovery, moduleRegistered);
@@ -4418,22 +4831,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                             }
                         });
                     }
-                    continue;
+                    return true;
                 }
                 // Non-JavaScript script elements (templates, JSON,
                 // import maps) are data, never code — browsers do not
                 // execute them, and feeding one to the JS parser
                 // produces phantom syntax errors (Slashdot's two
                 // handlebars templates read as private-name errors).
-                var skipTrace = context.Trace.Start($"Script {index}", context.TraceRoot);
+                var skipTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
                 context.Trace.End(skipTrace, TraceState.Skipped, $"script type '{script.GetAttribute("type")}' is not JavaScript");
-                continue;
+                return true;
             }
             if (script.GetAttribute("src") is { Length: > 0 } asyncSrc && script.GetAttribute("async") is not null)
             {
-                if (context.Uri is null) { diagnostics.Add($"script {index}: src not fetched (no base URI): {asyncSrc}"); continue; }
-                pendingAsync.Add(FetchAsyncScript(script, index, asyncSrc));
-                continue;
+                if (context.Uri is null) { diagnostics.Add($"script {idx}: src not fetched (no base URI): {asyncSrc}"); return true; }
+                pendingAsync.Add(FetchAsyncScript(script, idx, asyncSrc));
+                return true;
             }
             if (script.GetAttribute("src") is { Length: > 0 } && script.GetAttribute("defer") is not null)
             {
@@ -4445,19 +4858,149 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // defined for external scripts only -- an inline
                 // defer script has no defer effect and falls
                 // through to the in-order path.)
-                if (!await DrainAsync(waitForAll: false)) return diagnostics;
-                var deferIndex = index;
+                if (!await DrainAsync(waitForAll: false)) return false;
+                var deferIndex = idx;
                 deferred.Add(async () =>
                 {
-                    ReportProgress(context, "Running scripts", $"script {deferIndex} of {scripts.Length}");
+                    view.ReportProgress(context, "Running scripts", $"script {deferIndex} of {total}");
                     return await FetchAndExecuteInOrder(script, deferIndex);
                 });
-                continue;
+                return true;
             }
-            if (!await DrainAsync(waitForAll: false)) return diagnostics;
-            if (!await FetchAndExecuteInOrder(script, index)) return diagnostics;
+            if (!await DrainAsync(waitForAll: false)) return false;
+            if (!await FetchAndExecuteInOrder(script, idx)) return false;
+            return true;
         }
-        if (!ReferenceEquals(current, context))
+
+        // The synchronous nested path for document.write drains
+        // (contract section 4): runs inside a boundary's Evaluate
+        // on the import thread, so nothing may await — the writer
+        // is suspended until this returns. Async-script arrival
+        // still precedes the blocking script that waited for it:
+        // completed async fetches drain before and after the
+        // blocking wait, the same net order as the async path.
+        // Deferred and module entries queue exactly as in the
+        // async path (only the pre-drain is synchronous); a module
+        // discovery chains behind its predecessors without
+        // blocking on the post-EOF registration barrier, which a
+        // nested wait could never observe mid-import.
+        bool DrainNestedCompleted()
+        {
+            while (pendingAsync.Count > 0)
+            {
+                var completed = pendingAsync.Where(t => t.IsCompleted).ToArray();
+                if (completed.Length == 0) return true;
+                foreach (var t in completed) pendingAsync.Remove(t);
+                foreach (var t in completed)
+                {
+                    var (idx, src, source, error, node) = t.GetAwaiter().GetResult();
+                    if (Superseded()) { diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded"); return false; }
+                    if (error is not null) { diagnostics.Add($"script {idx}: fetch failed ({src}): {error}"); continue; }
+                    if (!ExecuteSource(node, idx, source!, src, context.Uri is null ? null : new Uri(context.Uri, src).AbsoluteUri)) return false;
+                }
+            }
+            return true;
+        }
+
+        // The nested in-order path: fetch (when external), then
+        // execute. The blocking fetch waits synchronously on the
+        // import thread — the transport never needs this thread,
+        // and the Checks stubs complete inline — so the writer's
+        // continuation still observes the executed script.
+        bool FetchAndExecuteNestedInOrder(BrowserDocument.Node script, int idx)
+        {
+            string source;
+            string? sourceUrl = context.Uri?.AbsoluteUri;
+            if (script.GetAttribute("src") is { Length: > 0 } src)
+            {
+                if (context.Uri is null) { diagnostics.Add($"script {idx}: src not fetched (no base URI): {src}"); return true; }
+                var scriptTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
+                var fetchTrace = context.Trace.Start($"Fetch: {src}", scriptTrace);
+                try
+                {
+                    var target = new Uri(context.Uri, src);
+                    sourceUrl = target.AbsoluteUri;
+                    var fetchTask = FetchClassicSourceAsync(script, target, cancellationToken);
+                    if (!DrainNestedCompleted()) { context.Trace.End(fetchTrace, TraceState.Cancelled, "page replaced"); context.Trace.End(scriptTrace, TraceState.Cancelled, "page replaced"); return false; }
+                    source = Decode(fetchTask.GetAwaiter().GetResult());
+                    if (!DrainNestedCompleted()) { context.Trace.End(fetchTrace, TraceState.Cancelled, "page replaced"); context.Trace.End(scriptTrace, TraceState.Cancelled, "page replaced"); return false; }
+                    context.Trace.End(fetchTrace); context.Trace.End(scriptTrace);
+                }
+                catch (Exception ex) { diagnostics.Add($"script {idx}: fetch failed ({src}): {ex.Message}"); context.Trace.End(fetchTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); context.Trace.End(scriptTrace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); return true; }
+                if (Superseded())
+                {
+                    diagnostics.Add("page was replaced while scripts ran; remaining scripts and results discarded");
+                    return false;
+                }
+            }
+            else source = TextOf(script);
+            return ExecuteSource(script, idx, source, script.GetAttribute("src") ?? "inline", sourceUrl);
+        }
+
+        public bool ExecuteNestedBoundarySync(BrowserDocument.Node script, int idx, int total)
+        {
+            // No currency check at entry: the async boundary path
+            // has none either (the importing context is not yet
+            // current mid-import). Page replacement still unwinds
+            // through the completed-async drain, the external fetch
+            // path, and disposal surfacing from ExecuteSource —
+            // the same tripwires the async walk relies on.
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!IsExecutableScriptType(script, out var isModule))
+            {
+                if (isModule)
+                {
+                    if (!DrainNestedCompleted()) return false;
+                    if (PrepareModuleElement(script, idx) is { } modulePrep)
+                    {
+                        var moduleRegistered = new TaskCompletionSource<bool>();
+                        var moduleDiscovery = DiscoverAfter(discoveryChain, registrationBarrier, modulePrep);
+                        discoveryChain = moduleDiscovery;
+                        registrationBarrier = moduleRegistered.Task;
+                        var moduleIndex = idx;
+                        deferred.Add(async () =>
+                        {
+                            view.ReportProgress(context, "Running scripts", $"script {moduleIndex} of {total}");
+                            try
+                            {
+                                return await EvaluateModuleElementAsync(script, moduleIndex, modulePrep, moduleDiscovery, moduleRegistered);
+                            }
+                            finally
+                            {
+                                moduleRegistered.TrySetResult(true);
+                            }
+                        });
+                    }
+                    return true;
+                }
+                var skipTrace = context.Trace.Start($"Script {idx}", context.TraceRoot);
+                context.Trace.End(skipTrace, TraceState.Skipped, $"script type '{script.GetAttribute("type")}' is not JavaScript");
+                return true;
+            }
+            if (script.GetAttribute("src") is { Length: > 0 } asyncSrc && script.GetAttribute("async") is not null)
+            {
+                if (context.Uri is null) { diagnostics.Add($"script {idx}: src not fetched (no base URI): {asyncSrc}"); return true; }
+                pendingAsync.Add(FetchAsyncScript(script, idx, asyncSrc));
+                return true;
+            }
+            if (script.GetAttribute("src") is { Length: > 0 } && script.GetAttribute("defer") is not null)
+            {
+                if (!DrainNestedCompleted()) return false;
+                var deferIndex = idx;
+                deferred.Add(async () =>
+                {
+                    view.ReportProgress(context, "Running scripts", $"script {deferIndex} of {total}");
+                    return await FetchAndExecuteInOrder(script, deferIndex);
+                });
+                return true;
+            }
+            if (!DrainNestedCompleted()) return false;
+            return FetchAndExecuteNestedInOrder(script, idx);
+        }
+
+        public async Task<IReadOnlyList<string>> FinishAsync()
+        {
+        if (!ReferenceEquals(view.current, context))
         {
             diagnostics.Add("page was replaced while scripts ran; results discarded");
             return diagnostics;
@@ -4478,7 +5021,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (!await deferredEntry()) return diagnostics;
         }
         if (!await DrainAsync(waitForAll: true)) return diagnostics;
-        if (!ReferenceEquals(current, context))
+        if (!ReferenceEquals(view.current, context))
         {
             diagnostics.Add("page was replaced while scripts ran; results discarded");
             return diagnostics;
@@ -4491,9 +5034,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // the cascade); images are queued as another background pass —
         // in this subset the lifecycle events below do not wait for
         // images to arrive.
-        await CollectAuthorStylesAsync(context, context.Uri, cancellationToken, includeFonts: false);
-        StartFontCollection(context);
-        StartImageCollection(context, context.Uri, postScript: true);
+        await view.CollectAuthorStylesAsync(context, context.Uri, cancellationToken, includeFonts: false);
+        view.StartFontCollection(context);
+        view.StartImageCollection(context, context.Uri, postScript: true);
         CollectSvgRoots(context);
         // Lifecycle events, in the order pages expect them: the document's
         // DOMContentLoaded (which also reaches window listeners as its
@@ -4502,7 +5045,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // version moves and the next paint relayouts as usual.
         try
         {
-            engine.DispatchEvent(document.DocumentNode, "DOMContentLoaded");
+            engine.DispatchEvent(context.Document!.DocumentNode, "DOMContentLoaded");
             engine.DispatchWindowEvent("DOMContentLoaded");
             // DS4: the load-delay consultation, at this single
             // firing point only. A dynamic script inserted before
@@ -4523,8 +5066,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // Chrome delays load for a sheet inserted before it
             // fires, so the obligation kind widened, not the
             // firing point.)
-            await WaitForDynamicScriptObligationsAsync(context, engine, cancellationToken);
-            if (!ReferenceEquals(current, context) || context.IsDisposed)
+            await view.WaitForDynamicScriptObligationsAsync(context, engine, cancellationToken);
+            if (!ReferenceEquals(view.current, context) || context.IsDisposed)
             {
                 diagnostics.Add("the page was replaced while dynamic scripts were pending; its load event is discarded with it");
                 return diagnostics;
@@ -4534,11 +5077,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
 
         catch (ObjectDisposedException) { diagnostics.Add("the page's script context was disposed during lifecycle events (page replaced)"); return diagnostics; }
-        if (ReferenceEquals(current, context) && document.Version != context.ImageDiscoveryVersion)
-            StartImageCollection(context, context.Uri, postScript: true);
-        if (ReferenceEquals(current, context)) CompleteHistoryRestore(context);
-        ScriptDiagnostics = diagnostics;
+        if (ReferenceEquals(view.current, context) && context.Document!.Version != context.ImageDiscoveryVersion)
+            view.StartImageCollection(context, context.Uri, postScript: true);
+        if (ReferenceEquals(view.current, context)) view.CompleteHistoryRestore(context);
+        view.ScriptDiagnostics = diagnostics;
         return diagnostics;
+        }
     }
 
     /// <summary>DS4's load-delay wait: holds the navigation pass
@@ -4697,7 +5241,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context), idb: (fetcher as PageFetcher)?.IdbDatabases, gl: context.GlBridge);
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context), idb: (fetcher as PageFetcher)?.IdbDatabases, gl: context.GlBridge, parserInsertion: new ParserInsertionBridge(this, context));
         return context.JsEngine;
     }
 
@@ -6187,9 +6731,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// layout snapshot.</summary>
     private sealed class LayoutBridge(BrowserPageView view, PageContext context) : IElementLayoutBridge
     {
-        public void EnsureComplete() => view.Relayout(
-            view.LastViewportWidth > 0 ? view.LastViewportWidth : 1024,
-            view.LastViewportHeight > 0 ? view.LastViewportHeight : 768);
+        public void EnsureComplete()
+        {
+            // A boundary script reads the importing context, which is
+            // never current: fence to its frontier layout instead of
+            // laying out the current page. Once complete, reads use
+            // the published layout as before.
+            if (!ReferenceEquals(view.current, context) && context.Layout is null)
+            {
+                view.EnsureFrontierLayout(context);
+                return;
+            }
+            view.Relayout(
+                view.LastViewportWidth > 0 ? view.LastViewportWidth : 1024,
+                view.LastViewportHeight > 0 ? view.LastViewportHeight : 768);
+        }
+
+        LayoutResult? ActiveLayout() => context.Layout ?? context.Frontier?.Layout;
 
         public (double Width, double Height)? GetOffsetSize(string nodeId)
         {
@@ -6200,7 +6758,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public (double Width, double Height)? GetClientSize(string nodeId)
         {
             EnsureComplete();
-            if (context.Layout is not { } layout) return null;
+            if (ActiveLayout() is not { } layout) return null;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;
             double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
             foreach (var fragment in layout.Fragments)
@@ -6219,7 +6777,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public (double X, double Y) GetClientOffset(string nodeId)
         {
             EnsureComplete();
-            if (context.Layout is not { } layout) return (0, 0);
+            if (ActiveLayout() is not { } layout) return (0, 0);
             foreach (var fragment in layout.Fragments)
             {
                 if (fragment.SourceNodeId != nodeId || fragment.PaddingBox is not { } pad) continue;
@@ -6237,7 +6795,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // Call only after a public geometry getter has fenced the read.
         private (double X, double Y, double Width, double Height)? BorderBoxRect(string nodeId)
         {
-            if (context.Layout is not { } layout) return null;
+            if (ActiveLayout() is not { } layout) return null;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;
             double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
             foreach (var fragment in layout.Fragments)
@@ -6265,7 +6823,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public (double X, double Y, double Width, double Height)? GetTransformedBorderBoxRect(string nodeId)
         {
             EnsureComplete();
-            if (context.Layout is not { } layout) return null;
+            if (ActiveLayout() is not { } layout) return null;
             var transforms = context.Committed?.Transforms;
             double left = double.PositiveInfinity, top = double.PositiveInfinity;
             double right = double.NegativeInfinity, bottom = double.NegativeInfinity;
@@ -6371,7 +6929,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public void RequestFrame(Action callback) => context.FrameCallback = callback;
 
-        public string? GetComputedProperty(string nodeId, string property) => view.GetAnimatedProperty(nodeId, property);
+        public string? GetComputedProperty(string nodeId, string property)
+        {
+            // A boundary script reads the importing context, which is
+            // never current mid-import: fence its frontier styles
+            // exactly like a geometry read, so getComputedStyle
+            // observes the frontier instead of a null snapshot. Once
+            // published, Layout exists and the fence is a no-op, so
+            // post-publish reads behave exactly as before.
+            if (!ReferenceEquals(view.current, context) && context.Layout is null)
+                view.EnsureFrontierLayout(context);
+            return view.GetAnimatedPropertyFor(context, nodeId, property);
+        }
 
         public IReadOnlyList<AnimationSnapshot> GetAnimations(string? nodeId, bool subtree) =>
             view.GetPageAnimations(nodeId, subtree);
@@ -6572,7 +7141,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// engine gate, so the tail notification must use the
     /// non-blocking post (a caller holding no engine gate must never
     /// block on one while holding the LayoutGate).</summary>
-    private LayoutResult? RelayoutCore(PageContext context, double viewportWidth, double viewportHeight = 768, bool ungated = false, bool prefixOnly = false)
+    private LayoutResult? RelayoutCore(PageContext context, double viewportWidth, double viewportHeight = 768, bool ungated = false, bool prefixOnly = false, bool importing = false, bool storeFrontier = false, bool pulseFrame = true)
     {
         var rcWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         WheelTrace.Log($"relayoutcore enter gen={context?.Generation} width={viewportWidth:F0}");
@@ -6663,8 +7232,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var key = new PageContext.PrefixAttemptKey(laidLayoutEpoch, laidStyleRevision, laidImageRevision,
                 laidFrameRevision, laidAnimationRevision, interaction, viewportWidth, viewportHeight);
+            // Only a completed provisional memoizes its key: a bailed
+            // attempt (currency, missing boundary) must not suppress
+            // the retry once inputs settle. The write lives beside
+            // the Provisional assignment below.
             if (context.PrefixAttempt == key) return null;
-            context.PrefixAttempt = key;
         }
         var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
         sheets.AddRange(context.AuthorSheets);
@@ -6681,11 +7253,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var layoutTrace = context.Trace.Start("Layout", context.TraceRoot);
         var layoutWatch = System.Diagnostics.Stopwatch.StartNew();
         context.NoteLayoutEntered();
-        RelayoutEnteredHook?.Invoke(context.Generation);
+        // The pass counter instruments full (non-importing) layouts:
+        // frontier and prefix layouts run apart from Layout (§129
+        // fence vocabulary) and must not read as relayout waste.
+        // Production timing (NoteLayoutEntered) is unaffected.
+        if (!importing) RelayoutEnteredHook?.Invoke(context.Generation);
         try
         {
         var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
+        var probeStyleStart = ImportProbe.Enabled ? ImportProbe.Capture() : default;
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, mediaContext, interaction: interaction);
+        if (ImportProbe.Enabled) ImportProbe.Write(prefixOnly ? "cascade-prefix" : "cascade-full", probeStyleStart, ImportProbe.Capture());
         if (Cascade.LastInlineDiagnostics is { Count: > 0 } inlineDrops)
             BrowserDebugLog.Log("style", $"cascade dropped {inlineDrops.Count} malformed inline declaration(s): {string.Join(" | ", inlineDrops.Take(5))}");
         context.Trace.End(cascadeTrace);
@@ -6702,7 +7280,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // cascaded element styles (pseudo-element animations are out
         // of scope: their keys never enter the animation state).
         var animationOverlay = prefixOnly ? null : context.Animations.Update(elementStyles, AnimationNow);
-        if (!prefixOnly) PulseFrameCallback(context);
+        // No frame pulse from an importing (frontier/prefix) layout:
+        // frames belong to painted output, and a mid-import pulse
+        // would deliver rAF callbacks before the first pump turn
+        // (section 151). The pre-script checkpoint is a snapshot,
+        // not a frame: boundary-registered callbacks wait for a
+        // real frame (section 245). Other publication layouts
+        // pulse as before.
+        if (!prefixOnly && !importing && pulseFrame) PulseFrameCallback(context);
         foreach (var (nodeId, animated) in animationOverlay ?? [])
         {
             if (!styles.TryGetValue(nodeId, out var baseStyle)) continue;
@@ -6783,7 +7368,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     context.Trace.End(layoutTrace);
                     return null;
                 }
-            if (!ReferenceEquals(current, context) || document.LayoutEpoch != laidLayoutEpoch
+            // The currency disjunct does not apply to the importing
+            // context of a streaming navigation: it is never current
+            // mid-import by construction, and its provisional is
+            // painted explicitly (never through the current-page
+            // path) or withdrawn at import end when stale. The
+            // revision disjuncts still guard tree-vs-layout drift.
+            if ((!importing && !ReferenceEquals(current, context)) || document.LayoutEpoch != laidLayoutEpoch
                 || context.StyleRevision != laidStyleRevision || context.ImageRevision != laidImageRevision
                 || context.FrameRevision != laidFrameRevision || context.AnimationRevision != laidAnimationRevision)
             {
@@ -6791,6 +7382,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 context.Trace.End(layoutTrace);
                 return null;
             }
+            context.PrefixAttempt = new PageContext.PrefixAttemptKey(laidLayoutEpoch, laidStyleRevision, laidImageRevision,
+                laidFrameRevision, laidAnimationRevision, interaction, viewportWidth, viewportHeight);
             context.Provisional = new PageContext.ProvisionalState(prefix.Fragments, styles, boxes, laidLayoutEpoch,
                 laidStyleRevision, laidImageRevision, laidFrameRevision, laidAnimationRevision, interaction,
                 viewportWidth, viewportHeight, prefix.Fragments.Count, prefix.StopY, prefix.LastCompletedBlockId, "engaged",
@@ -6834,9 +7427,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // Layout before the committed capture, so a failure - or a
         // racing second layout - left a torn mixture published.)
         RelayoutPublishingHook?.Invoke(context.Generation);
-        context.Provisional = null;
+        // A frontier fence caches apart from the publication: the
+        // complete checkpoint still publishes exactly once, and any
+        // presented prefix stays installed for its paint.
+        if (!storeFrontier) context.Provisional = null;
         context.Styles = styles;
-        context.Layout = layout;
+        if (storeFrontier)
+            context.Frontier = new PageContext.FrontierLayoutState(layout, laidLayoutEpoch, laidStyleRevision,
+                laidImageRevision, laidFrameRevision, laidAnimationRevision, interaction, viewportWidth, viewportHeight);
+        else context.Layout = layout;
         context.LaidOutVersion = laidVersion;
         context.LaidOutLayoutEpoch = laidLayoutEpoch;
         context.LaidOutStyleRevision = laidStyleRevision;

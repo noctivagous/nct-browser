@@ -595,6 +595,24 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
 
     // A prefix is a paint-only product, never a LayoutResult. Keeping
     // the fragments and styles together prevents cross-generation paint.
+    // Stage 4 Step 4: a boundary script's fenced geometry reads a
+    // full layout of its frontier tree, cached apart from Layout so
+    // the complete checkpoint still publishes exactly once and the
+    // 307 preamble keeps its shape. FrontierLayoutComplete names the
+    // tuple; ImportComplete still requires EOF and the lifecycle.
+    internal sealed record FrontierLayoutState(
+        LayoutResult Layout,
+        long LayoutEpoch,
+        int StyleRevision,
+        int ImageRevision,
+        int FrameRevision,
+        long AnimationRevision,
+        InteractionState Interaction,
+        double ViewportWidth,
+        double ViewportHeight);
+
+    internal FrontierLayoutState? Frontier { get; set; }
+
     internal sealed record ProvisionalState(
         IReadOnlyList<Fragment> Fragments,
         IReadOnlyDictionary<string, ComputedStyle> Styles,
