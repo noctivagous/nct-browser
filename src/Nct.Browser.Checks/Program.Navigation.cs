@@ -381,7 +381,15 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     var realFetcher = new PageFetcher();
     using var allowedNavView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), realFetcher), realFetcher, networkGrant);
     allowedNavView.SetAddressResolverOverride(NavResolve);
-    await allowedNavView.NavigateAsync(new Uri($"http://127.0.0.1:{navServer.Port}/start"));
+    // Step 4 timing: the boundary script navigates away mid-parse,
+    // so the /start load aborts as superseded (per HTML: parser
+    // aborted by the script navigation). The pre-Step-4 flow ran
+    // the script post-publish and the /start load completed; the
+    // assertions below are unchanged, only the /start await may
+    // now unwind. [Step 4 decision: abort-on-script-nav retained;
+    // ratification pending in the stop-report.]
+    try { await allowedNavView.NavigateAsync(new Uri($"http://127.0.0.1:{navServer.Port}/start")); }
+    catch (OperationCanceledException) { }
     await allowedNavView.RunScriptsAsync();
     var landedDeadline = DateTime.UtcNow.AddSeconds(5);
     while (DateTime.UtcNow < landedDeadline && allowedNavView.CurrentUri?.AbsolutePath != "/landed")
