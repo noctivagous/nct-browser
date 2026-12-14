@@ -28,6 +28,9 @@ public sealed class LexborStreamingParser
     private delegate int NodeCallback(IntPtr ctx, UIntPtr id, UIntPtr parent, int kind, IntPtr name, IntPtr text, int ns);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int AttrCallback(IntPtr ctx, UIntPtr id, IntPtr name, IntPtr value);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int ChangeCallback(IntPtr ctx, int kind, UIntPtr node, UIntPtr parent, UIntPtr reference,
+        int nodeKind, int ns, IntPtr name, UIntPtr nameLength, IntPtr value, UIntPtr valueLength);
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     private static extern IntPtr nct_stream_begin(ScriptCallback cb, IntPtr ctx);
@@ -40,6 +43,12 @@ public sealed class LexborStreamingParser
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     private static extern int nct_stream_snapshot(IntPtr handle, NodeCallback node, AttrCallback attr, IntPtr ctx);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int nct_stream_journal_enable(IntPtr handle);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int nct_stream_journal_drain(IntPtr handle, ChangeCallback change, IntPtr ctx);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int nct_stream_journal_disable(IntPtr handle);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     private static extern int nct_stream_compat_mode(IntPtr handle);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     private static extern int nct_stream_live_sessions();
@@ -47,6 +56,18 @@ public sealed class LexborStreamingParser
     private static extern int nct_stream_live_documents();
 
     public sealed record SnapshotNode(ulong Id, ulong Parent, int Kind, string Name, string Text, int Ns, List<(string Name, string Value)> Attrs);
+    public enum StreamChangeKind { Insert = 1, Remove = 2, Attributes = 3, Text = 4, Destroy = 5, Create = 6, AttributeRemove = 7 }
+    /// <summary>A parser-side dirty identity captured during Feed. Insert
+    /// and Remove include the affected parent and next-sibling reference;
+    /// Attributes and AttributeRemove carry an opaque attribute identity in
+    /// Reference; Text identifies the changed node. Create and Destroy
+    /// report instrumented lifecycle operations; a template fragment's
+    /// Create names its host as parent. Coverage is not yet proven complete.
+    /// Ids are opaque, can be reused, and must not be dereferenced after
+    /// native nodes are removed. Name and value bytes are copied during tree
+    /// construction so they remain valid even when a native node is freed.</summary>
+    public readonly record struct StreamChange(StreamChangeKind Kind, ulong Node, ulong Parent, ulong Reference,
+        int NodeKind, int Namespace, byte[] Name, byte[] Value);
 
     public sealed class Session : IDisposable
     {
@@ -75,6 +96,57 @@ public sealed class LexborStreamingParser
         public IReadOnlyList<ulong> Recorded => recorded;
 
         public void ClearRecorded() => recorded.Clear();
+
+        /// <summary>Enable the experimental feed journal before the first
+        /// feed. A full snapshot is still required after Finish.</summary>
+        public void EnableJournal()
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            int rc = nct_stream_journal_enable(handle);
+            if (rc != 0) throw new InvalidOperationException($"Lexbor streaming journal could not be enabled (native code {rc}).");
+        }
+
+        /// <summary>Drain buffered parser changes after a feed. No managed
+        /// change callback executes while native tree construction runs.</summary>
+        public List<StreamChange> DrainJournal()
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            var changes = new List<StreamChange>();
+            Exception? callbackError = null;
+            static byte[] CopyBytes(IntPtr pointer, UIntPtr length)
+            {
+                int count = checked((int)length.ToUInt64());
+                if (count == 0) return [];
+                if (pointer == IntPtr.Zero) throw new InvalidOperationException("Native journal payload is missing.");
+                var bytes = new byte[count];
+                Marshal.Copy(pointer, bytes, 0, count);
+                return bytes;
+            }
+            ChangeCallback onChange = (ctx, kind, node, parent, reference, nodeKind, ns, name, nameLength, value, valueLength) =>
+            {
+                try
+                {
+                    changes.Add(new StreamChange((StreamChangeKind)kind, node.ToUInt64(), parent.ToUInt64(), reference.ToUInt64(),
+                        nodeKind, ns, CopyBytes(name, nameLength), CopyBytes(value, valueLength)));
+                    return 0;
+                }
+                catch (Exception ex) { callbackError = ex; return 1; }
+            };
+            int rc = nct_stream_journal_drain(handle, onChange, IntPtr.Zero);
+            GC.KeepAlive(onChange);
+            if (callbackError is not null) throw new InvalidOperationException("Lexbor streaming journal callback failed; the batch was retained.", callbackError);
+            if (rc != 0) throw new InvalidOperationException($"Lexbor streaming journal drain failed (native code {rc}).");
+            return changes;
+        }
+
+        /// <summary>Stop collecting a feed journal after abandoning delta
+        /// reconciliation. A started session cannot re-enable it.</summary>
+        public void DisableJournal()
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            int rc = nct_stream_journal_disable(handle);
+            if (rc != 0) throw new InvalidOperationException($"Lexbor streaming journal could not be disabled (native code {rc}).");
+        }
 
         public void Feed(byte[] data, int offset, int length)
         {

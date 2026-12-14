@@ -49,6 +49,8 @@ internal sealed class StreamingPrefixDriver
     // is ignored (no implicit document.open in this subset).
     LexborStreamingParser.Session? activeSession;
     StreamingImport? activeMirror;
+    LexborJournalTree? activeJournal;
+    bool activeJournalEnabled;
     BrowserPageView.ScriptPass? activePass;
     PageContext? activeContext;
     Uri? activeBaseUri;
@@ -136,7 +138,7 @@ internal sealed class StreamingPrefixDriver
             feedUs += TimeUs(() => session.Feed(frame.Bytes, offset, length));
             var recorded = session.Recorded.ToList();
             session.ClearRecorded();
-            syncUs += TimeUs(() => mirror.Sync(ToRecords(session.Snapshot())));
+            syncUs += TimeUs(() => Reconcile(session, mirror));
             if (recorded.Count == 0) continue;
             ApplyFrontierStyles(context, mirror.Document, activeBaseUri);
             foreach (var nativeId in recorded)
@@ -173,6 +175,23 @@ internal sealed class StreamingPrefixDriver
         var mirror = new StreamingImport();
         try
         {
+            // The initial document-only snapshot is a no-op for the mirror
+            // and anchors the journal before any parser input is submitted.
+            // A mismatched native library or unexpected baseline retains
+            // the original full-snapshot path.
+            var initial = session.Snapshot();
+            try
+            {
+                activeJournal = new LexborJournalTree(initial);
+                session.EnableJournal();
+                activeJournalEnabled = true;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or EntryPointNotFoundException)
+            {
+                activeJournal = null;
+                activeJournalEnabled = false;
+            }
+            if (activeJournalEnabled) { mirror.SyncCheckpoint(ToRecords(initial)); mirror.AnchorJournalDelta(initial[0].Id); }
             view.TrackImportDriver(context, this);
             context.Document = mirror.Document;
             var presented = new List<long>();
@@ -207,7 +226,7 @@ internal sealed class StreamingPrefixDriver
                 var recorded = session.Recorded.ToList();
                 session.ClearRecorded();
                 if (ReferenceEquals(frame.Bytes, decoded)) frontier += length;
-                syncUs += TimeUs(() => mirror.Sync(ToRecords(session.Snapshot())));
+                syncUs += TimeUs(() => Reconcile(session, mirror));
                 context.SourceByteLength = checked((int)frontier);
                 if (recorded.Count > 0 && !degraded)
                 {
@@ -262,6 +281,7 @@ internal sealed class StreamingPrefixDriver
                     FrontierPresentedForChecks?.Invoke(context, frontier);
                 }
             }
+            if (activeJournalEnabled) { session.DisableJournal(); activeJournalEnabled = false; }
             session.Finish();
             mirror.Sync(ToRecords(session.Snapshot()));
             mirror.SetCompatMode(session.CompatMode());
@@ -291,6 +311,8 @@ internal sealed class StreamingPrefixDriver
         {
             activeSession = null;
             activeMirror = null;
+            activeJournal = null;
+            activeJournalEnabled = false;
             activePass = null;
             activeContext = null;
             view.TrackImportDriver(context, null);
@@ -299,7 +321,29 @@ internal sealed class StreamingPrefixDriver
         }
     }
 
-    static List<SnapshotRecord> ToRecords(List<LexborStreamingParser.SnapshotNode> nodes) =>
+    void Reconcile(LexborStreamingParser.Session session, StreamingImport mirror)
+    {
+        if (activeJournalEnabled)
+        {
+            var changes = session.DrainJournal();
+            LexborJournalTree.Delta? delta = null;
+            try { delta = activeJournal!.Apply(changes); }
+            catch (InvalidOperationException ex)
+            {
+                Nct.Browser.Core.Debug.BrowserDebugLog.Log("import", $"journal shadow declined; using full snapshot: {ex.Message}");
+            }
+            if (delta is { AppendOnly: true }
+                && mirror.TrySyncJournalAppend(activeJournal!.DocumentId, ToRecords(delta.Added), ToRecords(delta.TextChanged))) return;
+            if (delta is { AppendOnly: false, ParentAppend: true }
+                && mirror.TrySyncJournalParentAppend(activeJournal!.DocumentId, activeJournal!, ToRecords(delta.ParentAdded), ToRecords(delta.ParentTextChanged))) return;
+            if (delta is not null
+                && mirror.TrySyncJournalDelta(activeJournal!.DocumentId, activeJournal!, delta.Nodes)) return;
+            Nct.Browser.Core.Debug.BrowserDebugLog.Log("import", "journal delta declined; using full snapshot without disabling the journal");
+        }
+        mirror.Sync(ToRecords(session.Snapshot()));
+    }
+
+    static List<SnapshotRecord> ToRecords(IEnumerable<LexborStreamingParser.SnapshotNode> nodes) =>
         nodes.Select(n => new SnapshotRecord(n.Id, n.Parent, n.Kind, n.Name, n.Text, n.Ns, n.Attrs.Select(a => (a.Name, a.Value)).ToList())).ToList();
 
     /// <summary>True when the tree or the cascade moved past the

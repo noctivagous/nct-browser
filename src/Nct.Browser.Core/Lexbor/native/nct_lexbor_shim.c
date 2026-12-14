@@ -23,7 +23,13 @@
  * pulls in rpc.h, whose '#define interface struct' (mingw) breaks lexbor code
  * that uses 'interface' as a parameter name. */
 #define WIN32_LEAN_AND_MEAN 1
+/* The pinned amalgamation is instrumented at build time.  The hooks only
+ * collect opaque identities while an explicitly journalled stream feeds. */
+static void nct_stream_capture(int kind, void *node, void *parent, void *reference);
 #include "lexbor_html.h"
+#ifndef NCT_STREAM_JOURNAL_INSTRUMENTED
+#error Build with the verified stream-journal instrumentation.
+#endif
 
 typedef int (*nct_event_cb)(void *ctx, int kind, const char *name, int ns, const char *text);
 typedef int (*nct_attr_cb)(void *ctx, const char *name, const char *value);
@@ -176,12 +182,26 @@ __declspec(dllexport) int nct_parse_html(const unsigned char *data, size_t lengt
 typedef int (*nct_stream_script_cb)(void *ctx, uintptr_t node);
 typedef int (*nct_stream_node_cb)(void *ctx, uintptr_t id, uintptr_t parent, int kind, const char *name, const char *text, int ns);
 typedef int (*nct_stream_attr_cb)(void *ctx, uintptr_t id, const char *name, const char *value);
+typedef int (*nct_stream_change_cb)(void *ctx, int kind, uintptr_t node, uintptr_t parent, uintptr_t reference,
+                                    int node_kind, int ns, const unsigned char *name, size_t name_length,
+                                    const unsigned char *value, size_t value_length);
+
+typedef struct {
+    int kind;
+    uintptr_t node, parent, reference;
+    int node_kind, ns;
+    unsigned char *name, *value;
+    size_t name_length, value_length;
+} nct_stream_change;
 
 typedef struct {
     lxb_html_document_t *document;
     nct_stream_script_cb script_cb;
     void *script_ctx;
-    int feeding;
+    int feeding, draining, started;
+    int journal_enabled, journal_failed;
+    nct_stream_change *changes;
+    size_t change_count, change_capacity;
 } nct_stream_session;
 
 static int nct_stream_session_count = 0;
@@ -190,6 +210,134 @@ static int nct_stream_document_count = 0;
 /* Current feeding session for callback routing; at most one feed is
  * active per thread of control by the driver contract. */
 nct_stream_session *nct_stream_current = NULL;
+
+static int nct_stream_copy_bytes(unsigned char **out, size_t *out_length,
+                                 const lxb_char_t *bytes, size_t length)
+{
+    *out = NULL; *out_length = 0;
+    if (length == 0) return 0;
+    if (bytes == NULL) return 1;
+    *out = (unsigned char *) malloc(length);
+    if (*out == NULL) return 1;
+    memcpy(*out, bytes, length); *out_length = length;
+    return 0;
+}
+
+/* Called only by instrumented Lexbor operations. Node identities are opaque;
+ * text and attribute bytes are copied while the native objects are alive.
+ * The stream is not yet a complete snapshot replacement. */
+static void nct_stream_capture(int kind, void *node, void *parent, void *reference)
+{
+    nct_stream_session *s = nct_stream_current;
+    lxb_dom_node_t *n = (lxb_dom_node_t *) node;
+    nct_stream_change *grown;
+    nct_stream_change *change;
+    const lxb_char_t *bytes;
+    size_t length;
+    size_t capacity;
+    if (s == NULL || !s->journal_enabled || s->journal_failed) return;
+    /* Hooks also run for other Lexbor documents. Never mix their changes
+     * into the active stream's journal. */
+    if (n == NULL || n->owner_document != lxb_html_document_original_ref(s->document)) return;
+    if (s->change_count == s->change_capacity) {
+        capacity = s->change_capacity ? s->change_capacity * 2 : 256;
+        if (capacity < s->change_capacity || capacity > SIZE_MAX / sizeof(*grown)) {
+            s->journal_failed = 1; return;
+        }
+        grown = (nct_stream_change *) realloc(s->changes, capacity * sizeof(*grown));
+        if (grown == NULL) { s->journal_failed = 1; return; }
+        s->changes = grown;
+        s->change_capacity = capacity;
+    }
+    change = &s->changes[s->change_count];
+    memset(change, 0, sizeof(*change));
+    change->kind = kind; change->node = (uintptr_t) node;
+    change->parent = (uintptr_t) parent; change->reference = (uintptr_t) reference;
+    if (kind == 6) {
+        switch (n->type) {
+            case LXB_DOM_NODE_TYPE_ELEMENT: {
+                lxb_dom_element_t *el = (lxb_dom_element_t *) n;
+                change->node_kind = n->local_name == LXB_TAG_TEMPLATE && n->ns == LXB_NS_HTML ? 2 : 1;
+                change->ns = nct_ns_code(n->ns);
+                length = 0; bytes = lxb_dom_element_tag_name(el, &length);
+                if (nct_stream_copy_bytes(&change->name, &change->name_length, bytes, length)) goto failed;
+                break;
+            }
+            case LXB_DOM_NODE_TYPE_TEXT:
+            case LXB_DOM_NODE_TYPE_CDATA_SECTION: change->node_kind = 3; break;
+            case LXB_DOM_NODE_TYPE_COMMENT: change->node_kind = 4; break;
+            case LXB_DOM_NODE_TYPE_DOCUMENT_TYPE: change->node_kind = 5; break;
+            case LXB_DOM_NODE_TYPE_DOCUMENT_FRAGMENT: change->node_kind = 11; break;
+            default: break;
+        }
+    }
+    else if (kind == 1 && (n->type == LXB_DOM_NODE_TYPE_TEXT || n->type == LXB_DOM_NODE_TYPE_CDATA_SECTION || n->type == LXB_DOM_NODE_TYPE_COMMENT)) {
+        lxb_dom_character_data_t *data = (lxb_dom_character_data_t *) n;
+        if (nct_stream_copy_bytes(&change->value, &change->value_length, data->data.data, data->data.length)) goto failed;
+    }
+    else if (kind == 3 || kind == 7) {
+        lxb_dom_attr_t *attr = (lxb_dom_attr_t *) reference;
+        if (attr == NULL) goto failed;
+        length = 0; bytes = lxb_dom_attr_qualified_name(attr, &length);
+        if (nct_stream_copy_bytes(&change->name, &change->name_length, bytes, length)) goto failed;
+        length = 0; bytes = lxb_dom_attr_value(attr, &length);
+        if (nct_stream_copy_bytes(&change->value, &change->value_length, bytes, length)) goto failed;
+    }
+    else if (kind == 4) {
+        lexbor_str_t *text = (lexbor_str_t *) reference;
+        change->reference = 0;
+        if (text == NULL || nct_stream_copy_bytes(&change->value, &change->value_length, text->data, text->length)) goto failed;
+    }
+    s->change_count++;
+    return;
+failed:
+    free(change->name); free(change->value);
+    memset(change, 0, sizeof(*change));
+    s->journal_failed = 1;
+}
+
+/* Enable before the first feed. A caller must first establish its own
+ * baseline snapshot. No callbacks run from inside Lexbor tree operations. */
+__declspec(dllexport) int nct_stream_journal_enable(void *handle)
+{
+    nct_stream_session *s = (nct_stream_session *) handle;
+    if (s == NULL || s->document == NULL || s->feeding || s->draining || s->started || nct_stream_current != NULL || s->journal_enabled) return -1;
+    s->journal_enabled = 1;
+    return 0;
+}
+
+/* Drain after feed. A failed callback leaves the complete batch available;
+ * journal allocation failure instead fails the feed and the generation.
+ * Finish is deliberately not journalled and still requires a full snapshot. */
+__declspec(dllexport) int nct_stream_journal_drain(void *handle, nct_stream_change_cb cb, void *ctx)
+{
+    nct_stream_session *s = (nct_stream_session *) handle;
+    size_t i;
+    if (s == NULL || !s->journal_enabled || s->journal_failed || s->feeding || s->draining || nct_stream_current != NULL || cb == NULL) return -1;
+    s->draining = 1;
+    for (i = 0; i < s->change_count; i++) {
+        nct_stream_change *c = &s->changes[i];
+        if (cb(ctx, c->kind, c->node, c->parent, c->reference, c->node_kind, c->ns,
+               c->name, c->name_length, c->value, c->value_length)) { s->draining = 0; return 1; }
+    }
+    for (i = 0; i < s->change_count; i++) { free(s->changes[i].name); free(s->changes[i].value); }
+    s->change_count = 0;
+    s->draining = 0;
+    return 0;
+}
+
+/* Once a consumer abandons incremental processing, discard its buffered
+ * events and stop collecting. A started session cannot re-enable it. */
+__declspec(dllexport) int nct_stream_journal_disable(void *handle)
+{
+    nct_stream_session *s = (nct_stream_session *) handle;
+    size_t i;
+    if (s == NULL || !s->journal_enabled || s->feeding || s->draining || nct_stream_current != NULL) return -1;
+    for (i = 0; i < s->change_count; i++) { free(s->changes[i].name); free(s->changes[i].value); }
+    s->change_count = 0;
+    s->journal_enabled = 0;
+    return 0;
+}
 
 static lxb_status_t nct_stream_on_script(lxb_html_tree_t *tree, lxb_dom_node_t *node)
 {
@@ -231,12 +379,14 @@ __declspec(dllexport) int nct_stream_feed(void *handle, const unsigned char *dat
 {
     nct_stream_session *s = (nct_stream_session *) handle;
     lxb_status_t status;
-    if (s == NULL || s->document == NULL || s->feeding || nct_stream_current != NULL) return -1;
+    if (s == NULL || s->document == NULL || s->feeding || s->draining || nct_stream_current != NULL) return -1;
+    s->started = 1;
     s->feeding = 1;
     nct_stream_current = s;
     status = lxb_html_document_parse_chunk(s->document, data, length);
     nct_stream_current = NULL;
     s->feeding = 0;
+    if (s->journal_failed) return -2;
     return (int) status;
 }
 
@@ -288,7 +438,7 @@ __declspec(dllexport) int nct_stream_snapshot(void *handle, nct_stream_node_cb n
     nct_stream_session *s = (nct_stream_session *) handle;
     lxb_dom_node_t *root;
     if (s == NULL || s->document == NULL || node_cb == NULL || attr_cb == NULL) return -1;
-    if (s->feeding || nct_stream_current != NULL) return -1;
+    if (s->feeding || s->draining || nct_stream_current != NULL) return -1;
     root = lxb_dom_interface_node(s->document);
     if (node_cb(ctx, (uintptr_t) root, 0, 0, "#document", NULL, 0)) return 1;
     return nct_stream_walk(root, node_cb, attr_cb, ctx);
@@ -322,7 +472,8 @@ __declspec(dllexport) int nct_stream_finish(void *handle)
 {
     nct_stream_session *s = (nct_stream_session *) handle;
     if (s == NULL || s->document == NULL) return -1;
-    if (s->feeding || nct_stream_current != NULL) return -1;
+    if (s->feeding || s->draining || nct_stream_current != NULL) return -1;
+    s->started = 1;
     return (int) lxb_html_document_parse_chunk_end(s->document);
 }
 
@@ -330,7 +481,10 @@ __declspec(dllexport) void nct_stream_dispose(void *handle)
 {
     nct_stream_session *s = (nct_stream_session *) handle;
     if (s == NULL) return;
+    if (s->feeding || s->draining) return;
     if (s->document != NULL) { lxb_html_document_destroy(s->document); nct_stream_document_count--; }
+    for (size_t i = 0; i < s->change_count; i++) { free(s->changes[i].name); free(s->changes[i].value); }
+    free(s->changes);
     free(s);
     nct_stream_session_count--;
 }
