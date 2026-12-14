@@ -345,13 +345,30 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     // ---- H3: an SVG fill="currentcolor" presentation attribute
     // (authored lowercase, as GOV.UK ships it) resolves against the
     // inherited color: the crown path paints white on the black
-    // header, not the default black.
+    // header, not the default black. The diag dump self-isolates the
+    // stage on a red: svgColor names the style stage (want #ffffff),
+    // fill the attribute, frags the svg fragment box (want one
+    // 100x100 fragment at the div origin).
     {
         var viewH3 = await Load311("/h3");
         using var _h3 = viewH3;
         using var bmpH3 = Paint311(viewH3);
         var c = bmpH3.GetPixel(50, 50);
-        Check(c.Red > 200 && c.Green > 200 && c.Blue > 200, $"311: fill=currentcolor (lowercase) paints the inherited color (centre pixel {c}, want near-white)");
+        string svgColor = "<no-doc>", fillAttr = "<no-doc>", fragInfo = "<no-doc>";
+        try
+        {
+            var docH3 = viewH3.Document!;
+            var hd = docH3.GetElementById("hd");
+            var svg = hd is null ? null : docH3.Descendants(hd).FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "svg", StringComparison.OrdinalIgnoreCase));
+            var path = svg is null ? null : docH3.Descendants(svg).FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+            fillAttr = path?.GetAttribute("fill") ?? "<none>";
+            var stylesH3 = viewH3.Styles!;
+            svgColor = svg is not null && stylesH3.TryGetValue(svg.Id, out var svgStyle) ? (svgStyle.Get("color") ?? "<null>") : "<no-style>";
+            var svgFrags = (svg is null ? [] : viewH3.Layout!.Fragments.Where(f => f.SourceNodeId == svg.Id).ToList());
+            fragInfo = svgFrags.Count == 0 ? "nofrag" : string.Join("|", svgFrags.Select(f => $"{f.BorderBox.X:F0},{f.BorderBox.Y:F0},{f.BorderBox.Width:F0}x{f.BorderBox.Height:F0}"));
+        }
+        catch (Exception diagEx) { fragInfo = "diag-threw:" + diagEx.GetType().Name; }
+        Check(c.Red > 200 && c.Green > 200 && c.Blue > 200, $"311: fill=currentcolor (lowercase) paints the inherited color (centre pixel {c}, want near-white; svgColor={svgColor} fill={fillAttr} frags={fragInfo})");
     }
 
     // ---- J1: a gradient layer tiles by background-size/-repeat
