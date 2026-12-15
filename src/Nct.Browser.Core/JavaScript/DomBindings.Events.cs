@@ -747,6 +747,34 @@ internal sealed partial class DomBindings
         ("pseudoElement", getPseudoElement, null, 2)
     ];
 
+    // ---- MessageEvent (T6) ----------------------------------------------------
+    // The message payload surface for CONSTRUCTED events: data/
+    // origin/lastEventId/source/ports read the construction
+    // state. Dispatched postMessage events keep their SetProp
+    // own-props (the base event table carries none of these
+    // names, so nothing shadows them). Instances are built by
+    // __nctConstructEvent with the MessageEvent kind, on the
+    // dedicated class so the interface reads back genuinely.
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MessageEventValues() =>
+    [
+        .. EventValues(),
+        ("data", getMessageEventData, null, 2),
+        ("origin", getMessageEventOrigin, null, 2),
+        ("lastEventId", getMessageEventLastEventId, null, 2),
+        ("source", getMessageEventSource, null, 2),
+        ("ports", getMessageEventPorts, null, 2),
+    ];
+
+    private static IntPtr GetMessageEventData(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; var state = EventStateOf(obj); return state is null ? JSValueMakeNull(ctx) : state.MessageHasData ? state.MessageDataValue : JSValueMakeNull(ctx); }
+
+    private static IntPtr GetMessageEventOrigin(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.MessageOrigin ?? ""); }
+
+    private static IntPtr GetMessageEventLastEventId(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.MessageLastEventId ?? ""); }
+
+    private static IntPtr GetMessageEventSource(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; var source = EventStateOf(obj)?.MessageSourceValue ?? IntPtr.Zero; return source == IntPtr.Zero ? JSValueMakeNull(ctx) : source; }
+
+    private static IntPtr GetMessageEventPorts(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return EventStateOf(obj)?.MessagePortsValue ?? JSValueMakeNull(ctx); }
+
     private static IntPtr GetAnimationEventName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.AnimationName ?? ""); }
 
     private static IntPtr GetElapsedTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ElapsedTime ?? 0); }

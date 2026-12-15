@@ -353,6 +353,7 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr animationEventClass;
     private IntPtr mediaQueryListEventClass;
     private IntPtr storageEventClass;
+    private IntPtr messageEventClass;
     private IntPtr mediaQueryListClass;
     private IntPtr attrClass;
     private readonly List<MqlState> mediaQueryLists = [];
@@ -862,6 +863,11 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback styleGetProperty = StyleGetProperty;
     private static readonly SetPropertyCallback styleSetProperty = StyleSetProperty;
     private static readonly GetPropertyCallback getEventType = GetEventType;
+    private static readonly GetPropertyCallback getMessageEventData = GetMessageEventData;
+    private static readonly GetPropertyCallback getMessageEventOrigin = GetMessageEventOrigin;
+    private static readonly GetPropertyCallback getMessageEventLastEventId = GetMessageEventLastEventId;
+    private static readonly GetPropertyCallback getMessageEventSource = GetMessageEventSource;
+    private static readonly GetPropertyCallback getMessageEventPorts = GetMessageEventPorts;
     private static readonly GetPropertyCallback getHistoryLength = GetHistoryLength;
     private static readonly GetPropertyCallback getHistoryState = GetHistoryState;
     private static readonly GetPropertyCallback getScrollRestoration = GetScrollRestoration;
@@ -1481,6 +1487,7 @@ internal sealed partial class DomBindings : IDisposable
         animationEventClass = CreateClass("NctAnimationEvent", AnimationEventValues(), EventFunctions());
         mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
         storageEventClass = CreateClass("NctStorageEvent", StorageEventValues(), EventFunctions());
+        messageEventClass = CreateClass("NctMessageEvent", MessageEventValues(), EventFunctions());
         mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions(), eventTargetClass);
         attrClass = CreateClass("Attr", AttrValues(), []);
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
@@ -4050,6 +4057,15 @@ internal sealed partial class DomBindings : IDisposable
         public string? StorageKey, StorageOldValue, StorageNewValue;
         public string StorageUrl = "";
         public IntPtr StorageAreaValue;
+        // MessageEvent (T6): the message payload, read by the
+        // message event class's getters; a value from page script
+        // is protected at construction like CustomEvent detail.
+        public IntPtr MessageDataValue;
+        public bool MessageHasData;
+        public string MessageOrigin = "";
+        public string MessageLastEventId = "";
+        public IntPtr MessageSourceValue;
+        public IntPtr MessagePortsValue;
     }
 
     private sealed class AttrState
@@ -5412,7 +5428,7 @@ internal sealed partial class DomBindings : IDisposable
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, CssStyleSheet, StorageEvent, MediaVideo, MediaAudio, MediaSourceCtor, TrackEventCtor }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, CssStyleSheet, StorageEvent, MediaVideo, MediaAudio, MediaSourceCtor, TrackEventCtor, MessageEvent }
 
 
 

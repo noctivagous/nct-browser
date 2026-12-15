@@ -1797,6 +1797,7 @@ internal sealed partial class DomBindings
                 "AnimationEvent" => state.Kind == "AnimationEvent",
                 "MediaQueryListEvent" => state.Kind == "MediaQueryListEvent",
                 "StorageEvent" => state.Kind == "StorageEvent",
+                "MessageEvent" => state.Kind == "MessageEvent",
                 "IDBVersionChangeEvent" => state.Kind == "IDBVersionChangeEvent",
                 _ => false
             });

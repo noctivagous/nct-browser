@@ -1198,6 +1198,7 @@ internal sealed partial class DomBindings
             InterfaceKind.CompositionEvent => "(function CompositionEvent(type, init) { return __nctConstructEvent(type, init, 'CompositionEvent'); })",
             InterfaceKind.MediaQueryListEvent => "(function MediaQueryListEvent(type, init) { return __nctConstructEvent(type, init, 'MediaQueryListEvent'); })",
             InterfaceKind.StorageEvent => "(function StorageEvent(type, init) { return __nctConstructEvent(type, init, 'StorageEvent'); })",
+            InterfaceKind.MessageEvent => "(function MessageEvent(type, init) { return __nctConstructEvent(type, init, 'MessageEvent'); })",
             InterfaceKind.PromiseRejectionEvent => "(function PromiseRejectionEvent(type, init) { if (!init || (typeof init !== 'object' && typeof init !== 'function') || !('promise' in init) || !('reason' in init)) throw new TypeError('PromiseRejectionEvent constructor: an init dict with promise and reason members is required.'); if (init.promise === null || (typeof init.promise !== 'object' && typeof init.promise !== 'function')) throw new TypeError('PromiseRejectionEvent constructor: the promise member must be an object.'); return __nctConstructPromiseRejectionEvent(type, init); })",
             InterfaceKind.AnimationEvent => "(function AnimationEvent(type, init) { return __nctConstructEvent(type, init, 'AnimationEvent'); })",
             InterfaceKind.DOMException => "(function DOMException(message, name) { if (!new.target) throw new TypeError('DOMException constructor: use new.'); var codes = {IndexSizeError:1,DOMStringSizeError:2,HierarchyRequestError:3,WrongDocumentError:4,InvalidCharacterError:5,NoDataAllowedError:6,NoModificationAllowedError:7,NotFoundError:8,NotSupportedError:9,InUseAttributeError:10,InvalidStateError:11,SyntaxError:12,InvalidModificationError:13,NamespaceError:14,InvalidAccessError:15,ValidationError:16,TypeMismatchError:17,SecurityError:18,NetworkError:19,AbortError:20,URLMismatchError:21,QuotaExceededError:22,TimeoutError:23,InvalidNodeTypeError:24,DataCloneError:25}; var o = {}; Object.setPrototypeOf(o, DOMException.prototype); o.message = message === undefined ? '' : String(message); o.name = name === undefined ? 'Error' : String(name); o.code = codes[o.name] || 0; return o; })",
@@ -1336,9 +1337,32 @@ internal sealed partial class DomBindings
                     JSValueProtect(ctx, area);
                 }
             }
+            if (kind == "MessageEvent")
+            {
+                var data = GetNamedProp(ctx, init, "data");
+                if (data != IntPtr.Zero)
+                {
+                    state.MessageDataValue = data;
+                    state.MessageHasData = true;
+                    if (JSValueIsObject(ctx, data)) JSValueProtect(ctx, data);
+                }
+                state.MessageOrigin = InitString(ctx, init, "origin", "");
+                state.MessageLastEventId = InitString(ctx, init, "lastEventId", "");
+                state.MessageSourceValue = InitObjectValue(ctx, init, "source");
+                var ports = GetNamedProp(ctx, init, "ports");
+                if (ports != IntPtr.Zero && JSValueIsObject(ctx, ports))
+                {
+                    state.MessagePortsValue = ports;
+                    JSValueProtect(ctx, ports);
+                }
+                else state.MessagePortsValue = MakeArray([]);
+            }
         }
+        if (kind == "MessageEvent" && state.MessagePortsValue == IntPtr.Zero)
+            state.MessagePortsValue = MakeArray([]);
         var cls = kind switch
         {
+            "MessageEvent" => messageEventClass,
             "UIEvent" => uiEventClass,
             "MouseEvent" => mouseEventClass,
             "PointerEvent" => pointerEventClass,

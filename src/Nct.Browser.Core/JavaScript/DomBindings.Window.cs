@@ -1552,6 +1552,7 @@ internal sealed partial class DomBindings
         MakeInterface("MediaQueryList", eventTargetPrototype, InterfaceKind.Illegal);
         MakeInterface("MediaQueryListEvent", eventPrototype, InterfaceKind.MediaQueryListEvent);
         MakeInterface("StorageEvent", eventPrototype, InterfaceKind.StorageEvent);
+        MakeInterface("MessageEvent", eventPrototype, InterfaceKind.MessageEvent);
         InstallElementInterfaces();
         // Section 287: the media companion surface (MSE,
         // track lists, TrackEvent, the Audio constructor,
