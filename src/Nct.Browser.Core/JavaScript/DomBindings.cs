@@ -3619,8 +3619,8 @@ internal sealed partial class DomBindings : IDisposable
         public string Direction = "inherit";
         public bool Smoothing = true;
         public string SmoothingQuality = "low";
-        // The filter property is a named, recorded no-op: stored and
-        // serialized, never applied by the adapter.
+        // The canvas 2D `filter` string, stored and serialized here
+        // and applied by the store's brush mapping (G5).
         public string Filter = "none";
         // Current transform matrix (a, b, c, d, e, f).
         public double A = 1, B = 0, C = 0, D = 1, E = 0, F = 0;

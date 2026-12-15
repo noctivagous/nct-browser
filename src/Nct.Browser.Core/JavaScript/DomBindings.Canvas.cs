@@ -200,7 +200,8 @@ internal sealed partial class DomBindings
         CanvasParseColorOr(s.Fill, new(0, 0, 0, 255)),
         s.Fill.Gradient?.Paint, s.Fill.Pattern?.Paint,
         s.GlobalAlpha, s.Composite,
-        new(s.ShadowX, s.ShadowY, s.ShadowBlur, s.ShadowColor));
+        new(s.ShadowX, s.ShadowY, s.ShadowBlur, s.ShadowColor),
+        s.Filter);
 
     private static CanvasStrokePaint CanvasStrokeOf(CanvasState s) => new(
         CanvasFillOf(s),
@@ -848,7 +849,7 @@ internal sealed partial class DomBindings
                 else CanvasThrowType(host, "imageSmoothingQuality must be 'low', 'medium' or 'high'.");
                 break;
             case "filter":
-                // Named, recorded no-op: stored and serialized, never applied.
+                // Stored and serialized here, applied by the store's brush mapping (G5).
                 if (ToManagedString(ctx, args[0]) is { } filter) s.Filter = filter;
                 break;
             case "lineWidth":

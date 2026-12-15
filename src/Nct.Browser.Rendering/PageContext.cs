@@ -321,6 +321,15 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// under the gate) and disposed with the context.</summary>
     internal List<SKImage> RetiredImages { get; } = [];
     internal Dictionary<string, (double Width, double Height)> ImageSizes { get; } = new(StringComparer.Ordinal);
+    /// <summary>Decoded variants shared by source and size (G3):
+    /// keyed by the collected src string and the variant's ACTUAL
+    /// pixel size (a codec subsample can overshoot the bucket).
+    /// Nodes point at variants through Images; a variant with no
+    /// pointing node is dropped from this map and retired. The
+    /// natural (full-decode) size per src lives alongside, so a
+    /// later layout can bucket without re-decoding the header.</summary>
+    internal Dictionary<(string Url, int Width, int Height), SKImage> SharedImages { get; } = new();
+    internal Dictionary<string, (int Width, int Height)> SharedImageNatural { get; } = new(StringComparer.Ordinal);
     /// <summary>Nodes whose current image has an intrinsic ratio
     /// but no intrinsic size (a viewBox-only SVG image): the size
     /// in ImageSizes is the rasterizer's fitted default, not a
@@ -389,7 +398,16 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// context (diagnostics/tests may observe it; the pipeline never
     /// awaits it — publication does not wait for images).</summary>
     internal Task? ImagesTask { get; set; }
+    /// <summary>The latest post-layout downsample batch (G3):
+    /// null when the last pass needed no shrink. Tests await it
+    /// the way they await ImagesTask.</summary>
+    internal Task? ImageDownsampleTask { get; set; }
     internal long ImageDiscoveryVersion { get; set; } = -1;
+
+    /// <summary>WebGL readback presentations served by the G4 hook
+    /// (diagnostics/tests read this; the GPU sharing path, when it
+    /// lands, serves presents without incrementing it).</summary>
+    internal long WebGLPresentReadbacks { get; set; }
 
     /// <summary>The latest background font collection started for
     /// this context (publication does not wait for fonts; see
@@ -781,11 +799,20 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
         FontResolver.UnregisterWebFonts(this);
         lock (ResourceGate)
         {
-            foreach (var image in Images.Values) image.Dispose();
+            // Variants are shared between nodes (G3): dispose each
+            // distinct instance once.
+            var disposed = new HashSet<SKImage>(ReferenceEqualityComparer.Instance);
+            foreach (var image in Images.Values) if (disposed.Add(image)) image.Dispose();
             Images.Clear();
-            foreach (var image in RetiredImages) image.Dispose();
+            foreach (var image in RetiredImages) if (disposed.Add(image)) image.Dispose();
             RetiredImages.Clear();
             ImageSources.Clear();
+            // Shared variants are owned through Images (live) and
+            // RetiredImages (dropped): both lists are disposed
+            // above, each distinct instance once, so the map
+            // itself is only cleared here.
+            SharedImages.Clear();
+            SharedImageNatural.Clear();
             blobUrls.Clear();
         }
         Cancellation.Dispose();

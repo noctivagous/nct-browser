@@ -78,8 +78,8 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null, IReadOnlyDictionary<int, SKPicture>? svgPictures = null, IReadOnlyDictionary<int, ComputedStyle>? textDecorations = null)
-        => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages, svgPictures, textDecorations);
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null, IReadOnlyDictionary<int, SKPicture>? svgPictures = null, IReadOnlyDictionary<int, ComputedStyle>? textDecorations = null, IReadOnlySet<int>? paintMembers = null, bool retainUnderlay = false)
+        => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages, svgPictures, textDecorations, paintMembers, retainUnderlay);
 
     internal static bool PaintProvisional(SKCanvas canvas, PageContext context, PageContext.ProvisionalState prefix,
         Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots,
@@ -96,9 +96,27 @@ public static class FragmentPainter
         return true;
     }
 
-    private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages, IReadOnlyDictionary<int, SKPicture>? svgPictures, IReadOnlyDictionary<int, ComputedStyle>? textDecorations)
+    private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages, IReadOnlySet<int>? paintMembers = null, bool retainUnderlay = false)
     {
-        if (background is { } pageBackground) canvas.Clear(pageBackground);
+        // The direct path clears the whole canvas with the page
+        // background. Retained layer surfaces reset to transparent
+        // instead: the opaque page background is union-filled over
+        // member boxes below, translucent backgrounds keep their
+        // historic full clear, and absent backgrounds reset (a
+        // reused surface must never resurrect moved content). A
+        // live composite-onto paint (retainUnderlay) touches
+        // neither: the target already carries the page background
+        // plus every earlier layer.
+        if (!retainUnderlay)
+        {
+            if (paintMembers is null)
+            {
+                if (background is { } pageBackground) canvas.Clear(pageBackground);
+            }
+            else if (background is { } layerBackground && layerBackground.Alpha != 255)
+                canvas.Clear(layerBackground);
+            else canvas.Clear(SKColors.Transparent);
+        }
         ArgumentNullException.ThrowIfNull(canvas);
         ArgumentNullException.ThrowIfNull(fragments);
         ArgumentNullException.ThrowIfNull(styles);
@@ -126,6 +144,44 @@ public static class FragmentPainter
         else transforms = null;
         if (PaintTrace.Enabled) PaintTrace.ComposeEntries = transforms?.Count ?? 0;
         if (transforms is { Count: 0 }) transforms = null;
+        if (!retainUnderlay && background is { } unionBackground && paintMembers is not null && unionBackground.Alpha == 255)
+        {
+            // Layer paints (retained surfaces) fill only their
+            // members' boxes, never the whole canvas: text renders
+            // over opaque pixels exactly like the direct paint,
+            // while unfilled gaps stay transparent so earlier
+            // filter bleed shows through in composite order (§121).
+            // The box transform and the text overhang growth match
+            // the cull test in the fragment loop, so the fill covers
+            // every pixel the paint can touch. Translucent page
+            // backgrounds keep the full clear above (stacking
+            // translucent fills would diverge); the direct path
+            // (paintMembers null) always clears.
+            using var unionFill = new SKPaint { Color = unionBackground };
+            foreach (var fillIndex in paintMembers)
+            {
+                if (fillIndex < 0 || fillIndex >= fragments.Count) continue;
+                var fillFragment = fragments[fillIndex];
+                var fillRect = fillFragment.BorderBox;
+                if (fillRect.Width <= 0 || fillRect.Height <= 0) continue;
+                var fillBox = new SKRect((float)fillRect.X, (float)fillRect.Y, (float)(fillRect.X + fillRect.Width), (float)(fillRect.Y + fillRect.Height));
+                if (transforms is not null && fillFragment.SourceNodeId is { } fillTransformId && transforms.TryGetValue(fillTransformId, out var fillMatrix))
+                    fillBox = fillMatrix.MapRect(fillBox);
+                if (fillFragment.Text is not null)
+                {
+                    // Horizontal growth only: italic/oblique overhang
+                    // genuinely exceeds the box sideways, but glyph
+                    // vertical extents live inside the line box, so a
+                    // Top-1/Bottom+1 growth would opaque-fill a pixel
+                    // row no member paints (e.g. over an earlier
+                    // filtered layer's content, §121) while the direct
+                    // paint leaves it untouched.
+                    var fillGrow = (float)Math.Max(2, (fillFragment.FontSize > 0 ? fillFragment.FontSize : 16) * 0.3);
+                    fillBox = new SKRect(fillBox.Left - fillGrow, fillBox.Top, fillBox.Right + fillGrow, fillBox.Bottom);
+                }
+                canvas.DrawRect(fillBox, unionFill);
+            }
+        }
 
         // CSS visual effects (Tier-3 slice E, Checks section 121):
         // per-fragment effect chains for filter/clip/mask groups
@@ -166,6 +222,10 @@ public static class FragmentPainter
         for (var pn = 0; pn < paintCount; pn++)
         {
             var fi = paintIndices is not null ? paintIndices[pn] : pn;
+            // Retained-layer paint: indices stay in layout space so
+            // the effect and overflow plans stay aligned; only the
+            // owning layer's members draw. A null set paints all.
+            if (paintMembers is not null && !paintMembers.Contains(fi)) continue;
             var fragment = fragments[fi];
             if (PaintTrace.Enabled) PaintTrace.Visited++;
             // content-visibility: hidden — neither paint nor hit-test;

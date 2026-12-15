@@ -115,6 +115,40 @@ internal sealed class PageAnimationState
         return next;
     }
 
+    /// <summary>Re-samples the EXISTING records at
+    /// <paramref name="now"/> without base-style reconciliation (G5
+    /// animation fast path): no new records start, no transitions
+    /// trigger, and the previous-base snapshot is untouched, so a
+    /// pure clock advance never invents or kills anything. Records
+    /// retire exactly like Update retires them. Only valid while no
+    /// style, layout, image, or frame change has landed since the
+    /// last Update — the view gates that, not this method.</summary>
+    public Dictionary<string, Dictionary<string, string>> Resample(TimeSpan now)
+    {
+        var next = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+        foreach (var record in animations.Values
+            .OrderBy(a => a.NodeId, StringComparer.Ordinal).ThenBy(a => a.Index).ToArray())
+        {
+            if (!keyframes.TryGetValue(record.Name, out var rule)) continue;
+            var local = record.Current(now);
+            var sample = AnimationClock.Sample(record.TimingSnapshot(), local);
+            if (sample.Phase == AnimationPhase.None) continue;
+            if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None)
+            {
+                animations.Remove((record.NodeId, record.Index));
+                continue;
+            }
+            foreach (var (property, value) in SampleKeyframes(rule, sample.Progress))
+            {
+                if (!next.TryGetValue(record.NodeId, out var props)) next[record.NodeId] = props = new(StringComparer.OrdinalIgnoreCase);
+                props[property] = value;
+            }
+        }
+        SampleTransitions(next, now);
+        overlay = next;
+        return next;
+    }
+
     public string? GetAnimatedValue(string nodeId, string property) =>
         overlay.TryGetValue(nodeId, out var props) && props.TryGetValue(property, out var value) ? value : null;
 

@@ -31,6 +31,7 @@
             <ScrollView x:Name="Scroller" Orientation="Both">
                 <Grid x:Name="SurfaceHost" VerticalOptions="Start" HeightRequest="600">
                     <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
+                    <skia:SKGLView x:Name="GpuView" PaintSurface="OnPaintGLSurface" HeightRequest="600" VerticalOptions="Start" IsVisible="False" />
                 </Grid>
             </ScrollView>
             <!-- The platform IME hosts: real native edit controls the

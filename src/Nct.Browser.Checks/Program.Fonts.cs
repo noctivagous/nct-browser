@@ -687,4 +687,64 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("278: skipped (native engines unavailable)");
     }
+
+    internal static async Task Section322b()
+    {
+// ---- 310. Glyph raster through the GPU surface (G1 text requirement):
+// shaped runs (PaintShapedRun) render through the GPU surface with
+// layout-identical advances: the GPU readback matches the CPU rung
+// within the recorded band and carries the same glyph ink.
+if (LexborHtmlParser.IsAvailable)
+{
+    var fontPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        p { font-size: 24px; color: rgb(10,10,10); }
+        </style></head><body>
+        <p>Shaped glyph runs on the GPU rung</p>
+        <p>Second line of text for coverage</p>
+        </body></html>
+        """;
+    var fontFetch = new StorageFetcher();
+    using var fontView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fontFetch), fontFetch, networkGrant);
+    await fontView.LoadBytesAsync(Encoding.UTF8.GetBytes(fontPage));
+    fontView.Relayout(800, 600);
+    using var fontCpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 300));
+    fontView.Paint(fontCpu.Canvas, 800);
+    fontCpu.Canvas.Flush();
+    using var fontCpuBmp = SkiaSharp.SKBitmap.FromImage(fontCpu.Snapshot());
+    using var fontGl = new Nct.Browser.Rendering.AngleGlBridge();
+    if (!Nct.Browser.Rendering.GpuSurface.TryCreate(800, 300, fontGl, out var fontGpu, out var fontGpuError) || fontGpu is null)
+    {
+        Check(false, "322: GPU surface creates for the glyph pin (" + fontGpuError + ")");
+        return;
+    }
+    using (fontGpu)
+    {
+        fontView.Paint(fontGpu, 800);
+        using var fontGpuBmp = fontGpu.Readback();
+        Check(fontGpuBmp is not null, "322: glyph fixture reads back from the GPU rung");
+        if (fontGpuBmp is null) return;
+        var cpuInk = 0;
+        var gpuInk = 0;
+        var maxDiff = 0;
+        for (var y = 0; y < 300; y += 2)
+            for (var x = 0; x < 800; x += 2)
+            {
+                var a = fontCpuBmp.GetPixel(x, y);
+                var b = fontGpuBmp.GetPixel(x, y);
+                if (a.Red < 128 || a.Green < 128 || a.Blue < 128) cpuInk++;
+                if (b.Red < 128 || b.Green < 128 || b.Blue < 128) gpuInk++;
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Red - b.Red));
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Green - b.Green));
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Blue - b.Blue));
+            }
+        Check(maxDiff <= 8, $"322: shaped runs match across rungs within the band (form {fontGpu.Kind}, max channel diff {maxDiff}, band 8)");
+        Check(gpuInk > 100 && Math.Abs(gpuInk - cpuInk) * 20 < cpuInk + 1,
+            $"322: GPU ink covers the shaped runs like CPU ink (cpu {cpuInk}, gpu {gpuInk})");
+    }
+    Console.WriteLine("Browser GPU glyph checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - GPU glyph checks not run");
+    }
 }

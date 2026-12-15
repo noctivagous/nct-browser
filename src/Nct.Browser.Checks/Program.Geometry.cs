@@ -383,4 +383,42 @@ else Console.WriteLine("120: skipped (no Lexbor/JSC)");
     }
     else Console.WriteLine("308: skipped (no Lexbor/JSC)");
     }
+
+    // ---- 314c. Animated transform measurement (G5): the
+    // recomposite-only frame republishes the sampled transforms, so
+    // script geometry follows the animation with no relayout.
+    internal static async Task Section326c()
+    {
+    if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    {
+    // Deterministic gated-path paint, as in sections 311-314:
+    // the animation fast path lives on the gated path, while
+    // the snapshot path would repaint unconditionally.
+    var savedSnapshot314c = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    try
+    {
+    var gmFetch = new StorageFetcher();
+    using var gmView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gmFetch), gmFetch, networkGrant);
+    var gmClock = new ManualClock();
+    gmView.SetAnimationClock(gmClock);
+    await gmView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<html><head><style>@keyframes mv314 { from { transform: translateX(0px); } to { transform: translateX(120px); } } #gm { width: 50px; height: 20px; margin: 10px 0 0 10px; background-color: rgb(0,0,0); animation: mv314 10s linear; }</style></head><body><div id=\"gm\"></div></body></html>"));
+    gmView.Relayout(800, 600);
+    double GmLeft() => double.Parse((string)gmView.Evaluate("String(document.getElementById('gm').getBoundingClientRect().left)")!, CultureInfo.InvariantCulture);
+    var gmBase = GmLeft();
+    using var gmSurf = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    gmView.Paint(gmSurf.Canvas, 800);
+    gmSurf.Canvas.Flush();
+    gmClock.Advance(TimeSpan.FromSeconds(5));
+    gmView.Paint(gmSurf.Canvas, 800);
+    gmSurf.Canvas.Flush();
+    Check(gmView.Layers.LastCompositeOnly, $"326: the measured animation frame re-composites with no repaint (repainted {gmView.Layers.LastRepaintedLayers})");
+    Check(Math.Abs(GmLeft() - gmBase - 60) < 1.5, $"326: the client rect follows the sampled translation (base {gmBase}, now {GmLeft()})");
+    Console.WriteLine("Browser animated transform measurement checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot314c; }
+    }
+    else Console.WriteLine("326: skipped (no Lexbor/JSC - animated transform measurement checks not run)");
+    }
 }

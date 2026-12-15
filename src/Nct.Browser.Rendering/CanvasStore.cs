@@ -22,6 +22,10 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         public required SKBitmap Bitmap;
         public required SKCanvas Canvas;
         public SKImage? Snapshot;
+        // Per-canvas mutation epoch (G4): bumped with the global
+        // epoch on every pixel-changing call, so a texture cache
+        // can version one canvas without re-uploading the rest.
+        public long Epoch;
         // The mirrored current transform (a, b, c, d, e, f), kept
         // alongside the SKCanvas matrix for hit-test inversion.
         public double[] Transform = [1, 0, 0, 1, 0, 0];
@@ -48,13 +52,15 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
             return false;
         }
         var bitmap = new SKBitmap(width, height);
-        entries[nodeId] = new Entry { Bitmap = bitmap, Canvas = new SKCanvas(bitmap) };
+        var created = entries[nodeId] = new Entry { Bitmap = bitmap, Canvas = new SKCanvas(bitmap) };
+        Touch(created);
         return true;
     }
 
     public void ResetCanvas(string nodeId)
     {
         if (Of(nodeId) is not { } entry) return;
+        Touch(entry);
         entry.Bitmap.Erase(SKColor.Empty);
         entry.Canvas.RestoreToCount(1);
         entry.Canvas.ResetMatrix();
@@ -158,6 +164,32 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
 
     private Entry? Of(string nodeId) => entries.TryGetValue(nodeId, out var entry) ? entry : null;
 
+    /// <summary>Bumped by every call that changes entry pixels
+    /// (not by state-only calls: a transform or clip without a
+    /// draw leaves every pixel untouched). The retained-layer
+    /// compositor keys canvas layers on it, so a canvas repaint
+    /// happens exactly when its bitmap changed.</summary>
+    public long MutationEpoch { get; private set; }
+
+    /// <summary>The mutation epoch of one canvas entry, for
+    /// per-canvas texture versioning (G4). Zero when the entry
+    /// does not exist.</summary>
+    public long EpochFor(string nodeId) => Of(nodeId)?.Epoch ?? 0;
+
+    private void Touch(Entry entry)
+    {
+        MutationEpoch++;
+        entry.Epoch++;
+        // The cached snapshot freezes the bitmap's pixels at
+        // creation (G4 evidence: a post-snapshot draw never reaches
+        // it, so paints and texture uploads go stale). Drop it so
+        // the next lookup snapshots the current bitmap. Safe for
+        // in-flight paints: the image is ref-counted, and a painter
+        // holding it keeps its pixels alive past our release.
+        try { entry.Snapshot?.Dispose(); } catch { }
+        entry.Snapshot = null;
+    }
+
     private static SKColor ColorOf(CanvasColor color, double alpha) =>
         new(color.R, color.G, color.B, (byte)Math.Clamp(Math.Round(color.A * alpha), 0, 255));
 
@@ -197,6 +229,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         if (Of(nodeId) is not { } entry) return;
         using var skPaint = FillBrush(paint);
         if (skPaint is null) return;
+        Touch(entry);
         entry.Canvas.DrawRect(SKRect.Create((float)x, (float)y, (float)width, (float)height), skPaint);
     }
 
@@ -205,6 +238,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         if (Of(nodeId) is not { } entry) return;
         using var skPaint = StrokeBrush(paint);
         if (skPaint is null) return;
+        Touch(entry);
         entry.Canvas.DrawRect(SKRect.Create((float)x, (float)y, (float)width, (float)height), skPaint);
     }
 
@@ -212,6 +246,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
     {
         if (Of(nodeId) is not { } entry) return;
         using var paint = new SKPaint { BlendMode = SKBlendMode.Clear };
+        Touch(entry);
         entry.Canvas.DrawRect(SKRect.Create((float)x, (float)y, (float)width, (float)height), paint);
     }
 
@@ -304,6 +339,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         using var skPath = PathOf(path, fillRule, out _);
         using var skPaint = FillBrush(paint);
         if (skPaint is null) return;
+        Touch(entry);
         entry.Canvas.DrawPath(skPath, skPaint);
     }
 
@@ -313,6 +349,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         using var skPath = PathOf(path, "nonzero", out _);
         using var skPaint = StrokeBrush(paint);
         if (skPaint is null) return;
+        Touch(entry);
         entry.Canvas.DrawPath(skPath, skPaint);
     }
 
@@ -367,6 +404,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
             : string.Equals(smoothingQuality, "high", StringComparison.Ordinal) ? SKFilterQuality.High
             : string.Equals(smoothingQuality, "medium", StringComparison.Ordinal) ? SKFilterQuality.Medium
             : SKFilterQuality.Low;
+        Touch(entry);
         entry.Canvas.DrawBitmap(bitmap, source, dest, skPaint);
     }
 
@@ -383,6 +421,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         if (Of(nodeId) is not { } entry || text.Length == 0) return;
         using var skPaint = FillBrush(paint);
         if (skPaint is null) return;
+        Touch(entry);
         PaintText(entry.Canvas, skPaint, text, x, y, maxWidth, font, align, baseline, direction);
     }
 
@@ -392,6 +431,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         if (Of(nodeId) is not { } entry || text.Length == 0) return;
         using var skPaint = StrokeBrush(paint);
         if (skPaint is null) return;
+        Touch(entry);
         PaintText(entry.Canvas, skPaint, text, x, y, maxWidth, font, align, baseline, direction);
     }
 
@@ -534,6 +574,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
                 var px = ox + rx + col; var py = oy + ry + row;
                 if (px < 0 || py < 0 || px >= entry.Bitmap.Width || py >= entry.Bitmap.Height) continue;
                 var at = 4 * ((ry + row) * width + rx + col);
+                if (row == 0 && col == 0) Touch(entry);
                 entry.Bitmap.SetPixel(px, py, new SKColor(rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]));
             }
     }
@@ -546,9 +587,10 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         return data.ToArray();
     }
 
-    /// <summary>An image over the element's live bitmap, for the
-    /// painter's lookup (draws after the snapshot still show,
-    /// since the image reads the bitmap's pixels).</summary>
+    /// <summary>An image over the element's current bitmap, for
+    /// the painter's lookup. Cached between draws and dropped by
+    /// every Touch, so a snapshot never outlives the pixels it
+    /// was taken from (a cached image freezes them).</summary>
     public SKImage? Snapshot(string nodeId) =>
         Of(nodeId) is { } entry ? entry.Snapshot ??= SKImage.FromBitmap(entry.Bitmap) : null;
 
@@ -575,7 +617,7 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
             }
             else brush.Color = ColorOf(paint.Color, paint.Alpha);
             if (brush.Shader is null && (paint.Gradient is not null || paint.Pattern is not null)) { brush.Dispose(); return null; }
-            brush.ImageFilter = ShadowFilter(paint.Shadow, paint.Alpha);
+            brush.ImageFilter = CombineFilters(ShadowFilter(paint.Shadow, paint.Alpha), CanvasCssFilter(paint.Filter));
             return brush;
         }
         catch
@@ -660,6 +702,35 @@ public sealed class CanvasStore : ICanvasBridge, IDisposable
         if (color.Alpha == 0 || (shadow.Blur <= 0 && shadow.OffsetX == 0 && shadow.OffsetY == 0)) return null;
         var sigma = (float)Math.Max(0, shadow.Blur) / 2;
         return SKImageFilter.CreateDropShadow((float)shadow.OffsetX, (float)shadow.OffsetY, sigma, sigma, color);
+    }
+
+    /// <summary>The canvas 2D `filter` string through the shared
+    /// CSS-filter mapping (G5: the parse and the compose live on
+    /// CssVisualEffects, never forked here). "none" (and any
+    /// invalid chain, per the invalid-declaration rule) parses to
+    /// null, so the brush keeps its historic pixels exactly.</summary>
+    private static SKImageFilter? CanvasCssFilter(string? raw)
+    {
+        if (CssVisualEffects.ParseFilter(raw) is not { } fns) return null;
+        try { return CssVisualEffects.ComposeImageFilters(fns); }
+        catch { return null; }
+    }
+
+    /// <summary>Combines the drop-shadow with the CSS filter: the
+    /// filter wraps the shadow (the whole drawing operation,
+    /// shadow included, is filtered). Either side may be absent;
+    /// the survivor transfers ownership to the caller.</summary>
+    private static SKImageFilter? CombineFilters(SKImageFilter? shadow, SKImageFilter? css)
+    {
+        if (shadow is null) return css;
+        if (css is null) return shadow;
+        var combined = SKImageFilter.CreateCompose(css, shadow);
+        if (!ReferenceEquals(combined, css) && !ReferenceEquals(combined, shadow))
+        {
+            try { css.Dispose(); } catch { }
+            try { shadow.Dispose(); } catch { }
+        }
+        return combined;
     }
 
     private static SKBlendMode BlendOf(string composite) => composite switch

@@ -445,6 +445,301 @@ if (LexborHtmlParser.IsAvailable)
 else Console.WriteLine("skip: lexbor unavailable - gradient checks not run");
     }
 
+    // ---- 314. radial/conic gradients (G5): painted as backend-neutral
+    // Skia shaders on both rungs. Verified by sampling painted pixels
+    // (center/edge orientation, from-rotation) and a CPU/GPU band.
+    internal static async Task Section326()
+    {
+// ---- 314. radial/conic gradients (G5)
+if (LexborHtmlParser.IsAvailable)
+{
+    var savedSnapshot314 = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    try
+    {
+    var rgPage = """
+        <html><head><style>
+        div { width: 200px; height: 100px; margin: 0 0 20px 0; }
+        #g1 { background-image: radial-gradient(circle, rgb(255,0,0), rgb(0,0,255)); }
+        #g2 { background-image: radial-gradient(ellipse 80px 30px, rgb(255,0,0), rgb(0,0,255)); }
+        #g3 { background-image: conic-gradient(rgb(255,0,0), rgb(0,0,255)); }
+        #g4 { background-image: conic-gradient(from 90deg, rgb(255,0,0), rgb(0,0,255)); }
+        </style></head><body>
+        <div id="g1"></div><div id="g2"></div><div id="g3"></div><div id="g4"></div>
+        </body></html>
+        """;
+    var rgFetch = new StorageFetcher();
+    using var rgView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), rgFetch), rgFetch, networkGrant);
+    await rgView.LoadBytesAsync(Encoding.UTF8.GetBytes(rgPage));
+    rgView.Relayout(800, 600);
+    using var rgCpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    rgView.Paint(rgCpu.Canvas, 800);
+    rgCpu.Canvas.Flush();
+    using var rgCpuBmp = SkiaSharp.SKBitmap.FromImage(rgCpu.Snapshot());
+    SkiaSharp.SKColor Rg(string id, double dx, double dy)
+    {
+        var node = rgView.Document!.Descendants(rgView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = rgView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return rgCpuBmp.GetPixel((int)(box.X + dx), (int)(box.Y + dy));
+    }
+    bool RgNear(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 12 && Math.Abs(px.Green - g) <= 12 && Math.Abs(px.Blue - b) <= 12;
+    Check(RgNear(Rg("g1", 100, 50), 255, 0, 0) && RgNear(Rg("g1", 2, 2), 0, 0, 255), $"326: radial circle runs red at the center to blue at the corner ({Rg("g1", 100, 50)}, {Rg("g1", 2, 2)})");
+    Check(RgNear(Rg("g2", 100, 50), 255, 0, 0) && RgNear(Rg("g2", 185, 50), 0, 0, 255), $"326: radial ellipse maps the radii to the end color ({Rg("g2", 100, 50)}, {Rg("g2", 185, 50)})");
+    Check(RgNear(Rg("g3", 100, 5), 255, 0, 0) && RgNear(Rg("g3", 100, 95), 128, 0, 128), $"326: conic starts red at the top and blends through the bottom ({Rg("g3", 100, 5)}, {Rg("g3", 100, 95)})");
+    var g4top = Rg("g4", 100, 5);
+    Check(RgNear(Rg("g4", 195, 50), 255, 0, 0) && g4top.Blue > 150 && g4top.Red < 110, $"326: conic from 90deg starts at the right ({Rg("g4", 195, 50)}, {g4top})");
+    var gl314 = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl314, out var gpu314, out _) && gpu314 is not null)
+    {
+        using (gpu314)
+        {
+            var rgFetch2 = new StorageFetcher();
+            using var rgView2 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), rgFetch2), rgFetch2, networkGrant);
+            await rgView2.LoadBytesAsync(Encoding.UTF8.GetBytes(rgPage));
+            rgView2.Relayout(800, 600);
+            rgView2.Paint(gpu314, 800);
+            using var rgGpuBmp = gpu314.Readback();
+            SkiaSharp.SKColor Rg2(string id, double dx, double dy)
+            {
+                var node = rgView2.Document!.Descendants(rgView2.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+                var box = rgView2.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+                return rgGpuBmp is not null ? rgGpuBmp.GetPixel((int)(box.X + dx), (int)(box.Y + dy)) : SkiaSharp.SKColor.Empty;
+            }
+            Check(rgGpuBmp is not null && RgNear(Rg2("g1", 100, 50), 255, 0, 0) && RgNear(Rg2("g3", 100, 5), 255, 0, 0), $"326: radial and conic paint on the GPU rung ({Rg2("g1", 100, 50)}, {Rg2("g3", 100, 5)})");
+            var band314 = 0;
+            if (rgGpuBmp is not null)
+                for (var y = 0; y < 500; y += 4)
+                    for (var x = 0; x < 800; x += 4)
+                    {
+                        var a = rgCpuBmp.GetPixel(x, y);
+                        var b = rgGpuBmp.GetPixel(x, y);
+                        band314 = Math.Max(band314, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                    }
+            Check(rgGpuBmp is not null && band314 <= 8, $"326: gradients match the CPU rung within band (max channel diff {band314}, band 8)");
+        }
+    }
+    else Check(false, "326: GPU surface creates on this rig for the gradient pins");
+
+    // ---- 314. filtered group on the layer surface (G5): the
+    // element's filter applies once at composite time, so an
+    // inverted red box paints cyan on both rungs within band.
+    var fxPage = """
+        <html><head><style>
+        #f1 { width: 200px; height: 100px; margin: 0; filter: invert(1); }
+        #f1in { width: 200px; height: 100px; background-color: rgb(255,0,0); }
+        </style></head><body>
+        <div id="f1"><div id="f1in"></div></div>
+        </body></html>
+        """;
+    var fxFetch = new StorageFetcher();
+    using var fxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fxFetch), fxFetch, networkGrant);
+    await fxView.LoadBytesAsync(Encoding.UTF8.GetBytes(fxPage));
+    fxView.Relayout(800, 600);
+    using var fxCpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    fxView.Paint(fxCpu.Canvas, 800);
+    fxCpu.Canvas.Flush();
+    using var fxCpuBmp = SkiaSharp.SKBitmap.FromImage(fxCpu.Snapshot());
+    SkiaSharp.SKColor Fx(string id)
+    {
+        var node = fxView.Document!.Descendants(fxView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = fxView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return fxCpuBmp.GetPixel((int)(box.X + box.Width / 2), (int)(box.Y + box.Height / 2));
+    }
+    var fxCenter = Fx("f1in");
+    Check(Math.Abs(fxCenter.Red - 0) <= 12 && Math.Abs(fxCenter.Green - 255) <= 12 && Math.Abs(fxCenter.Blue - 255) <= 12, $"326: the composited invert group paints cyan over red ({fxCenter})");
+    var gl314b = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl314b, out var gpu314b, out _) && gpu314b is not null)
+    {
+        using (gpu314b)
+        {
+            var fxFetch2 = new StorageFetcher();
+            using var fxView2 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fxFetch2), fxFetch2, networkGrant);
+            await fxView2.LoadBytesAsync(Encoding.UTF8.GetBytes(fxPage));
+            fxView2.Relayout(800, 600);
+            fxView2.Paint(gpu314b, 800);
+            using var fxGpuBmp = gpu314b.Readback();
+            SkiaSharp.SKColor Fx2()
+            {
+                var node = fxView2.Document!.Descendants(fxView2.Document.DocumentNode).First(n => n.GetAttribute("id") == "f1in");
+                var box = fxView2.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+                return fxGpuBmp is not null ? fxGpuBmp.GetPixel((int)(box.X + box.Width / 2), (int)(box.Y + box.Height / 2)) : SkiaSharp.SKColor.Empty;
+            }
+            var fxGpuCenter = Fx2();
+            Check(fxGpuBmp is not null && Math.Abs(fxGpuCenter.Red - 0) <= 12 && Math.Abs(fxGpuCenter.Green - 255) <= 12, $"326: the inverted group paints on the GPU rung ({fxGpuCenter})");
+            var fxBand = 0;
+            if (fxGpuBmp is not null)
+                for (var y = 0; y < 500; y += 4)
+                    for (var x = 0; x < 800; x += 4)
+                    {
+                        var a = fxCpuBmp.GetPixel(x, y);
+                        var b = fxGpuBmp.GetPixel(x, y);
+                        fxBand = Math.Max(fxBand, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                    }
+            Check(fxGpuBmp is not null && fxBand <= 8, $"326: the filtered group matches the CPU rung within band (max channel diff {fxBand}, band 8)");
+        }
+    }
+    else Check(false, "326: GPU surface creates on this rig for the filter pins");
+
+    // ---- 314. backdrop-filter (G5): the composite filters the
+    // beneath-content under the element. Red/blue halves under a
+    // blur+grayscale backdrop paint as ordered grays, mixed at the
+    // boundary; the GPU rung matches within band. The CPU rung runs
+    // the same composite-time backdrop (not an approximation); the
+    // band below is the evidence.
+    var bdPage = """
+        <html><head><style>
+        #bbr { width: 200px; height: 100px; margin: 0; background-color: rgb(255,0,0); }
+        #bbb { width: 100px; height: 100px; margin: -100px 0 0 100px; background-color: rgb(0,0,255); }
+        #bd { width: 100px; height: 40px; margin: -70px 0 30px 50px; backdrop-filter: blur(4px) grayscale(1); }
+        </style></head><body>
+        <div id="bbr"></div><div id="bbb"></div><div id="bd"></div>
+        </body></html>
+        """;
+    var bdFetch = new StorageFetcher();
+    using var bdView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), bdFetch), bdFetch, networkGrant);
+    await bdView.LoadBytesAsync(Encoding.UTF8.GetBytes(bdPage));
+    bdView.Relayout(800, 600);
+    using var bdCpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    bdView.Paint(bdCpu.Canvas, 800);
+    bdCpu.Canvas.Flush();
+    using var bdCpuBmp = SkiaSharp.SKBitmap.FromImage(bdCpu.Snapshot());
+    var bdNode = bdView.Document!.Descendants(bdView.Document.DocumentNode).First(n => n.GetAttribute("id") == "bd");
+    var bdBox = bdView.Layout!.Fragments.First(f => f.SourceNodeId == bdNode.Id && f.Text is null).BorderBox;
+    SkiaSharp.SKColor Bd(double dx, double dy) => bdCpuBmp.GetPixel((int)(bdBox.X + dx), (int)(bdBox.Y + dy));
+    static bool BdGray(SkiaSharp.SKColor px) => Math.Abs(px.Red - px.Green) <= 12 && Math.Abs(px.Green - px.Blue) <= 12;
+    var bdLeft = Bd(25, 20);
+    var bdRight = Bd(75, 20);
+    var bdMid = Bd(50, 20);
+    Check(BdGray(bdLeft) && bdLeft.Red >= 40 && bdLeft.Red <= 70, $"326: backdrop grayscale resolves beneath red to mid-gray ({bdLeft})");
+    Check(BdGray(bdRight) && bdRight.Red >= 8 && bdRight.Red <= 30, $"326: backdrop grayscale resolves beneath blue to dark gray ({bdRight})");
+    Check(BdGray(bdMid) && bdMid.Red > bdRight.Red && bdMid.Red < bdLeft.Red, $"326: backdrop blur mixes the boundary gray between the halves ({bdMid})");
+    var gl314c = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl314c, out var gpu314c, out _) && gpu314c is not null)
+    {
+        using (gpu314c)
+        {
+            var bdFetch2 = new StorageFetcher();
+            using var bdView2 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), bdFetch2), bdFetch2, networkGrant);
+            await bdView2.LoadBytesAsync(Encoding.UTF8.GetBytes(bdPage));
+            bdView2.Relayout(800, 600);
+            bdView2.Paint(gpu314c, 800);
+            using var bdGpuBmp = gpu314c.Readback();
+            var bdBand = 0;
+            if (bdGpuBmp is not null)
+                for (var y = 0; y < 500; y += 4)
+                    for (var x = 0; x < 800; x += 4)
+                    {
+                        var a = bdCpuBmp.GetPixel(x, y);
+                        var b = bdGpuBmp.GetPixel(x, y);
+                        bdBand = Math.Max(bdBand, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                    }
+            Check(bdGpuBmp is not null && bdBand <= 8, $"326: the backdrop paints on the GPU rung within band (max channel diff {bdBand}, band 8)");
+        }
+    }
+    else Check(false, "326: GPU surface creates on this rig for the backdrop pins");
+
+    // ---- 314. box-shadow through the GPU image-filter path (G5):
+    // shape math unchanged; the blurred shadow paints on both rungs
+    // within band, present near the edge and faded further out.
+    var shPage = """
+        <html><head><style>
+        #s1 { width: 100px; height: 60px; margin: 30px 0 0 30px; background-color: rgb(200,200,200); box-shadow: 15px 15px 12px rgb(0,0,0); }
+        </style></head><body>
+        <div id="s1"></div>
+        </body></html>
+        """;
+    var shFetch = new StorageFetcher();
+    using var shView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shFetch), shFetch, networkGrant);
+    await shView.LoadBytesAsync(Encoding.UTF8.GetBytes(shPage));
+    shView.Relayout(800, 600);
+    using var shCpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    shView.Paint(shCpu.Canvas, 800);
+    shCpu.Canvas.Flush();
+    using var shCpuBmp = SkiaSharp.SKBitmap.FromImage(shCpu.Snapshot());
+    var shNode = shView.Document!.Descendants(shView.Document.DocumentNode).First(n => n.GetAttribute("id") == "s1");
+    var shBox = shView.Layout!.Fragments.First(f => f.SourceNodeId == shNode.Id && f.Text is null).BorderBox;
+    var shNear = shCpuBmp.GetPixel((int)(shBox.X + shBox.Width + 6), (int)(shBox.Y + shBox.Height + 6));
+    var shFar = shCpuBmp.GetPixel((int)(shBox.X + shBox.Width + 25), (int)(shBox.Y + shBox.Height + 25));
+    Check(shNear.Red < 180 && shNear.Red > 5 && shFar.Red > 180, $"326: the blurred shadow is present near the edge and faded further out ({shNear}, {shFar})");
+    var gl314d = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl314d, out var gpu314d, out _) && gpu314d is not null)
+    {
+        using (gpu314d)
+        {
+            var shFetch2 = new StorageFetcher();
+            using var shView2 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shFetch2), shFetch2, networkGrant);
+            await shView2.LoadBytesAsync(Encoding.UTF8.GetBytes(shPage));
+            shView2.Relayout(800, 600);
+            shView2.Paint(gpu314d, 800);
+            using var shGpuBmp = gpu314d.Readback();
+            var shBand = 0;
+            if (shGpuBmp is not null)
+                for (var y = 0; y < 500; y += 4)
+                    for (var x = 0; x < 800; x += 4)
+                    {
+                        var a = shCpuBmp.GetPixel(x, y);
+                        var b = shGpuBmp.GetPixel(x, y);
+                        shBand = Math.Max(shBand, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                    }
+            Check(shGpuBmp is not null && shBand <= 8, $"326: the shadow matches the CPU rung within band (max channel diff {shBand}, band 8)");
+        }
+    }
+    else Check(false, "326: GPU surface creates on this rig for the shadow pins");
+
+    // ---- 314. animated transform re-composites only (G5): a
+    // keyframes translate sampled off the injected clock paints with
+    // no cascade, no layout and no retained repaint; the pixels
+    // match a full repaint within band.
+    var amPage = """
+        <html><head><style>
+        @keyframes slide314 { from { transform: translateX(0px); } to { transform: translateX(120px); } }
+        #am { width: 80px; height: 40px; margin: 20px 0 0 20px; background-color: rgb(0,128,0); animation: slide314 10s linear; }
+        </style></head><body>
+        <div id="am"></div>
+        </body></html>
+        """;
+    var amFetch = new StorageFetcher();
+    using var amView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), amFetch), amFetch, networkGrant);
+    var amClock = new ManualClock();
+    amView.SetAnimationClock(amClock);
+    await amView.LoadBytesAsync(Encoding.UTF8.GetBytes(amPage));
+    amView.Relayout(800, 600);
+    using var amT0 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    amView.Paint(amT0.Canvas, 800);
+    amT0.Canvas.Flush();
+    using var amT0Bmp = SkiaSharp.SKBitmap.FromImage(amT0.Snapshot());
+    amClock.Advance(TimeSpan.FromSeconds(5));
+    using var amFast = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    amView.Paint(amFast.Canvas, 800);
+    amFast.Canvas.Flush();
+    Check(amView.Layers.LastCompositeOnly, $"326: the animation frame re-composites with no retained repaint (repainted {amView.Layers.LastRepaintedLayers})");
+    using var amFastBmp = SkiaSharp.SKBitmap.FromImage(amFast.Snapshot());
+    var amMoved = 0;
+    for (var y = 0; y < 200; y += 4)
+        for (var x = 0; x < 400; x += 4)
+            if (!amFastBmp.GetPixel(x, y).Equals(amT0Bmp.GetPixel(x, y))) amMoved++;
+    Check(amMoved > 20, $"326: the sampled transform visibly moves pixels (differing samples {amMoved})");
+    amView.Relayout(800, 600);
+    using var amFull = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    amView.Paint(amFull.Canvas, 800);
+    amFull.Canvas.Flush();
+    using var amFullBmp = SkiaSharp.SKBitmap.FromImage(amFull.Snapshot());
+    var amBand = 0;
+    for (var y = 0; y < 500; y += 4)
+        for (var x = 0; x < 800; x += 4)
+        {
+            var a = amFastBmp.GetPixel(x, y);
+            var b = amFullBmp.GetPixel(x, y);
+            amBand = Math.Max(amBand, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+        }
+    Check(amBand <= 2, $"326: the recomposite-only frame matches a full repaint within band (max channel diff {amBand}, band 2)");
+    Console.WriteLine("Browser radial/conic gradient checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot314; }
+}
+else Console.WriteLine("skip: lexbor unavailable - radial/conic gradient checks not run");
+    }
+
     // ---- 61. box-shadow painting (Slashdot task): outer shadows below
     internal static async Task Section061()
     {
@@ -1180,7 +1475,385 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser radius/overflow checks passed");
 }
 else Console.WriteLine("skip: lexbor/JSC unavailable - radius/overflow checks not run");
+    }
+
+    internal static async Task Section310()
+    {
+// ---- 310. GPU surface (G1): the page paints identically on the GPU
+// rung; the CPU rung stays complete behind a single switch; device
+// loss falls back without a failed paint. Readback equality is
+// asserted within a per-backend band recorded here (max channel
+// diff), never by loosening the CPU band.
+if (LexborHtmlParser.IsAvailable)
+{
+    var gpuPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        #solid { width: 200px; height: 100px; background-color: rgb(200,30,30); }
+        #grad { width: 200px; height: 100px; background-image: linear-gradient(to bottom, rgb(0,0,200), rgb(0,200,0)); }
+        p { font-size: 20px; color: rgb(20,20,20); }
+        </style></head><body>
+        <div id="solid"></div><div id="grad"></div>
+        <p>GPU surface paint check</p>
+        </body></html>
+        """;
+    var gpuFetch = new StorageFetcher();
+    using var gpuView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gpuFetch), gpuFetch, networkGrant);
+    await gpuView.LoadBytesAsync(Encoding.UTF8.GetBytes(gpuPage));
+    gpuView.Relayout(800, 600);
+    using var cpuSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    gpuView.Paint(cpuSurface.Canvas, 800);
+    cpuSurface.Canvas.Flush();
+    using var cpuBitmap = SkiaSharp.SKBitmap.FromImage(cpuSurface.Snapshot());
+    using var gl = new Nct.Browser.Rendering.AngleGlBridge();
+    if (!Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl, out var gpu, out var gpuError))
+    {
+        Check(false, "322: GPU surface creates on this rig (" + gpuError + ")");
+        Console.WriteLine("Browser GPU surface checks failed at creation");
+        return;
+    }
+    using (gpu)
+    {
+        Check(gpu is not null && gpu.IsGpu && gpu.IsValid, "322: GPU surface creates valid on this rig (form " + gpu?.Kind + ")");
+        if (gpu is null) return;
+        gpuView.Paint(gpu, 800);
+        using var gpuBitmap = gpu.Readback();
+        Check(gpuBitmap is not null && gpuBitmap.Width == 800 && gpuBitmap.Height == 500,
+            "322: GPU readback produces a viewport bitmap");
+        if (gpuBitmap is null) return;
+        var cpuPx = cpuBitmap.GetPixel(100, 50);
+        var gpuPx = gpuBitmap.GetPixel(100, 50);
+        Check(cpuPx == gpuPx,
+            $"322: solid fill paints identically on both rungs (cpu={cpuPx}, gpu={gpuPx})");
+        var maxDiff = 0;
+        for (var y = 0; y < 500; y += 4)
+            for (var x = 0; x < 800; x += 4)
+            {
+                var a = cpuBitmap.GetPixel(x, y);
+                var b = gpuBitmap.GetPixel(x, y);
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Red - b.Red));
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Green - b.Green));
+                maxDiff = Math.Max(maxDiff, Math.Abs(a.Blue - b.Blue));
+            }
+        Check(maxDiff <= 8, $"322: GPU readback within the recorded band (max channel diff {maxDiff}, band 8)");
+        var nonWhite = 0;
+        for (var y = 200; y < 300; y += 2)
+            for (var x = 0; x < 800; x += 2)
+            {
+                var px = gpuBitmap.GetPixel(x, y);
+                if (px.Red < 200 || px.Green < 200 || px.Blue < 200) nonWhite++;
+            }
+        Check(nonWhite > 100, $"322: the GPU rung rasterises text and gradient ink (non-white samples {nonWhite})");
+    }
+    using var cpuSurface2 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    gpuView.Paint(cpuSurface2.Canvas, 800);
+    cpuSurface2.Canvas.Flush();
+    using var cpuPng1 = cpuSurface.Snapshot().Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+    using var cpuPng2 = cpuSurface2.Snapshot().Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+    Check(cpuPng1.ToArray().SequenceEqual(cpuPng2.ToArray()),
+        "322: the CPU rung repaints byte-identically after GPU work (fallback switch intact)");
+    using var glLoss = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, glLoss, out var gpuLoss, out _))
+    {
+        using (gpuLoss)
+        {
+            if (gpuLoss is not null)
+            {
+                gpuView.Paint(gpuLoss, 800);
+                gpuLoss.SimulateDeviceLoss();
+                Check(!gpuLoss.IsValid, "322: simulated device loss reports invalid");
+                Check(gpuLoss.Readback() is null, "322: readback after loss returns null instead of throwing");
+            }
+        }
+        using var cpuAfter = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+        gpuView.Paint(cpuAfter.Canvas, 800);
+        cpuAfter.Canvas.Flush();
+        using var cpuAfterPng = cpuAfter.Snapshot().Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        Check(cpuAfterPng.ToArray().SequenceEqual(cpuPng1.ToArray()),
+            "322: CPU paint after device loss matches the pre-loss CPU bitmap (no failed paint)");
+    }
+    else Check(false, "322: second GPU surface creates for the device-loss pin");
+    Console.WriteLine("Browser GPU surface checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - GPU surface checks not run");
+    }
+
+    internal static async Task Section311()
+    {
+// ---- 311. Retained layers (G2): scrolling and transform/opacity
+// animation frames composite without repainting any subtree, and a
+// mutation repaints only its own layer. Proven by the compositor's
+// repaint counters, not by impression.
+if (LexborHtmlParser.IsAvailable)
+{
+    // Counter pins need the gated paint path deterministically: with
+    // snapshot painting on, a contended engine gate would divert a
+    // paint to the gate-free snapshot path (pixel-identical, but the
+    // compositor's counters stay put). Off for this section, as the
+    // bail fixtures do for their deterministic paints.
+    var savedSnapshot311 = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    try
+    {
+    var layerPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        #fixed { position: fixed; top: 0; left: 0; width: 800px; height: 40px; background-color: rgb(30,30,30); }
+        #anim { width: 200px; height: 100px; background-color: rgb(200,30,30); transform: translateX(10px); }
+        #anim p { color: rgb(255,255,255); }
+        #fade { width: 200px; height: 100px; background-color: rgb(30,120,30); opacity: 0.5; }
+        #cv { width: 200px; height: 100px; }
+        .filler { height: 600px; }
+        </style></head><body>
+        <div id="fixed"></div>
+        <div id="anim"><p id="mut">layer text</p></div>
+        <div id="fade"></div>
+        <canvas id="cv" width="200" height="100"></canvas>
+        <div class="filler"></div><div class="filler"></div><div class="filler"></div><div class="filler"></div>
+        </body></html>
+        """;
+    var fetch311 = new StorageFetcher();
+    using var view311 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch311), fetch311, networkGrant);
+    await view311.LoadBytesAsync(Encoding.UTF8.GetBytes(layerPage));
+    view311.Relayout(800, 600);
+    view311.Evaluate("document.getElementById('cv').getContext('2d').fillStyle='rgb(40,40,200)'; document.getElementById('cv').getContext('2d').fillRect(0, 0, 200, 100);");
+    view311.Relayout(800, 600);
+    using var surf311 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 3000));
+    view311.Paint(surf311.Canvas, 800);
+    surf311.Canvas.Flush();
+    using var full311 = SkiaSharp.SKBitmap.FromImage(surf311.Snapshot());
+    Check(view311.Layers.LayerCount >= 5, $"323: v1 criteria assign base, transform, opacity, fixed and canvas layers (count {view311.Layers.LayerCount})");
+    view311.SetScrollOffset(0, 100);
+    using var band311 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    view311.Paint(band311.Canvas, 800, new SkiaSharp.SKRect(0, 100, 800, 700));
+    band311.Canvas.Flush();
+    Check(view311.Layers.LastCompositeOnly, "323: scrolling to a new band composites without repainting any subtree");
+    using var bandBmp = SkiaSharp.SKBitmap.FromImage(band311.Snapshot());
+    var bandInk = 0;
+    for (var y = 0; y < 600; y += 6)
+        for (var x = 0; x < 800; x += 6)
+        {
+            var px = bandBmp.GetPixel(x, y);
+            if (px.Red < 250 || px.Green < 250 || px.Blue < 250) bandInk++;
+        }
+    Check(bandInk > 100, $"323: the scrolled band shows page content (non-background samples {bandInk})");
+    view311.SetScrollOffset(0, 0);
+    view311.Paint(surf311.Canvas, 800);
+    surf311.Canvas.Flush();
+    Check(view311.Layers.LastRepaintedLayers == 0, "323: scrolling back reuses every retained layer");
+    view311.Evaluate("document.getElementById('anim').style.transform = 'translateX(120px)';");
+    view311.Relayout(800, 600);
+    view311.Paint(surf311.Canvas, 800);
+    surf311.Canvas.Flush();
+    Check(view311.Layers.LastRepaintedLayers == 0, "323: a transform animation frame composites without repainting (matrix-only update)");
+    using var movedBmp = SkiaSharp.SKBitmap.FromImage(surf311.Snapshot());
+    var movedDiff = 0;
+    for (var y = 0; y < 100; y += 4)
+        for (var x = 0; x < 400; x += 4)
+            if (!movedBmp.GetPixel(x, y).Equals(full311.GetPixel(x, y))) movedDiff++;
+    Check(movedDiff > 20, $"323: the animated transform visibly moves pixels (differing samples {movedDiff})");
+    view311.Evaluate("document.getElementById('fade').style.opacity = '0.8';");
+    view311.Relayout(800, 600);
+    view311.Paint(surf311.Canvas, 800);
+    surf311.Canvas.Flush();
+    Check(view311.Layers.LastRepaintedLayers == 0, "323: an opacity animation frame composites without repainting");
+    view311.Evaluate("document.getElementById('mut').textContent = 'mutated layer text here';");
+    view311.Relayout(800, 600);
+    view311.Paint(surf311.Canvas, 800);
+    surf311.Canvas.Flush();
+    Check(view311.Layers.LastRepaintedLayers == 1, $"323: a text mutation repaints exactly its own layer (repainted {view311.Layers.LastRepaintedLayers})");
+    Console.WriteLine("Browser retained layer checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot311; }
+}
+else Console.WriteLine("skip: lexbor unavailable - retained layer checks not run");
+    }
+
+// Images: decode-to-size, URL+size cache, texture residency (G3).
+// A 1024x768 photo shown at 200px decodes at the bucket, not the
+// natural size; the intrinsic size stays natural; same-src nodes
+// share one variant per size; the GPU rung uploads once and
+// repaints from the resident texture.
+    internal static async Task Section324()
+    {
+        if (LexborHtmlParser.IsAvailable)
+        {
+    var savedSnapshot312 = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    try
+    {
+    static string PhotoJpegDataUrl()
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(1024, 768));
+        surface.Canvas.Clear(SkiaSharp.SKColors.Red);
+        using var paint = new SkiaSharp.SKPaint { Color = SkiaSharp.SKColors.Green };
+        surface.Canvas.DrawRect(new SkiaSharp.SKRect(0, 0, 512, 768), paint);
+        surface.Canvas.Flush();
+        using var data = surface.Snapshot().Encode(SkiaSharp.SKEncodedImageFormat.Jpeg, 90);
+        return "data:image/jpeg;base64," + Convert.ToBase64String(data.ToArray());
+    }
+    static string FlatPngDataUrl(int width, int height, SkiaSharp.SKColor color)
+    {
+        using var surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(width, height));
+        surface.Canvas.Clear(color);
+        surface.Canvas.Flush();
+        using var data = surface.Snapshot().Encode(SkiaSharp.SKEncodedImageFormat.Png, 100);
+        return "data:image/png;base64," + Convert.ToBase64String(data.ToArray());
+    }
+    static string SvgDataUrl(int width, int height)
+    {
+        var svg = $"<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='{height}'><rect width='{width}' height='{height}' fill='rgb(0,200,0)'/></svg>";
+        return "data:image/svg+xml;base64," + Convert.ToBase64String(Encoding.UTF8.GetBytes(svg));
+    }
+    static async Task<bool> WaitForImagesAsync(BrowserPageView view, int expected)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < 30000)
+        {
+            var context = view.CurrentContext;
+            if (context is not null)
+            {
+                if (context.ImagesTask is { } collect) await collect;
+                if (context.ImageDownsampleTask is { } shrink) await shrink;
+                lock (context.ResourceGate) { if (context.Images.Count >= expected) return true; }
+            }
+            await Task.Delay(50);
+        }
+        return false;
+    }
+    var photoUrl = PhotoJpegDataUrl();
+    var photoPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        </style></head><body>
+        <img src="PHOTO" style="width: 200px; height: 150px;">
+        </body></html>
+        """.Replace("PHOTO", photoUrl);
+    var fetch312 = new StorageFetcher();
+    using var view312 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetch312), fetch312, networkGrant);
+    await view312.LoadBytesAsync(Encoding.UTF8.GetBytes(photoPage));
+    view312.Relayout(800, 600);
+    Check(await WaitForImagesAsync(view312, 1), "324: the photo collects");
+    var photoKey = view312.CurrentContext!.Images.Keys.Single();
+    var photoStored = view312.CurrentContext.Images[photoKey];
+    Check(photoStored.Width == 256 && photoStored.Height == 192, $"324: a 1024x768 photo shown at 200x150 decodes at the bucket (stored {photoStored.Width}x{photoStored.Height})");
+    Check(view312.CurrentContext.ImageSizes[photoKey] == (1024.0, 768.0), "324: the recorded size stays natural, not decoded");
+    Check(view312.GetIntrinsicSize(photoKey) is { } intrinsic && intrinsic == (1024.0, 768.0) && !view312.IsRatioOnly(photoKey), "324: intrinsic sizing reads the natural size");
+    var photoFragment = view312.CurrentContext.Layout!.Fragments.FirstOrDefault(f => f.SourceNodeId == photoKey);
+    Check(photoFragment is not null && Math.Abs(photoFragment.ContentBox.Width - 200) < 0.5 && Math.Abs(photoFragment.ContentBox.Height - 150) < 0.5,
+        $"324: the laid-out box keeps the CSS size (box {photoFragment?.ContentBox.Width:F1}x{photoFragment?.ContentBox.Height:F1})");
+    var sharePage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        </style></head><body>
+        <img src="PHOTO" style="width: 200px; height: 150px;">
+        <img src="PHOTO" style="width: 200px; height: 150px;">
+        <img src="PHOTO" style="width: 100px; height: 75px;">
+        </body></html>
+        """.Replace("PHOTO", photoUrl);
+    var shareFetch = new StorageFetcher();
+    using var shareView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), shareFetch), shareFetch, networkGrant);
+    await shareView.LoadBytesAsync(Encoding.UTF8.GetBytes(sharePage));
+    shareView.Relayout(800, 600);
+    Check(await WaitForImagesAsync(shareView, 3), "324: the shared page collects all three");
+    var variants = shareView.CurrentContext!.Images.Values.ToList();
+    var big = variants.Where(v => v.Width == 256 && v.Height == 192).ToList();
+    var small = variants.Where(v => !(v.Width == 256 && v.Height == 192)).ToList();
+    Check(big.Count == 2 && ReferenceEquals(big[0], big[1]), "324: same src at the same size shares one variant");
+    Check(small.Count == 1 && small[0].Width == 128 && small[0].Height == 128, $"324: same src at a smaller size gets its own variant ({small[0].Width}x{small[0].Height})");
+    var svgUrl = SvgDataUrl(800, 600);
+    var svgPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        </style></head><body>
+        <img src="SVG" style="width: 200px; height: 150px;">
+        </body></html>
+        """.Replace("SVG", svgUrl);
+    var svgFetch = new StorageFetcher();
+    using var svgView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), svgFetch), svgFetch, networkGrant);
+    await svgView.LoadBytesAsync(Encoding.UTF8.GetBytes(svgPage));
+    svgView.Relayout(800, 600);
+    Check(await WaitForImagesAsync(svgView, 1), "324: the SVG collects");
+    var svgKey = svgView.CurrentContext!.Images.Keys.Single();
+    var svgStored = svgView.CurrentContext.Images[svgKey];
+    Check(svgStored.Width == 256 && svgStored.Height == 192, $"324: an 800x600 SVG shown at 200x150 rasterizes at the bucket (stored {svgStored.Width}x{svgStored.Height})");
+    Check(svgView.CurrentContext.ImageSizes[svgKey] == (800.0, 600.0), "324: the SVG intrinsic size stays unclamped");
+    var unitBytes = Convert.FromBase64String(photoUrl.Split(',')[1]);
+    var unitFetched = new Nct.Browser.Core.FetchedPage(new Uri("about:blank"), 200, "image/jpeg", null, unitBytes);
+    var (unitImage, unitNatural) = Nct.Browser.Rendering.ImageDecoding.DecodeSized(unitFetched, 200, 150);
+    Check(unitImage is not null && unitImage.Width == 256 && unitImage.Height == 192 && unitNatural is { } un && un == (1024, 768),
+        $"324: the decode function honors a known target directly (got {unitImage?.Width}x{unitImage?.Height}, natural {unitNatural})");
+    unitImage?.Dispose();
+    var pctUrl = FlatPngDataUrl(1024, 768, SkiaSharp.SKColors.Blue);
+    var pctPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        </style></head><body>
+        <img src="PCT" style="width: 100%;">
+        </body></html>
+        """.Replace("PCT", pctUrl);
+    var pctFetch = new StorageFetcher();
+    using var pctView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pctFetch), pctFetch, networkGrant);
+    pctView.SetViewport(800, 600);
+    await pctView.LoadBytesAsync(Encoding.UTF8.GetBytes(pctPage));
+    pctView.Relayout(800, 600);
+    Check(await WaitForImagesAsync(pctView, 1), "324: the full-width PNG collects");
+    var pctKey = pctView.CurrentContext!.Images.Keys.Single();
+    var pctWide = pctView.CurrentContext.Images[pctKey];
+    // A pre-layout collect decodes full and the post-layout pass
+    // legitimately keeps it (only 1.2x over the bucket, under the
+    // 2x shrink threshold); either way the variant covers the need.
+    Check(pctWide.Width >= 832 && pctWide.Height >= 640, $"324: a full-width PNG covers its bucket (stored {pctWide.Width}x{pctWide.Height})");
+    pctView.Relayout(200, 600);
+    await WaitForImagesAsync(pctView, 1);
+    if (pctView.CurrentContext.ImageDownsampleTask is { } pctShrink) await pctShrink;
+    var pctNarrow = pctView.CurrentContext.Images[pctKey];
+    Check(pctNarrow.Width == 256 && pctNarrow.Height == 192, $"324: narrowing the viewport shrinks the stored variant (stored {pctNarrow.Width}x{pctNarrow.Height})");
+    // A fresh view: retained layers from another paint must not
+    // stand in for the texture upload this pin counts.
+    var gpuPageFetch = new StorageFetcher();
+    using var gpuPageView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), gpuPageFetch), gpuPageFetch, networkGrant);
+    await gpuPageView.LoadBytesAsync(Encoding.UTF8.GetBytes(photoPage));
+    gpuPageView.Relayout(800, 600);
+    Check(await WaitForImagesAsync(gpuPageView, 1), "324: the texture page collects");
+    using var gl312 = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl312, out var gpu312, out _))
+    {
+        using (gpu312)
+        {
+            if (gpu312 is not null)
+            {
+                // Two paints, one upload: the second paint
+                // composites the retained layer (repaint-free by
+                // the §311 rule), never re-uploading the image.
+                gpuPageView.Paint(gpu312, 800);
+                gpuPageView.Paint(gpu312, 800);
+                Check(gpu312.TextureUploads == 1, $"324: the GPU rung uploads once across repaints (uploads {gpu312.TextureUploads})");
+                using var cpu312 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+                gpuPageView.Paint(cpu312.Canvas, 800);
+                cpu312.Canvas.Flush();
+                using var cpuBmp312 = SkiaSharp.SKBitmap.FromImage(cpu312.Snapshot());
+                using var gpuBmp312 = gpu312.Readback();
+                var gpuMaxDiff = 0;
+                if (gpuBmp312 is not null)
+                    for (var y = 0; y < 500; y += 4)
+                        for (var x = 0; x < 800; x += 4)
+                        {
+                            var a = cpuBmp312.GetPixel(x, y);
+                            var b = gpuBmp312.GetPixel(x, y);
+                            gpuMaxDiff = Math.Max(gpuMaxDiff, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                        }
+                Check(gpuBmp312 is not null && gpuMaxDiff <= 8, $"324: the textured paint matches the CPU rung within band (max channel diff {gpuMaxDiff}, band 8)");
+            }
+        }
+    }
+    else Check(false, "324: GPU surface creates on this rig for the texture pins");
+    Console.WriteLine("Browser image decode checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot312; }
+}
+else Console.WriteLine("skip: lexbor unavailable - decode-to-size checks not run");
+    }
 
 // ---------------------------------------------------------------------
-    }
 }

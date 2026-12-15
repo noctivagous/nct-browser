@@ -46,6 +46,11 @@ public interface IGlBridge
     /// presentation and readPixels; null when the id is unknown.</summary>
     byte[]? ReadPixels(string contextId, int x, int y, int width, int height);
 
+    /// <summary>Drawing-buffer size for a created context id (G4:
+    /// the presentation hook sizes its readback from this); false
+    /// when the id is unknown.</summary>
+    bool TryGetContextSize(string contextId, out int width, out int height);
+
     /// <summary>Creates one GL object of the given kind; 0 when the
     /// backend cannot create it. Handles are per-context ids owned by
     /// the bridge and never cross the seam as GL types.</summary>

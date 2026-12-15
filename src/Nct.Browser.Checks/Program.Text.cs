@@ -928,4 +928,62 @@ else Console.WriteLine("skip: lexbor/JSC unavailable - spacing checks not run");
         "284: text cache: measurement-heavy layout matches uncached fragments and height");
         return Task.CompletedTask;
     }
+
+    internal static async Task Section322c()
+    {
+// ---- 310. Line-box text through the GPU surface (G1 text requirement):
+// a text-only fixture paints through Ganesh with identical advances:
+// the GPU readback matches the CPU rung within the recorded band and
+// the line boxes land on the same rows.
+if (LexborHtmlParser.IsAvailable)
+{
+    var textPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        div { font-size: 16px; color: rgb(30,30,30); line-height: 24px; }
+        </style></head><body>
+        <div>The quick brown fox jumps over the lazy dog 0123456789</div>
+        <div>Pack my box with five dozen liquor jugs</div>
+        </body></html>
+        """;
+    var textFetch = new StorageFetcher();
+    using var textView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), textFetch), textFetch, networkGrant);
+    await textView.LoadBytesAsync(Encoding.UTF8.GetBytes(textPage));
+    textView.Relayout(800, 600);
+    using var textCpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 200));
+    textView.Paint(textCpu.Canvas, 800);
+    textCpu.Canvas.Flush();
+    using var textCpuBmp = SkiaSharp.SKBitmap.FromImage(textCpu.Snapshot());
+    using var textGl = new Nct.Browser.Rendering.AngleGlBridge();
+    if (!Nct.Browser.Rendering.GpuSurface.TryCreate(800, 200, textGl, out var textGpu, out var textGpuError) || textGpu is null)
+    {
+        Check(false, "322: GPU surface creates for the text pin (" + textGpuError + ")");
+        return;
+    }
+    using (textGpu)
+    {
+        textView.Paint(textGpu, 800);
+        using var textGpuBmp = textGpu.Readback();
+        Check(textGpuBmp is not null && textGpuBmp.Width == 800 && textGpuBmp.Height == 200,
+            "322: text fixture reads back from the GPU rung at full size");
+        if (textGpuBmp is null) return;
+        int FirstInkRow(SkiaSharp.SKBitmap bmp)
+        {
+            for (var y = 0; y < 200; y++)
+                for (var x = 0; x < 800; x += 4)
+                {
+                    var px = bmp.GetPixel(x, y);
+                    if (px.Red < 128 || px.Green < 128 || px.Blue < 128) return y;
+                }
+            return -1;
+        }
+        var cpuRow = FirstInkRow(textCpuBmp);
+        var gpuRow = FirstInkRow(textGpuBmp);
+        Check(cpuRow >= 0 && gpuRow >= 0 && Math.Abs(cpuRow - gpuRow) <= 2,
+            $"322: first text row lands identically on both rungs (form {textGpu.Kind}, cpu {cpuRow}, gpu {gpuRow})");
+    }
+    Console.WriteLine("Browser GPU text checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - GPU text checks not run");
+    }
 }

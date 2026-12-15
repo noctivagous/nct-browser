@@ -62,14 +62,17 @@ public sealed class CanvasPatternPaint
 /// <summary>How a fill (or text fill, or image draw) resolves:
 /// exactly one of Color, Gradient, Pattern is live. Composite is a
 /// validated spec globalCompositeOperation string. Shadow.Blur 0
-/// with a transparent color means no shadow.</summary>
+/// with a transparent color means no shadow. Filter is the canvas
+/// 2D `filter` string ("none" for no filter), applied via the
+/// shared CSS-filter mapping in the store (G5).</summary>
 public readonly record struct CanvasFillPaint(
     CanvasColor Color,
     CanvasGradientPaint? Gradient,
     CanvasPatternPaint? Pattern,
     double Alpha,
     string Composite,
-    CanvasShadow Shadow);
+    CanvasShadow Shadow,
+    string Filter);
 
 /// <summary>A stroke: the shared fill resolution plus line shape.
 /// Dash is empty for a solid line.</summary>

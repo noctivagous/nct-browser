@@ -73,6 +73,18 @@ public static class PageScreenshot
         return data.ToArray();
     }
 
+    /// <summary>Encodes a GPU-surface readback bitmap (G1): the bitmap
+    /// already holds viewport pixels, so no picture replay is needed.
+    /// The caller owns the bitmap; the bytes own their copy.</summary>
+    public static byte[] EncodeReadback(SKBitmap bitmap, SKEncodedImageFormat format, int quality)
+    {
+        ArgumentNullException.ThrowIfNull(bitmap);
+        using var image = SKImage.FromBitmap(bitmap);
+        using var data = image.Encode(format, quality)
+            ?? throw new InvalidOperationException($"Could not encode {format} image.");
+        return data.ToArray();
+    }
+
     /// <summary>Rasterizes the picture at width x contentHeight,
     /// capped at the format's dimension limit, and encodes it.
     /// EncodedHeight is the raster's height; Truncated says the

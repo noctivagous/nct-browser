@@ -626,4 +626,47 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("124: skipped (no Lexbor/JSC)");
     }
+
+    internal static async Task Section323b()
+    {
+// ---- 311. Layer composite cost (G2 performance): animation frames on
+// the compositor path repaint nothing, so the frame cost is the
+// composite blit alone. Proven by the repaint counters.
+if (LexborHtmlParser.IsAvailable)
+{
+    // Same determinism need as Section311: counter pins require the
+    // gated paint path, never a contended-gate snapshot diversion.
+    var savedSnapshot311b = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    try
+    {
+    var perfPage = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        #slide { width: 300px; height: 80px; background-color: rgb(120,30,160); transform: translateY(0px); }
+        #ghost { width: 300px; height: 80px; background-color: rgb(30,160,120); opacity: 0.6; }
+        </style></head><body>
+        <div id="slide"><p>sliding block</p></div>
+        <div id="ghost"><p>fading block</p></div>
+        </body></html>
+        """;
+    var perfFetch = new StorageFetcher();
+    using var perfView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), perfFetch), perfFetch, networkGrant);
+    await perfView.LoadBytesAsync(Encoding.UTF8.GetBytes(perfPage));
+    perfView.Relayout(800, 600);
+    using var perfSurf = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    perfView.Paint(perfSurf.Canvas, 800);
+    perfSurf.Canvas.Flush();
+    Check(perfView.Layers.LayerCount >= 3, $"323: transform and opacity subtrees layer off the base (count {perfView.Layers.LayerCount})");
+    perfView.Evaluate("document.getElementById('slide').style.transform = 'translateY(40px)'; document.getElementById('ghost').style.opacity = '0.9';");
+    perfView.Relayout(800, 600);
+    perfView.Paint(perfSurf.Canvas, 800);
+    perfSurf.Canvas.Flush();
+    Check(perfView.Layers.LastCompositeOnly, "323: a combined transform+opacity animation frame repaints nothing (composite blit only)");
+    Console.WriteLine("Browser layer composite checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot311b; }
+}
+else Console.WriteLine("skip: lexbor unavailable - layer composite checks not run");
+    }
 }

@@ -314,4 +314,94 @@ else Console.WriteLine("221: skipped (no Lexbor) - gradient image checks not run
     }
     else Console.WriteLine("308: skipped (no Lexbor/JSC)");
     }
+
+    // ---- 313b. SVG as textures (G4): a rasterised SVG img
+    // uploads once across GPU repaints; inline SVG paints on the
+    // GPU rung within band of the CPU rung.
+    internal static async Task Section325b()
+    {
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var savedSnapshot313b = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    try
+    {
+    static async Task<bool> WaitForSvg313Async(BrowserPageView view, int expected)
+    {
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        while (watch.ElapsedMilliseconds < 30000)
+        {
+            var context = view.CurrentContext;
+            if (context is not null)
+            {
+                if (context.ImagesTask is { } collect) await collect;
+                if (context.ImageDownsampleTask is { } shrink) await shrink;
+                lock (context.ResourceGate) { if (context.Images.Count >= expected) return true; }
+            }
+            await Task.Delay(50);
+        }
+        return false;
+    }
+    var svg313 = "<svg xmlns='http://www.w3.org/2000/svg' width='200' height='100'><rect width='200' height='100' fill='rgb(200,0,0)'/></svg>";
+    var svgPage313 = """
+        <html><head><style>
+        body { margin: 0; background-color: rgb(255,255,255); }
+        </style></head><body>
+        <img src="SVG" style="width: 200px; height: 100px;">
+        </body></html>
+        """.Replace("SVG", "data:image/svg+xml;base64," + Convert.ToBase64String(Encoding.UTF8.GetBytes(svg313)));
+    var svgFetch313 = new StorageFetcher();
+    using var svgView313 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), svgFetch313), svgFetch313, networkGrant);
+    await svgView313.LoadBytesAsync(Encoding.UTF8.GetBytes(svgPage313));
+    svgView313.Relayout(800, 600);
+    Check(await WaitForSvg313Async(svgView313, 1), "325: the SVG img collects");
+    var svgImgNode = svgView313.Document!.Descendants(svgView313.Document.DocumentNode).First(n => string.Equals(n.Name, "img", StringComparison.OrdinalIgnoreCase));
+    var svgImgBox = svgView313.Layout!.Fragments.First(f => f.SourceNodeId == svgImgNode.Id && f.Text is null).BorderBox;
+    using var sgl313 = new AngleGlBridge();
+    if (GpuSurface.TryCreate(800, 500, sgl313, out var svgpu313, out _) && svgpu313 is not null)
+    {
+        using (svgpu313)
+        {
+            svgView313.Paint(svgpu313, 800);
+            svgView313.Paint(svgpu313, 800);
+            Check(svgpu313.TextureUploads == 1, $"325: the SVG img uploads once across GPU repaints (uploads {svgpu313.TextureUploads})");
+            using var svgGpuBmp = svgpu313.Readback();
+            var svgPx = svgGpuBmp is not null ? svgGpuBmp.GetPixel((int)(svgImgBox.X + 100), (int)(svgImgBox.Y + 50)) : SkiaSharp.SKColor.Empty;
+            Check(svgPx.Red > 150 && svgPx.Green < 60 && svgPx.Blue < 60, $"325: the SVG img paints from its texture (pixel {svgPx})");
+        }
+    }
+    else Check(false, "325: GPU surface creates on this rig for the SVG texture pins");
+    using var inline313View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new Grad221Fetcher()), pageCapabilities: networkGrant);
+    await inline313View.NavigateAsync(new Uri("https://svg313.test/"));
+    inline313View.Relayout(800, 600);
+    using var inlineCpu313 = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
+    inline313View.Paint(inlineCpu313.Canvas, 800);
+    inlineCpu313.Canvas.Flush();
+    using var inlineCpuBmp = SkiaSharp.SKBitmap.FromImage(inlineCpu313.Snapshot());
+    using var sig313 = new AngleGlBridge();
+    if (GpuSurface.TryCreate(800, 600, sig313, out var inlineGpu313, out _) && inlineGpu313 is not null)
+    {
+        using (inlineGpu313)
+        {
+            inline313View.Paint(inlineGpu313, 800);
+            using var inlineGpuBmp = inlineGpu313.Readback();
+            var inlineBand = 0;
+            if (inlineGpuBmp is not null)
+                for (var y = 0; y < 600; y += 4)
+                    for (var x = 0; x < 800; x += 4)
+                    {
+                        var a = inlineCpuBmp.GetPixel(x, y);
+                        var b = inlineGpuBmp.GetPixel(x, y);
+                        inlineBand = Math.Max(inlineBand, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                    }
+            Check(inlineGpuBmp is not null && inlineBand <= 8, $"325: inline SVG matches the CPU rung within band (max channel diff {inlineBand}, band 8)");
+        }
+    }
+    else Check(false, "325: GPU surface creates on this rig for the inline SVG band pin");
+    Console.WriteLine("Browser SVG presentation checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot313b; }
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - SVG presentation checks not run");
+    }
 }

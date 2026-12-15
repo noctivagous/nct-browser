@@ -156,6 +156,22 @@ sealed class CanvasFetcher : PageFetcher
             + "</script></body></html>")));
 }
 
+/// <summary>Section 313's WebGL fetcher: a 64x32 canvas plus a
+/// deferred setup hook (no context at load, so the GPU pin can
+/// create the page surface first and the canvas context joins
+/// its share group). Both rungs probe the same cleared pixel.</summary>
+sealed class Gl313Fetcher : PageFetcher
+{
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(
+            "<html><head><style>body{margin:0;background:#ffffff}canvas{display:block}</style></head><body>"
+            + "<canvas id=\"gl\" width=\"64\" height=\"32\"></canvas>"
+            + "<script>"
+            + "window.__glSetup = function() { var gl = document.getElementById('gl').getContext('webgl');"
+            + " if (!gl) return false; gl.clearColor(1, 0, 0, 1); gl.clear(0x4000); return true; };"
+            + "</script></body></html>")));
+}
+
 internal partial class Program
 {
 
@@ -302,5 +318,179 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser canvas-breadth checks passed");
 }
 else Console.WriteLine("skip: lexbor or JSC unavailable - canvas-breadth checks not run");
+    }
+
+    // ---- 313. Canvas 2D and WebGL presentation as textures (G4):
+    // a 2D canvas paints on the GPU rung from an epoch-versioned
+    // resident texture (uploaded once, re-uploaded once per redraw),
+    // getImageData reads the unchanged CPU master, and a WebGL
+    // canvas presents its drawing buffer through the readback hook
+    // on both rungs until the sharing path lands.
+    internal static async Task Section325()
+    {
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var savedSnapshot313 = BrowserPageView.SnapshotPaintEnabled;
+    BrowserPageView.SnapshotPaintEnabled = false;
+    try
+    {
+    using var c313View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new CanvasFetcher()), pageCapabilities: networkGrant);
+    await c313View.NavigateAsync(new Uri("https://canvas.test/"));
+    c313View.Relayout(800, 600);
+    var cvNode = c313View.Document!.Descendants(c313View.Document.DocumentNode).First(n => n.GetAttribute("id") == "cv");
+    var cvBox = c313View.Layout!.Fragments.First(f => f.SourceNodeId == cvNode.Id && f.Text is null).BorderBox;
+    using var gl313 = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl313, out var gpu313, out _) && gpu313 is not null)
+    {
+        using (gpu313)
+        {
+            c313View.Paint(gpu313, 800);
+            var firstPaintUploads = gpu313.CanvasTextureUploads;
+            Check(firstPaintUploads == 3, $"325: the first GPU paint uploads each canvas once (uploads {firstPaintUploads})");
+            c313View.Paint(gpu313, 800);
+            Check(gpu313.CanvasTextureUploads == firstPaintUploads, $"325: a GPU repaint uploads nothing new (uploads {gpu313.CanvasTextureUploads})");
+            var epoch313 = c313View.CurrentContext!.CanvasStore.EpochFor(cvNode.Id);
+            var snap313 = c313View.CurrentContext.CanvasStore.Snapshot(cvNode.Id);
+            Check(snap313 is not null, "325: the canvas snapshot resolves for the texture pins");
+            // The residency unit runs on a fresh surface so no paint
+            // can interleave between the two resolves: a miss followed
+            // by a hit on the same (node, epoch).
+            using var glUnit313 = new Nct.Browser.Rendering.AngleGlBridge();
+            Nct.Browser.Rendering.GpuSurface? gpuUnit313 = null;
+            if (snap313 is not null && Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, glUnit313, out var gpuUnit, out _) && gpuUnit is not null)
+                gpuUnit313 = gpuUnit;
+            if (gpuUnit313 is not null && snap313 is not null)
+            {
+                using (gpuUnit313)
+                {
+                    var uu0 = gpuUnit313.CanvasTextureUploads;
+                    var uh0 = gpuUnit313.CanvasTextureHits;
+                    var t313a = gpuUnit313.TextureForCanvas(cvNode.Id, epoch313, snap313);
+                    var t313b = gpuUnit313.TextureForCanvas(cvNode.Id, epoch313, snap313);
+                    Check(ReferenceEquals(t313a, t313b) && gpuUnit313.CanvasTextureUploads == uu0 + 1 && gpuUnit313.CanvasTextureHits == uh0 + 1,
+                        $"325: an epoch match paints the resident texture (uploads {gpuUnit313.CanvasTextureUploads}, hits {gpuUnit313.CanvasTextureHits})");
+                }
+            }
+            else Check(false, "325: GPU unit surface creates on this rig for the residency pin");
+            Check((string?)c313View.Evaluate("ctx.fillStyle='#00ff00';ctx.fillRect(50,0,50,50);var d=ctx.getImageData(75,25,1,1).data;d[0]+','+d[1]+','+d[2]+','+d[3]") == "0,255,0,255", "325: the mutation draw lands in the store bitmap");
+            c313View.Paint(gpu313, 800);
+            Check(gpu313.CanvasTextureUploads == firstPaintUploads + 1, $"325: a canvas redraw re-uploads once (uploads {gpu313.CanvasTextureUploads})");
+            using var gpuBmp313 = gpu313.Readback();
+            using var c313Cpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+            c313View.Paint(c313Cpu.Canvas, 800);
+            c313Cpu.Canvas.Flush();
+            using var cpuBmp313 = SkiaSharp.SKBitmap.FromImage(c313Cpu.Snapshot());
+            var band313 = 0;
+            if (gpuBmp313 is not null)
+                for (var y = 0; y < 500; y += 4)
+                    for (var x = 0; x < 800; x += 4)
+                    {
+                        var a = cpuBmp313.GetPixel(x, y);
+                        var b = gpuBmp313.GetPixel(x, y);
+                        band313 = Math.Max(band313, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                    }
+            Check(gpuBmp313 is not null && band313 <= 8, $"325: the textured canvas matches the CPU rung within band (max channel diff {band313}, band 8)");
+            var green313 = gpuBmp313 is not null ? gpuBmp313.GetPixel((int)(cvBox.X + 75), (int)(cvBox.Y + 25)) : SkiaSharp.SKColor.Empty;
+            Check(green313.Green > 200 && green313.Red < 60, $"325: the redrawn canvas paints on the GPU rung (pixel {green313})");
+            Check((string?)c313View.Evaluate("var d=ctx.getImageData(75,25,1,1).data;d[0]+','+d[1]+','+d[2]+','+d[3]") == "0,255,0,255",
+                "325: getImageData reads the CPU master unchanged after GPU presentation");
+        }
+    }
+    else Check(false, "325: GPU surface creates on this rig for the canvas texture pins");
+    // WebGL presents through the readback hook: a clear in the
+    // fixture script must reach both rungs' paint.
+    using var gl313View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new Gl313Fetcher()), pageCapabilities: networkGrant);
+    await gl313View.NavigateAsync(new Uri("https://gl313.test/"));
+    gl313View.Relayout(800, 600);
+    Check((bool?)gl313View.Evaluate("window.__glSetup() === true") == true, "325: the fixture GL setup ran");
+    var glNode = gl313View.Document!.Descendants(gl313View.Document.DocumentNode).First(n => n.GetAttribute("id") == "gl");
+    var glBox = gl313View.Layout!.Fragments.First(f => f.SourceNodeId == glNode.Id && f.Text is null).BorderBox;
+    using (var glCpuSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500)))
+    {
+        gl313View.Paint(glCpuSurface.Canvas, 800);
+        glCpuSurface.Canvas.Flush();
+        using var glCpuBitmap = SkiaSharp.SKBitmap.FromImage(glCpuSurface.Snapshot());
+        var glPx = glCpuBitmap.GetPixel((int)(glBox.X + 32), (int)(glBox.Y + 16));
+        Check(glPx.Red > 200 && glPx.Green < 60 && glPx.Blue < 60, $"325: the WebGL canvas presents on the CPU rung (pixel {glPx})");
+        Check(gl313View.CurrentContext!.WebGLPresentReadbacks >= 1, $"325: the CPU-rung present went through the readback hook (presents {gl313View.CurrentContext.WebGLPresentReadbacks})");
+    }
+    var glView2Fetch = new Gl313Fetcher();
+    using var gl313View2 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), glView2Fetch), glView2Fetch, networkGrant);
+    await gl313View2.NavigateAsync(new Uri("https://gl313.test/"));
+    gl313View2.Relayout(800, 600);
+    var glNode2 = gl313View2.Document!.Descendants(gl313View2.Document.DocumentNode).First(n => n.GetAttribute("id") == "gl");
+    var glBox2 = gl313View2.Layout!.Fragments.First(f => f.SourceNodeId == glNode2.Id && f.Text is null).BorderBox;
+    // The page surface comes first so the canvas context created
+    // by the setup below joins its share group (the probe path).
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl313View2.CurrentContext!.GlBridge, out var gpuGl313, out _) && gpuGl313 is not null)
+    {
+        using (gpuGl313)
+        {
+            Check((bool?)gl313View2.Evaluate("window.__glSetup() === true") == true, "325: the fixture GL setup ran on the GPU view");
+            gl313View2.Paint(gpuGl313, 800);
+            using var glGpuBmp = gpuGl313.Readback();
+            var glGpuPx = glGpuBmp is not null ? glGpuBmp.GetPixel((int)(glBox2.X + 32), (int)(glBox2.Y + 16)) : SkiaSharp.SKColor.Empty;
+            Check(glGpuPx.Red > 200 && glGpuPx.Green < 60 && glGpuPx.Blue < 60, $"325: the WebGL canvas presents on the GPU rung (pixel {glGpuPx})");
+            Check(gl313View2.CurrentContext!.WebGLPresentReadbacks == 0, $"325: the GPU rung presents WebGL without readback (readback presents {gl313View2.CurrentContext.WebGLPresentReadbacks})");
+        }
+    }
+    else Check(false, "325: GPU surface creates on this rig for the WebGL presentation pins");
+    Console.WriteLine("Browser canvas/WebGL presentation checks passed");
+    }
+    finally { BrowserPageView.SnapshotPaintEnabled = savedSnapshot313; }
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - canvas/WebGL presentation checks not run");
+    }
+
+    // ---- 314b. Canvas 2D filter (G5): the stored `filter` applies
+    // through the shared CSS-filter mapping (never forked): blur
+    // softens rect edges on the CPU master bitmap, grayscale resolves
+    // red to gray, an invalid chain paints unfiltered, and the GPU
+    // presentation textures the filtered bitmap within band.
+    internal static async Task Section326b()
+    {
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var cfView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new CanvasFetcher()), pageCapabilities: networkGrant);
+    await cfView.NavigateAsync(new Uri("https://canvas.test/"));
+    static int[] Channels(object? value) => ((string?)value ?? "").Split(',').Select(s => int.TryParse(s.Trim(), out var v) ? v : -999).ToArray();
+    var blurCenter = Channels(cfView.Evaluate("var c=document.getElementById('cv2').getContext('2d'); c.filter='blur(3px)'; c.fillStyle='#ff0000'; c.fillRect(10,10,20,20); var d=c.getImageData(20,20,1,1).data; d[0]+','+d[1]+','+d[2]+','+d[3]"));
+    Check(blurCenter is [255, 0, 0, 255], $"326: a blurred rect stays solid at its center on the master bitmap ({string.Join(',', blurCenter)})");
+    var blurEdge = Channels(cfView.Evaluate("var c=document.getElementById('cv2').getContext('2d'); var d=c.getImageData(10,10,1,1).data; d[0]+','+d[1]+','+d[2]+','+d[3]"));
+    Check(blurEdge.Length == 4 && blurEdge[0] > 0 && blurEdge[3] > 0 && (blurEdge[0] < 255 || blurEdge[3] < 255), $"326: the blur softens the rect edge ({string.Join(',', blurEdge)})");
+    var gray = Channels(cfView.Evaluate("var c=document.getElementById('cv2').getContext('2d'); c.filter='grayscale(1)'; c.fillStyle='#ff0000'; c.fillRect(40,10,20,20); var d=c.getImageData(50,20,1,1).data; d[0]+','+d[1]+','+d[2]+','+d[3]"));
+    Check(gray.Length == 4 && Math.Abs(gray[0] - gray[1]) <= 12 && Math.Abs(gray[1] - gray[2]) <= 12 && gray[0] >= 40 && gray[0] <= 70 && gray[3] == 255, $"326: grayscale resolves canvas red to gray ({string.Join(',', gray)})");
+    var bogus = Channels(cfView.Evaluate("var c=document.getElementById('cv2').getContext('2d'); c.filter='bogus(1)'; c.fillStyle='#ff0000'; c.fillRect(70,10,10,10); var d=c.getImageData(75,15,1,1).data; d[0]+','+d[1]+','+d[2]+','+d[3]"));
+    Check(bogus is [255, 0, 0, 255], $"326: an invalid filter chain paints unfiltered ({string.Join(',', bogus)})");
+    cfView.Relayout(800, 600);
+    var cfNode = cfView.Document!.Descendants(cfView.Document.DocumentNode).First(n => n.GetAttribute("id") == "cv2");
+    var cfBox = cfView.Layout!.Fragments.First(f => f.SourceNodeId == cfNode.Id && f.Text is null).BorderBox;
+    using var cfCpu = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 500));
+    cfView.Paint(cfCpu.Canvas, 800);
+    cfCpu.Canvas.Flush();
+    using var cfCpuBmp = SkiaSharp.SKBitmap.FromImage(cfCpu.Snapshot());
+    using var gl314e = new Nct.Browser.Rendering.AngleGlBridge();
+    if (Nct.Browser.Rendering.GpuSurface.TryCreate(800, 500, gl314e, out var gpu314e, out _) && gpu314e is not null)
+    {
+        using (gpu314e)
+        {
+            cfView.Paint(gpu314e, 800);
+            using var cfGpuBmp = gpu314e.Readback();
+            var cfBand = 0;
+            if (cfGpuBmp is not null)
+                for (var y = (int)cfBox.Y; y < cfBox.Y + cfBox.Height; y += 2)
+                    for (var x = (int)cfBox.X; x < cfBox.X + cfBox.Width; x += 2)
+                    {
+                        var a = cfCpuBmp.GetPixel(x, y);
+                        var b = cfGpuBmp.GetPixel(x, y);
+                        cfBand = Math.Max(cfBand, Math.Max(Math.Abs(a.Red - b.Red), Math.Max(Math.Abs(a.Green - b.Green), Math.Abs(a.Blue - b.Blue))));
+                    }
+            Check(cfGpuBmp is not null && cfBand <= 8, $"326: the filtered canvas presents on the GPU rung within band (max channel diff {cfBand}, band 8)");
+        }
+    }
+    else Check(false, "326: GPU surface creates on this rig for the canvas filter pins");
+    Console.WriteLine("Browser canvas filter checks passed");
+}
+else Console.WriteLine("skip: lexbor or JSC unavailable - canvas filter checks not run");
     }
 }

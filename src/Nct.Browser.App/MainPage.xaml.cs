@@ -90,6 +90,7 @@ public partial class MainPage : ContentPage
             BrowserDebugLog.Log("surface", $"surface height {appliedSurfaceHeight:F0} -> {want:F0} dips reason={reason} viewport={viewport:F0} content={appliedContentHeight:F0} gen={view.CurrentGeneration}");
             appliedSurfaceHeight = want;
             Surface.HeightRequest = want;
+            GpuView.HeightRequest = want;
             return true;
         }
         return false;
@@ -108,12 +109,25 @@ public partial class MainPage : ContentPage
             BrowserDebugLog.Log("surface", $"surface width {appliedSurfaceWidth:F0} -> {want:F0} dips reason={reason} viewport={viewport:F0} content={appliedContentWidth:F0} gen={view.CurrentGeneration}");
             appliedSurfaceWidth = want;
             Surface.WidthRequest = want;
+            GpuView.WidthRequest = want;
             return true;
         }
         return false;
     }
     private bool autoLoaded;
     private bool paintFailed;
+
+    /// <summary>G1 GPU rung switch (the single switch in §12.3): when
+    /// true the page paints into the SKGLView surface; any GPU failure
+    /// clears it and the CPU SKCanvasView takes over.</summary>
+    private bool useGpuSurface = true;
+
+    /// <summary>Invalidates the visible rung's view (G1 GPU/CPU switch).</summary>
+    private void InvalidatePage()
+    {
+        if (useGpuSurface) GpuView.InvalidateSurface();
+        else Surface.InvalidateSurface();
+    }
     private double lastPaintWidth, lastPaintHeight;
     private int lastAllocWidth, lastAllocHeight;
     private string? imeHostNodeId;
@@ -192,7 +206,7 @@ public partial class MainPage : ContentPage
             if (view.FocusedIsTextInput) ShowImeHostForFocused();
             else if (view.FocusedControlId is not null) { HideImeHost(); FocusCanvasForKeys(); }
             else HideImeHost();
-            Surface.InvalidateSurface();
+            InvalidatePage();
         });
         var tap = new TapGestureRecognizer();
         tap.Tapped += OnSurfaceTapped;
@@ -201,21 +215,21 @@ public partial class MainPage : ContentPage
         // :active): the view hit-tests the position and re-runs the
         // cascade when the hovered or pressed element changes.
         var pointer = new PointerGestureRecognizer();
-        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X + Scroller.ScrollX, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
-        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X + Scroller.ScrollX, p.Y + Scroller.ScrollY)) Surface.InvalidateSurface(); };
-        pointer.PointerReleased += (_, _) => { if (view.PointerReleased()) Surface.InvalidateSurface(); };
-        pointer.PointerExited += (_, _) => { if (view.PointerExited()) Surface.InvalidateSurface(); };
+        pointer.PointerMoved += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerMoved(p.X + Scroller.ScrollX, p.Y + Scroller.ScrollY)) InvalidatePage(); };
+        pointer.PointerPressed += (_, e) => { if (e.GetPosition(Surface) is { } p && view.PointerPressed(p.X + Scroller.ScrollX, p.Y + Scroller.ScrollY)) InvalidatePage(); };
+        pointer.PointerReleased += (_, _) => { if (view.PointerReleased()) InvalidatePage(); };
+        pointer.PointerExited += (_, _) => { if (view.PointerExited()) InvalidatePage(); };
         Surface.GestureRecognizers.Add(pointer);
         DebugBridge.Current.View = view;
         DebugBridge.Current.Navigate = uri => NavigateToAsync(uri);
         DebugBridge.Current.SurfaceSize = () => (lastPaintWidth, lastPaintHeight);
         ImeEntry.TextChanged += OnImeHostTextChanged;
         ImeEditor.TextChanged += OnImeHostTextChanged;
-        ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) Surface.InvalidateSurface(); };
+        ImeEntry.Completed += (_, _) => { if (view.SendKey("Enter")) InvalidatePage(); };
         ImeEntry.Unfocused += (_, _) => HideImeHost();
         ImeEditor.Unfocused += (_, _) => HideImeHost();
-        Scroller.Scrolled += (_, e) => { view.CompleteProvisionalForInput(); WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; Surface.TranslationX = e.ScrollX; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); Surface.InvalidateSurface(); };
-        Scroller.SizeChanged += (_, _) => { UpdateScrollBarVisibility(); if (ApplySurfaceHeight("scroller-resize") | ApplySurfaceWidth("scroller-resize")) Surface.InvalidateSurface(); };
+        Scroller.Scrolled += (_, e) => { view.CompleteProvisionalForInput(); WheelTrace.Log($"scrolled y={e.ScrollY:F1} x={e.ScrollX:F1}"); HideImeHost(); Surface.TranslationY = e.ScrollY; Surface.TranslationX = e.ScrollX; GpuView.TranslationY = e.ScrollY; GpuView.TranslationX = e.ScrollX; view.SetScrollOffset(Scroller.ScrollX, e.ScrollY); InvalidatePage(); };
+        Scroller.SizeChanged += (_, _) => { UpdateScrollBarVisibility(); if (ApplySurfaceHeight("scroller-resize") | ApplySurfaceWidth("scroller-resize")) InvalidatePage(); };
         AttachScrollInputCapture();
         AttachKeyboardCapture();
         BrowserDebugLog.Log("shell", "main page created; debug bridge registered");
@@ -237,7 +251,7 @@ public partial class MainPage : ContentPage
 
     private void CompleteBeforeScrollInput()
     {
-        if (view.CompleteProvisionalForInput()) Surface.InvalidateSurface();
+        if (view.CompleteProvisionalForInput()) InvalidatePage();
     }
 
     // Physical keyboard for form controls: the canvas's native element
@@ -276,13 +290,13 @@ public partial class MainPage : ContentPage
             Windows.System.VirtualKey.Space when !view.FocusedIsTextInput => " ",
             _ => null,
         };
-        if (key is not null && view.SendKey(key)) { e.Handled = true; Surface.InvalidateSurface(); }
+        if (key is not null && view.SendKey(key)) { e.Handled = true; InvalidatePage(); }
     }
 
     private void OnNativeCharacterReceived(object sender, Microsoft.UI.Xaml.Input.CharacterReceivedRoutedEventArgs e)
     {
         var ch = e.Character;
-        if (ch >= ' ' && ch != '' && view.InsertText(ch.ToString())) Surface.InvalidateSurface();
+        if (ch >= ' ' && ch != '' && view.InsertText(ch.ToString())) InvalidatePage();
     }
 
     private void FocusCanvasForKeys()
@@ -298,7 +312,7 @@ public partial class MainPage : ContentPage
         // task that changed the document makes the next paint relayout.
         Dispatcher.StartTimer(TimeSpan.FromMilliseconds(100), () =>
         {
-            try { if ((BrowserPageView.SnapshotPaintEnabled ? view.PumpScriptTasksNonBlocking() : view.PumpScriptTasks()) > 0) Surface.InvalidateSurface(); }
+            try { if ((BrowserPageView.SnapshotPaintEnabled ? view.PumpScriptTasksNonBlocking() : view.PumpScriptTasks()) > 0) InvalidatePage(); }
             catch (Exception ex) { BrowserDebugLog.LogException("shell", ex); }
             return true;
         });
@@ -608,7 +622,7 @@ public partial class MainPage : ContentPage
         // the await parked here, the surface was never invalidated, and
         // navigated pages kept the previous paint / no paint at all).
         BrowserDebugLog.Log("shell", $"navigation settled; invalidating surface (hostHeightRequest={SurfaceHost.HeightRequest})");
-        Surface.InvalidateSurface();
+        InvalidatePage();
         _ = Scroller.ScrollToAsync(0, 0, false);
     }
 
@@ -683,6 +697,50 @@ public partial class MainPage : ContentPage
         }
     }
 
+    /// <summary>G1 GPU paint path: wraps the SKGLView surface (the view
+    /// owns the GRContext) and paints the same page through the
+    /// surface abstraction. Any failure disables the rung and falls
+    /// back to CPU without losing the page.</summary>
+    private void OnPaintGLSurface(object? sender, SKPaintGLSurfaceEventArgs e)
+    {
+        if (!useGpuSurface) return;
+        try
+        {
+            WheelTrace.Log($"paintGLSurface enter scrollY={Scroller.ScrollY:F1} size={e.Info.Width}x{e.Info.Height}");
+            var gpu = GpuSurface.Wrap(e.Surface);
+            try
+            {
+                float scrollYPx = (float)(Scroller.ScrollY * Density);
+                float scrollXPx = (float)(Scroller.ScrollX * Density);
+                gpu.Canvas.Translate(-scrollXPx, -scrollYPx);
+                var visibleRect = new SkiaSharp.SKRect(scrollXPx, scrollYPx, scrollXPx + e.Info.Width, scrollYPx + e.Info.Height);
+                view.Paint(gpu, e.Info.Width, visibleRect);
+            }
+            finally { gpu.Dispose(); }
+        }
+        catch (Exception ex)
+        {
+            BrowserDebugLog.LogException("paint-gpu", ex);
+            FallBackToCpu("paint exception: " + ex.Message);
+        }
+    }
+
+    /// <summary>Disables the GPU rung and shows the CPU surface (G1
+    /// device-loss / failure path). Idempotent; safe from any thread
+    /// through the main thread hop.</summary>
+    private void FallBackToCpu(string reason)
+    {
+        if (!useGpuSurface) return;
+        useGpuSurface = false;
+        BrowserDebugLog.Log("surface", $"GPU rung disabled, CPU fallback ({reason})");
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            GpuView.IsVisible = false;
+            Surface.IsVisible = true;
+            InvalidatePage();
+        });
+    }
+
     private void OnSurfaceTapped(object? sender, TappedEventArgs e)
     {
         var position = e.GetPosition(Surface);
@@ -698,12 +756,12 @@ public partial class MainPage : ContentPage
             // anything here from pre-dispatch state would act on a
             // click the page has not seen - including navigating a
             // link the page would have prevented.
-            Surface.InvalidateSurface();
+            InvalidatePage();
             return;
         }
         if (clickPrevented)
         {
-            Surface.InvalidateSurface();
+            InvalidatePage();
             return; // a listener prevented the default action
         }
         if (view.FocusedControlId is { } focusedId
@@ -712,7 +770,7 @@ public partial class MainPage : ContentPage
             // A file control's activation is the platform picker; the
             // host holds the chosen name only, never the contents.
             _ = PickFileAsync(focusedId);
-            Surface.InvalidateSurface();
+            InvalidatePage();
             return;
         }
         if (view.FocusedIsTextInput)
@@ -720,7 +778,7 @@ public partial class MainPage : ContentPage
             // A text control has the page's focus: the native edit
             // host takes the keyboard (and the IME) over it.
             ShowImeHostForFocused();
-            Surface.InvalidateSurface();
+            InvalidatePage();
             return;
         }
         if (view.FocusedControlId is not null)
@@ -729,7 +787,7 @@ public partial class MainPage : ContentPage
             // give the canvas the keyboard.
             HideImeHost();
             FocusCanvasForKeys();
-            Surface.InvalidateSurface();
+            InvalidatePage();
             return;
         }
         HideImeHost();
@@ -738,7 +796,7 @@ public partial class MainPage : ContentPage
             UrlEntry.Text = link;
             _ = NavigateToAsync(uri);
         }
-        else Surface.InvalidateSurface();
+        else InvalidatePage();
     }
 
     // ---- The platform IME host -----------------------------------
@@ -800,7 +858,7 @@ public partial class MainPage : ContentPage
         string text; int caret;
         if (sender == ImeEditor) { text = ImeEditor.Text ?? ""; caret = ImeEditor.CursorPosition; }
         else { text = ImeEntry.Text ?? ""; caret = ImeEntry.CursorPosition; }
-        if (view.SyncTextFromHost(id, text, caret)) Surface.InvalidateSurface();
+        if (view.SyncTextFromHost(id, text, caret)) InvalidatePage();
     }
 
     private static string? MediaTypeFor(string fileName) => System.IO.Path.GetExtension(fileName).ToLowerInvariant() switch
@@ -838,7 +896,7 @@ public partial class MainPage : ContentPage
             // there); outside it, it is the direct SetControlFile
             // call this always was.
             if (view.SetControlFileFromPicker(nodeId, picked.FileName, bytes, MediaTypeFor(picked.FileName)))
-                Surface.InvalidateSurface();
+                InvalidatePage();
         }
         catch (Exception ex)
         {

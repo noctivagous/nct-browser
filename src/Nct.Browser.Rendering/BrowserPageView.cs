@@ -91,6 +91,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private PageContext? building;
     private int latestGeneration;
 
+    /// <summary>The retained-layer compositor (G2). Owned per view and
+    /// reset on context change; the §311 pins read its repaint counters.
+    /// PaintCanvas routes the non-snapshot main path through it.</summary>
+    internal Compositor Layers { get; } = new();
+    private PageContext? compositorContext;
+
     // Session history for this browsing context, owned by the view
     // because it outlives every document realm: cross-document
     // entries are appended at publish, pushState adds entries that
@@ -1162,6 +1168,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
             context.Timing.LoadEventStartMs = context.Clock.ElapsedMilliseconds;
             context.Timing.LoadEventEndMs = context.Clock.ElapsedMilliseconds;
+            LogNavigationMemory(context);
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
         }
@@ -1256,6 +1263,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Timing.DomCompleteMs = context.Clock.ElapsedMilliseconds;
             context.Timing.LoadEventStartMs = context.Clock.ElapsedMilliseconds;
             context.Timing.LoadEventEndMs = context.Clock.ElapsedMilliseconds;
+            LogNavigationMemory(context);
             context.Trace.End(context.TraceRoot);
             return result.Diagnostics;
         }
@@ -1618,11 +1626,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// on the caller's thread as (node id, src) pairs. Collection runs
     /// on background tasks while scripts may mutate the document, so
     /// the enumeration never happens on a worker thread.</summary>
-    private List<(string NodeId, string Src, PageScriptCorsMode Cors)> SnapshotImageTargets(PageContext context)
+    private List<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> SnapshotImageTargets(PageContext context)
     {
-        var targets = new List<(string, string, PageScriptCorsMode)>();
+        var targets = new List<(string, string, PageScriptCorsMode, int, int)>();
         var document = context.Document;
         if (document is null) return targets;
+        var displays = DisplaySizesFor(context);
         double viewportWidth = LastViewportWidth > 0 ? LastViewportWidth : 1024;
         double viewportHeight = LastViewportHeight > 0 ? LastViewportHeight : 768;
         foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
@@ -1642,7 +1651,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // does) -- snapshotted with the URL (the DS4 rule).
             var cors = isInputImage ? PageScriptCorsMode.None
                 : Nct.Browser.Core.JavaScript.SubresourceCorsMode.FromCrossoriginAttribute(element.GetAttribute("crossorigin"));
-            if (src is { Length: > 0 }) targets.Add((element.Id, src, cors));
+            if (src is { Length: > 0 })
+            {
+                displays.TryGetValue(element.Id, out var imgBox);
+                targets.Add((element.Id, src, cors, imgBox.W, imgBox.H));
+            }
         }
         // Background layer images are collection targets too, keyed
         // by layer (BackgroundPaint.BackgroundKey): this same pass
@@ -1663,7 +1676,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var layers = BackgroundPaint.SplitLayers(backgroundImage);
                 for (int layerIndex = 0; layerIndex < layers.Count; layerIndex++)
                     if (BackgroundPaint.ExtractUrl(layers[layerIndex]) is { Length: > 0 } url)
-                        targets.Add((BackgroundPaint.BackgroundKey(element.Id, layerIndex), url, PageScriptCorsMode.None));
+                    {
+                        displays.TryGetValue(element.Id, out var bgBox);
+                        targets.Add((BackgroundPaint.BackgroundKey(element.Id, layerIndex), url, PageScriptCorsMode.None, bgBox.W, bgBox.H));
+                    }
             }
         }
         // Mask layer images likewise: the first mask layer's url()
@@ -1678,10 +1694,44 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (maskImage is null) continue;
                 var maskLayers = BackgroundPaint.SplitLayers(maskImage);
                 if (maskLayers.Count > 0 && BackgroundPaint.ExtractUrl(maskLayers[0]) is { Length: > 0 } maskUrl)
-                    targets.Add((BackgroundPaint.MaskKey(element.Id), maskUrl, PageScriptCorsMode.None));
+                {
+                    displays.TryGetValue(element.Id, out var maskBox);
+                    targets.Add((BackgroundPaint.MaskKey(element.Id), maskUrl, PageScriptCorsMode.None, maskBox.W, maskBox.H));
+                }
             }
         }
         return targets;
+    }
+
+    /// <summary>First content-box size per node id from the latest
+    /// published layout (G3): the layout-intended display size each
+    /// collection target decodes toward. Empty when no layout is
+    /// published yet — those targets decode full, today's
+    /// behavior. Replaced elements never split, so first-wins is
+    /// the node's box.</summary>
+    private static Dictionary<string, (int W, int H)> DisplaySizesFor(PageContext context)
+    {
+        var sizes = new Dictionary<string, (int W, int H)>(StringComparer.Ordinal);
+        var layout = context.Layout;
+        if (layout is null) return sizes;
+        foreach (var fragment in layout.Fragments)
+        {
+            if (fragment.SourceNodeId is not { } id) continue;
+            if (sizes.ContainsKey(id)) continue;
+            var w = (int)Math.Ceiling(fragment.ContentBox.Width);
+            var h = (int)Math.Ceiling(fragment.ContentBox.Height);
+            if (w > 0 && h > 0) sizes[id] = (w, h);
+        }
+        return sizes;
+    }
+
+    /// <summary>The element behind a collected-image key: img (and
+    /// image-input) targets are node ids; background and mask layer
+    /// targets suffix the element id after a separator.</summary>
+    private static string ElementIdForImageKey(string nodeId)
+    {
+        var cut = nodeId.IndexOf('\u0001');
+        return cut < 0 ? nodeId : nodeId[..cut];
     }
 
     /// <summary>Starts (or queues) an image collection pass for the
@@ -1906,7 +1956,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         });
     }
 
-    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors)> targets, Uri? baseUri, CancellationToken cancellationToken, bool postScript = false)
+    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> targets, Uri? baseUri, CancellationToken cancellationToken, bool postScript = false)
     {
         if (!WorkSchedulerEnabled)
         {
@@ -1955,14 +2005,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 },
             });
 
-        async Task AcceptAsync(string nodeId, string src, WorkHandle<FetchedPage> fetchHandle)
+        async Task AcceptAsync(string nodeId, string src, WorkHandle<FetchedPage> fetchHandle, int displayW, int displayH)
         {
             try
             {
                 var fetched = await fetchHandle.Result;
                 if (context.Token.IsCancellationRequested) return;
                 await decodeGate.WaitAsync(cancellationToken);
-                var decode = workScheduler.Enqueue(new WorkRequest<SKImage?>
+                var decode = workScheduler.Enqueue(new WorkRequest<(SKImage? Image, (int W, int H)? Natural)>
                 {
                     Name = $"Decode image: {src}",
                     PageKey = context,
@@ -1976,25 +2026,28 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     // item Cancelled and the result is not
                     // delivered — the discard path owns the native
                     // image then, so it is disposed, never dropped.
-                    DiscardResult = decodedImage => decodedImage?.Dispose(),
+                    DiscardResult = decoded => decoded.Image?.Dispose(),
                     Run = token =>
                     {
                         var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
-                        SKImage? image;
-                        try { image = ImageDecoding.Decode(fetched); }
+                        var decodeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+                        (SKImage? Image, (int W, int H)? Natural) decoded;
+                        try { decoded = ImageDecoding.DecodeSized(fetched, displayW, displayH); }
                         catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
-                        if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); return Task.FromResult<SKImage?>(null); }
+                        if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); return Task.FromResult<(SKImage?, (int, int)?)>((null, decoded.Natural)); }
+                        var image = decoded.Image;
                         // A decode that finishes after cancellation
                         // disposes its own result: the scheduler
                         // drops a cancelled item's result, and an
                         // SKImage is a native resource.
                         if (token.IsCancellationRequested) { image.Dispose(); throw new OperationCanceledException(token); }
-                        context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}");
-                        return Task.FromResult<SKImage?>(image);
+                        context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}, {(long)image.Width * image.Height * 4} bytes");
+                        if (decodeWatch is not null) { decodeWatch.Stop(); BrowserDebugLog.Log("decode", $"src={src} {image.Width}x{image.Height} {(long)image.Width * image.Height * 4}B {decodeWatch.ElapsedMilliseconds}ms"); }
+                        return Task.FromResult<(SKImage?, (int, int)?)>(decoded);
                     },
                 });
-                SKImage? image;
-                try { image = await decode.Result; }
+                (SKImage? Image, (int W, int H)? Natural) decoded;
+                try { decoded = await decode.Result; }
                 catch (OperationCanceledException)
                 {
                     if (decode.CancelReason == "queue full")
@@ -2002,25 +2055,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     throw;
                 }
                 finally { decodeGate.Release(); }
-                if (image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
-                bool accepted;
-                lock (context.ResourceGate)
-                {
-                    accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
-                    if (accepted) AcceptImage(context, nodeId, src, image, SvgImageRasterizer.IsRatioOnly(fetched));
-                }
-                if (!accepted) { image.Dispose(); return; }
-                if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+                if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
+                AcceptDecodedResult(context, nodeId, src, decoded.Image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
             }
             catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
             catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
         }
 
         var outstanding = new List<WorkHandle<FetchedPage>>();
-        foreach (var (nodeId, src, cors) in targets)
+        foreach (var (nodeId, src, cors, displayW, displayH) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
-            lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
+            if (ResolveCollected(context, nodeId, src, displayW, displayH)) continue;
             if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
@@ -2044,7 +2090,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 byUri[(target.AbsoluteUri, cors)] = fetchHandle;
                 outstanding.Add(fetchHandle);
             }
-            pending.Add(AcceptAsync(nodeId, src, fetchHandle));
+            pending.Add(AcceptAsync(nodeId, src, fetchHandle, displayW, displayH));
         }
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
@@ -2058,7 +2104,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// mode), decode inline on the accept continuation (unbounded).
     /// Acceptance, diagnostics and the pass tail are identical to
     /// the scheduler path's.</summary>
-    private async Task CollectImagesLegacyAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors)> targets, Uri? baseUri, CancellationToken cancellationToken)
+    private async Task CollectImagesLegacyAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> targets, Uri? baseUri, CancellationToken cancellationToken)
     {
         var fetchGate = new SemaphoreSlim(4);
         var byUri = new Dictionary<(string Uri, PageScriptCorsMode Cors), Task<FetchedPage>>();
@@ -2076,35 +2122,36 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
         }
 
-        async Task AcceptAsync(string nodeId, string src, Task<FetchedPage> fetchTask)
+        async Task AcceptAsync(string nodeId, string src, Task<FetchedPage> fetchTask, int displayW, int displayH)
         {
             try
             {
                 var fetched = await fetchTask;
                 if (context.Token.IsCancellationRequested) return;
                 var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
-                SKImage? image;
-                try { image = ImageDecoding.Decode(fetched); }
+                var decodeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+                (SKImage? Image, (int W, int H)? Natural) decoded;
+                try { decoded = ImageDecoding.DecodeSized(fetched, displayW, displayH); }
                 catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
-                if (image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
-                context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}");
-                bool accepted;
-                lock (context.ResourceGate)
-                {
-                    accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
-                    if (accepted) AcceptImage(context, nodeId, src, image, SvgImageRasterizer.IsRatioOnly(fetched));
-                }
-                if (!accepted) { image.Dispose(); return; }
-                if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+                if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
+                var image = decoded.Image;
+                context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}, {(long)image.Width * image.Height * 4} bytes");
+                // Dims are read before the accept: a concurrent
+                // same-bucket decode shares the first stored
+                // variant and disposes this one (dedup).
+                var acceptedW = image.Width;
+                var acceptedH = image.Height;
+                var accepted = AcceptDecodedResult(context, nodeId, src, image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
+                if (decodeWatch is not null && accepted) { decodeWatch.Stop(); BrowserDebugLog.Log("decode", $"src={src} {acceptedW}x{acceptedH} {(long)acceptedW * acceptedH * 4}B {decodeWatch.ElapsedMilliseconds}ms"); }
             }
             catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
             catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
         }
 
-        foreach (var (nodeId, src, cors) in targets)
+        foreach (var (nodeId, src, cors, displayW, displayH) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
-            lock (context.ResourceGate) { if (ImageSourceMatches(context, nodeId, src)) continue; }
+            if (ResolveCollected(context, nodeId, src, displayW, displayH)) continue;
             if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
             if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
             var target = new Uri(baseUri, src);
@@ -2113,7 +2160,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 fetchTask = FetchSharedAsync(target, cors);
                 byUri[(target.AbsoluteUri, cors)] = fetchTask;
             }
-            pending.Add(AcceptAsync(nodeId, src, fetchTask));
+            pending.Add(AcceptAsync(nodeId, src, fetchTask, displayW, displayH));
         }
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
@@ -2130,9 +2177,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// request is made (the checked transport rightly refuses
     /// non-HTTP(S) page requests; a data: URL is not a request).
     /// The payload is size-capped before decoding, and diagnostics
-    /// name only the URL's metadata, never its payload. Repeated
-    /// elements naming the same data: URL decode independently —
-    /// data: payloads are page-authored bytes, typically tiny.</summary>
+    /// name only the URL's metadata, never its payload. A repeated
+    /// data: URL shares one decoded variant like any other src
+    /// (G3): the bytes are identical, so the image is too.</summary>
     private void AcceptDataUriImage(PageContext context, string nodeId, string src)
     {
         var comma = src.IndexOf(',');
@@ -2153,19 +2200,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); return; }
         var mediaType = meta.Split(';')[0];
         var fetched = new FetchedPage(new Uri("about:blank"), 200, mediaType.Length > 0 ? mediaType : null, null, bytes);
-        SKImage? image;
-        try { image = ImageDecoding.Decode(fetched); }
+        var displays = DisplaySizesFor(context);
+        displays.TryGetValue(ElementIdForImageKey(nodeId), out var display);
+        var decodeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        (SKImage? Image, (int W, int H)? Natural) decoded;
+        try { decoded = ImageDecoding.DecodeSized(fetched, display.W, display.H); }
         catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); return; }
-        if (image is null) { AddImageDiagnostic(context, $"image did not decode ({label})"); return; }
-        bool accepted;
-        lock (context.ResourceGate)
-        {
-            accepted = !context.IsDisposed && !ImageSourceMatches(context, nodeId, src);
-            if (accepted) AcceptImage(context, nodeId, src, image, SvgImageRasterizer.IsRatioOnly(fetched));
-        }
-        if (!accepted) { image.Dispose(); return; }
-        if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+        if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode ({label})"); return; }
+        var dataImage = decoded.Image;
+        // Data-URL decodes log like worker decodes (G3): they were
+        // previously invisible to the decoded-bytes figures, which
+        // would undercount every inline image.
+        if (decodeWatch is not null) { decodeWatch.Stop(); BrowserDebugLog.Log("decode", $"src={src} {dataImage.Width}x{dataImage.Height} {(long)dataImage.Width * dataImage.Height * 4}B {decodeWatch.ElapsedMilliseconds}ms"); }
+        AcceptDecodedResult(context, nodeId, src, dataImage, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
     }
+
+    /// <summary>G0 baseline: managed + native memory at navigation
+    /// completion (DomComplete). Milestone-frequency, unconditional
+    /// like the neighbouring nav lines; the harness reads the
+    /// "memory" category for the peak-memory table.</summary>
+    private static void LogNavigationMemory(PageContext context) =>
+        BrowserDebugLog.Log("memory", $"gen={context.Generation} managed={System.GC.GetTotalMemory(false)} working={System.Diagnostics.Process.GetCurrentProcess().WorkingSet64}");
 
     /// <summary>Whether the node's collected image already comes
     /// from this source. Callers hold the resource gate.</summary>
@@ -2179,7 +2234,79 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static Func<string, SKImage?> ImageLookupFor(PageContext context) => nodeId =>
     {
         lock (context.ResourceGate) { if (context.Images.TryGetValue(nodeId, out var image)) return image; }
+        return context.CanvasStore.Snapshot(nodeId) ?? WebGLPresentFor(context, nodeId);
+    };
+
+    /// <summary>WebGL presentation hook (G4): a canvas that holds a
+    /// GL context has no CanvasStore entry of its own, so the paint
+    /// presents the drawing buffer through the v1 readback path the
+    /// bridge documents (ReadPixels into the store bitmap, then the
+    /// ordinary snapshot). The node id doubles as the bridge
+    /// context id. Null when the node holds no GL context or the
+    /// readback fails, and the canvas then paints nothing. The GPU
+    /// rung replaces this per-paint readback with sharing (or keeps
+    /// it under the recorded partial-stop).</summary>
+    private static SKImage? WebGLPresentFor(PageContext context, string nodeId)
+    {
+        if (context.IsDisposed) return null;
+        var gl = context.GlBridge;
+        if (!gl.TryGetContextSize(nodeId, out var width, out var height)) return null;
+        if (width <= 0 || height <= 0 || width > 4096 || height > 4096) return null;
+        var rgba = gl.ReadPixels(nodeId, 0, 0, width, height);
+        if (rgba is null || rgba.Length != 4 * width * height) return null;
+        if (!context.CanvasStore.EnsureStore(nodeId, width, height)) return null;
+        context.CanvasStore.PutPixels(nodeId, rgba, width, height, 0, 0, 0, 0, width, height);
+        context.WebGLPresentReadbacks++;
+        BrowserDebugLog.Log("webgl", $"present {nodeId} {width}x{height} readback");
         return context.CanvasStore.Snapshot(nodeId);
+    }
+
+    /// <summary>The GPU rung's image lookup (G3, canvas G4):
+    /// collected images resolve to their surface-resident texture
+    /// (uploaded on first use, then resident), falling back to the
+    /// CPU image when the surface cannot reside it. Canvas elements
+    /// resolve to their epoch-versioned surface texture (uploaded
+    /// on first paint and per mutation, else resident), falling
+    /// back to the CPU snapshot. The resolve and the upload hold
+    /// the gate together: teardown frees shared variants under the
+    /// same gate, so an upload can never read pixels a navigation
+    /// just freed (a use-after-free there corrupts the native heap
+    /// and crashes far from the cause).</summary>
+    private static Func<string, SKImage?> GpuImageLookupFor(PageContext context, GpuSurface gpu) => nodeId =>
+    {
+        lock (context.ResourceGate)
+        {
+            if (context.Images.TryGetValue(nodeId, out var cpu) && cpu is not null)
+                return gpu.TextureFor(cpu) ?? cpu;
+        }
+        // Canvas elements resolve to their surface-resident texture
+        // (G4): uploaded on first paint and on every per-canvas
+        // mutation-epoch change, resident otherwise. The CPU
+        // snapshot stays the fallback, exactly as on the CPU rung.
+        // A WebGL canvas whose context joined the page's share
+        // group presents with no readback (the probe path); every
+        // other canvas falls to the readback hook below. The epoch
+        // reads after the present hook: a readback present creates
+        // and fills the entry, and the texture must key on the
+        // post-present epoch.
+        var gl = context.GlBridge;
+        if (gl.TryPresentSharedTexture(nodeId, out var sharedTexture, out var sharedWidth, out var sharedHeight) && sharedTexture != 0)
+        {
+            var wrapped = gpu.WrapSharedTexture(nodeId, sharedTexture, sharedWidth, sharedHeight);
+            if (wrapped is not null)
+            {
+                BrowserDebugLog.Log("gpu", $"present webgl {nodeId} noreadback");
+                return wrapped;
+            }
+        }
+        var snap = context.CanvasStore.Snapshot(nodeId) ?? WebGLPresentFor(context, nodeId);
+        var epoch = context.CanvasStore.EpochFor(nodeId);
+        if (snap is not null)
+        {
+            var resident = gpu.TextureForCanvas(nodeId, epoch, snap);
+            if (resident is not null) return resident;
+        }
+        return snap;
     };
 
     /// <summary>Publishes a decoded image for a node, retiring any
@@ -2192,10 +2319,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static byte[]? CanvasPngFor(PageContext context, string nodeId)
     {
         SKImage image;
+        SKImage? inflated = null;
         lock (context.ResourceGate)
         {
             if (context.IsDisposed || !context.Images.TryGetValue(nodeId, out var found) || found is null) return null;
             image = found;
+            // A bucket-sized variant is smaller than the intrinsic
+            // size drawImage addressing assumes (G3): inflate back
+            // to the recorded natural size so default source
+            // rectangles span the whole image, as with a full
+            // decode. Pixels interpolate; geometry is exact.
+            if (context.ImageSizes.TryGetValue(nodeId, out var natural)
+                && ((int)natural.Width != image.Width || (int)natural.Height != image.Height))
+                image = inflated = ImageDecoding.ResampleExact(image, (int)natural.Width, (int)natural.Height) ?? image;
         }
         try
         {
@@ -2203,17 +2339,338 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return data.ToArray();
         }
         catch { return null; }
+        finally { inflated?.Dispose(); }
     }
 
-    private static void AcceptImage(PageContext context, string nodeId, string src, SKImage image, bool ratioOnly = false)
+    /// <summary>Publishes a decoded variant for a node through the
+    /// URL+size shared cache (G3): the cache holds one instance
+    /// per (src, actual pixel size); the node's Images entry
+    /// points at it. A concurrent duplicate decode of the same
+    /// variant is disposed and shares the first instance. The
+    /// recorded intrinsic size is the NATURAL size, never the
+    /// decoded one. A replaced variant with no remaining pointing
+    /// node is retired (disposed with the context, since a paint
+    /// may still hold the reference). Callers hold the gate.</summary>
+    private static void AcceptDecoded(PageContext context, string nodeId, string src, SKImage image, (int W, int H)? natural, bool ratioOnly = false)
     {
-        if (context.Images.TryGetValue(nodeId, out var replaced)) context.RetiredImages.Add(replaced);
+        var size = natural ?? (image.Width, image.Height);
+        context.SharedImageNatural[src] = size;
+        var key = (src, image.Width, image.Height);
+        SKImage variant;
+        if (context.SharedImages.TryGetValue(key, out var existing) && existing is not null)
+        {
+            if (!ReferenceEquals(existing, image)) image.Dispose();
+            variant = existing;
+        }
+        else
+        {
+            context.SharedImages[key] = image;
+            variant = image;
+        }
+        context.Images.TryGetValue(nodeId, out var replaced);
         context.CanvasStore.DropImageCache(nodeId);
-        context.Images[nodeId] = image;
+        context.Images[nodeId] = variant;
+        if (replaced is not null) RetireIfUnshared(context, replaced);
         context.ImageSources[nodeId] = src;
-        context.ImageSizes[nodeId] = (image.Width, image.Height);
+        context.ImageSizes[nodeId] = (size.W, size.H);
         if (ratioOnly) context.RatioOnlyImages.Add(nodeId); else context.RatioOnlyImages.Remove(nodeId);
         context.ImageRevision++;
+    }
+
+    /// <summary>Retires a replaced variant that no node points at
+    /// any more: dropped from the shared map (so later lookups
+    /// cannot resurrect it) and disposed with the context. A
+    /// variant still pointed at — shared with a sibling node —
+    /// stays live. Callers hold the gate.</summary>
+    private static void RetireIfUnshared(PageContext context, SKImage old)
+    {
+        foreach (var current in context.Images.Values)
+            if (ReferenceEquals(current, old)) return;
+        foreach (var key in context.SharedImages.Where(kv => ReferenceEquals(kv.Value, old)).Select(kv => kv.Key).ToList())
+            context.SharedImages.Remove(key);
+        context.RetiredImages.Add(old);
+    }
+
+    /// <summary>The layout-intended bucket for a source (G3): the
+    /// display size rounded up to the bucket grid, capped at the
+    /// natural size. Unknown display decodes full. Callers hold
+    /// the resource gate.</summary>
+    private static (int W, int H) BucketFor(PageContext context, string src, SKImage stored, int displayW, int displayH)
+    {
+        var natural = context.SharedImageNatural.TryGetValue(src, out var known) ? known : (stored.Width, stored.Height);
+        return (ImageDecoding.Bucketize(displayW, natural.Width), ImageDecoding.Bucketize(displayH, natural.Height));
+    }
+
+    /// <summary>The smallest retained variant at or above the
+    /// bucket, if any (G3): best-fit keeps growth sharp without
+    /// re-decoding. Callers hold the resource gate.</summary>
+    private static SKImage? LargestSatisfying(PageContext context, string src, int bucketW, int bucketH)
+    {
+        SKImage? best = null;
+        foreach (var kv in context.SharedImages)
+        {
+            if (!string.Equals(kv.Key.Url, src, StringComparison.Ordinal)) continue;
+            if (kv.Value.Width < bucketW || kv.Value.Height < bucketH) continue;
+            if (best is null || (long)kv.Value.Width * kv.Value.Height < (long)best.Width * best.Height
+                || ((long)kv.Value.Width * kv.Value.Height == (long)best.Width * best.Height && kv.Value.Width < best.Width))
+                best = kv.Value;
+        }
+        return best;
+    }
+
+    /// <summary>Accepts a freshly decoded image, or disposes it
+    /// when the node no longer needs it (a concurrent pass won
+    /// the race, or the stored variant already satisfies the
+    /// size): returns whether the store changed, and repaints
+    /// when it did. Owns the image on every path.</summary>
+    private bool AcceptDecodedResult(PageContext context, string nodeId, string src, SKImage image, (int W, int H)? natural, bool ratioOnly)
+    {
+        bool accepted;
+        lock (context.ResourceGate)
+        {
+            accepted = !context.IsDisposed && !TrySatisfyFromCache(context, nodeId, src, 0, 0, out _, image);
+            if (accepted) AcceptDecoded(context, nodeId, src, image, natural, ratioOnly);
+        }
+        if (!accepted) { image.Dispose(); return false; }
+        if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+        return true;
+    }
+
+    /// <summary>The target loop's skip-or-swap (G3): true when no
+    /// decode is needed — the stored variant already satisfies the
+    /// layout-intended bucket, or a retained larger variant was
+    /// swapped in — repainting when a swap changed the store. The
+    /// optional incoming image lets a just-finished decode
+    /// re-validate against a concurrent winner instead of
+    /// comparing only the stored variant. Callers hold the gate;
+    /// the swapped flag reports a store change.</summary>
+    private static bool TrySatisfyFromCache(PageContext context, string nodeId, string src, int displayW, int displayH, out bool swapped, SKImage? incoming = null)
+    {
+        swapped = false;
+        if (!ImageSourceMatches(context, nodeId, src)) return false;
+        if (!context.Images.TryGetValue(nodeId, out var stored) || stored is null) return false;
+        int needW, needH;
+        if (incoming is not null)
+        {
+            // A fresh decode re-checks against its own size: it
+            // wins unless the stored variant already covers it.
+            needW = incoming.Width; needH = incoming.Height;
+        }
+        else
+        {
+            var bucket = BucketFor(context, src, stored, displayW, displayH);
+            needW = bucket.W; needH = bucket.H;
+        }
+        if (stored.Width >= needW && stored.Height >= needH) return true;
+        if (incoming is not null) return false;
+        if (LargestSatisfying(context, src, needW, needH) is { } better && !ReferenceEquals(better, stored))
+        {
+            context.CanvasStore.DropImageCache(nodeId);
+            context.Images[nodeId] = better;
+            RetireIfUnshared(context, stored);
+            context.ImageRevision++;
+            swapped = true;
+        }
+        return swapped;
+    }
+
+    /// <summary>The post-layout right-sizing pass (G3): after a
+    /// full layout publishes, every stored variant much larger
+    /// than its node's new bucket shrinks — first to a retained
+    /// smaller variant that still satisfies the bucket (a sibling
+    /// node's bucket, synchronous), otherwise to a background
+    /// downscale from the largest retained variant (the fetched
+    /// bytes are gone by now). Growth never upscales here: a
+    /// stored variant below its bucket stays until a later
+    /// collection re-decodes it (interpolated meanwhile, as
+    /// before). Only full layouts reach this pass — prefix
+    /// layouts return before publication.</summary>
+    private void DownsampleOversizedImages(PageContext context, LayoutResult layout)
+    {
+        Dictionary<string, (int W, int H)>? displays = null;
+        var swaps = 0;
+        var shrunk = new List<(string Src, int FromW, int FromH, int ToW, int ToH)>();
+        var jobs = new List<Task>();
+        lock (context.ResourceGate)
+        {
+            if (context.IsDisposed || context.Images.Count == 0) return;
+            foreach (var kv in context.Images)
+            {
+                var nodeId = kv.Key;
+                var stored = kv.Value;
+                if (stored is null) continue;
+                if (!context.ImageSources.TryGetValue(nodeId, out var src)) continue;
+                displays ??= DisplaySizesForLayout(layout);
+                if (!displays.TryGetValue(ElementIdForImageKey(nodeId), out var display) || display.W <= 0 || display.H <= 0) continue;
+                var bucket = BucketFor(context, src, stored, display.W, display.H);
+                if (stored.Width < bucket.W || stored.Height < bucket.H) continue;
+                if (LargestSatisfying(context, src, bucket.W, bucket.H) is { } smaller && !ReferenceEquals(smaller, stored)
+                    && smaller.Width < stored.Width && smaller.Height < stored.Height)
+                {
+                    context.CanvasStore.DropImageCache(nodeId);
+                    context.Images[nodeId] = smaller;
+                    RetireIfUnshared(context, stored);
+                    context.ImageRevision++;
+                    swaps++;
+                    shrunk.Add((src, stored.Width, stored.Height, smaller.Width, smaller.Height));
+                    continue;
+                }
+                if (stored.Width < 2 * bucket.W || stored.Height < 2 * bucket.H) continue;
+                var expected = stored;
+                jobs.Add(DownsampleForNeedAsync(context, nodeId, src, expected, bucket.W, bucket.H));
+            }
+        }
+        if (swaps > 0 && ReferenceEquals(current, context)) ContentChanged?.Invoke();
+        // Shrink installs log like decodes (G3): the variant a
+        // layout pass settles on is as much a figure as the
+        // transient full decode that preceded it.
+        foreach (var s in shrunk) BrowserDebugLog.Log("shrink", $"src={s.Src} {s.FromW}x{s.FromH}->{s.ToW}x{s.ToH}");
+        context.ImageDownsampleTask = jobs.Count > 0 ? Task.WhenAll(jobs) : null;
+    }
+
+    private static Dictionary<string, (int W, int H)> DisplaySizesForLayout(LayoutResult layout)
+    {
+        var sizes = new Dictionary<string, (int W, int H)>(StringComparer.Ordinal);
+        foreach (var fragment in layout.Fragments)
+        {
+            if (fragment.SourceNodeId is not { } id) continue;
+            if (sizes.ContainsKey(id)) continue;
+            var w = (int)Math.Ceiling(fragment.ContentBox.Width);
+            var h = (int)Math.Ceiling(fragment.ContentBox.Height);
+            if (w > 0 && h > 0) sizes[id] = (w, h);
+        }
+        return sizes;
+    }
+
+    /// <summary>One shrink job: re-validates against the CURRENT
+    /// layout (it may have moved on), downscales the largest
+    /// retained variant to the bucket on a worker, and accepts it
+    /// only while the node still holds the expected instance —
+    /// anything else means a concurrent accept won, and the
+    /// result is dropped.</summary>
+    private async Task DownsampleForNeedAsync(PageContext context, string nodeId, string src, SKImage expected, int needW, int needH)
+    {
+        try
+        {
+            if (context.Token.IsCancellationRequested) return;
+            SKBitmap? sourceCopy;
+            bool ratioOnly;
+            (int W, int H)? natural;
+            var swapped = false;
+            lock (context.ResourceGate)
+            {
+                if (context.IsDisposed) return;
+                if (!context.Images.TryGetValue(nodeId, out var now) || !ReferenceEquals(now, expected)) return;
+                // Re-validate against the current layout: it may
+                // have moved on since the pass ran.
+                if (context.Layout is { } currentLayout
+                    && DisplaySizesForLayout(currentLayout).TryGetValue(ElementIdForImageKey(nodeId), out var display)
+                    && display.W > 0 && display.H > 0)
+                {
+                    var again = BucketFor(context, src, now, display.W, display.H);
+                    needW = again.W; needH = again.H;
+                }
+                if (now.Width < needW || now.Height < needH) return;
+                if (now.Width < 2 * needW || now.Height < 2 * needH)
+                {
+                    // The threshold lapsed (the layout grew): take a
+                    // smaller retained fit if one exists, else leave
+                    // the variant for the next pass.
+                    if (LargestSatisfying(context, src, needW, needH) is { } fit && !ReferenceEquals(fit, now)
+                        && fit.Width < now.Width && fit.Height < now.Height)
+                    {
+                        context.CanvasStore.DropImageCache(nodeId);
+                        context.Images[nodeId] = fit;
+                        RetireIfUnshared(context, now);
+                        context.ImageRevision++;
+                        swapped = true;
+                    }
+                    return;
+                }
+                SKImage? largest = null;
+                foreach (var kv in context.SharedImages)
+                {
+                    if (!string.Equals(kv.Key.Url, src, StringComparison.Ordinal)) continue;
+                    if (largest is null || (long)kv.Value.Width * kv.Value.Height > (long)largest.Width * largest.Height) largest = kv.Value;
+                }
+                if (largest is null || (largest.Width <= needW && largest.Height <= needH)) return;
+                // The worker runs without the gate while teardown
+                // may free every shared variant: copy the pixels
+                // under the gate, so the job owns its source and a
+                // navigation can never pull it out from under the
+                // downscale (a use-after-free here corrupts the
+                // native heap and crashes far from the cause).
+                try { sourceCopy = SKBitmap.FromImage(largest); }
+                catch { sourceCopy = null; }
+                if (sourceCopy is null) return;
+                ratioOnly = context.RatioOnlyImages.Contains(nodeId);
+                natural = context.SharedImageNatural.TryGetValue(src, out var nat) ? nat : null;
+            }
+            if (swapped && ReferenceEquals(current, context)) ContentChanged?.Invoke();
+            // Native dims are read here, under the gate: after the
+            // await below, teardown may have freed the expected
+            // variant, and touching its Width would fault inside
+            // Skia (the managed wrapper outlives the native pixels).
+            var expectedW = expected.Width;
+            var expectedH = expected.Height;
+            SKImage? smaller;
+            using (sourceCopy)
+            {
+                using var sourceImage = SKImage.FromBitmap(sourceCopy);
+                if (sourceImage is null) return;
+                if (WorkSchedulerEnabled)
+                {
+                    var job = workScheduler.Enqueue(new WorkRequest<SKImage?>
+                    {
+                        Name = $"Downsample image: {src}",
+                        PageKey = context,
+                        Generation = context.Generation,
+                        Execution = WorkExecution.IsolatedCpu,
+                        Cancellation = context.Token,
+                        DiscardResult = downsampled => downsampled?.Dispose(),
+                        Run = _ => Task.FromResult(ImageDecoding.Downsample(sourceImage, needW, needH)),
+                    });
+                    try { smaller = await job.Result; }
+                    catch (OperationCanceledException) { return; }
+                }
+                else
+                {
+                    smaller = await Task.Run(() => ImageDecoding.Downsample(sourceImage, needW, needH), context.Token);
+                }
+            }
+            if (smaller is null) return;
+            // Dims are read before AcceptDecoded: a concurrent same-
+            // bucket downscale shares the first stored variant and
+            // disposes this one (dedup), so touching it after the
+            // accept below would fault inside Skia.
+            var smallerW = smaller.Width;
+            var smallerH = smaller.Height;
+            lock (context.ResourceGate)
+            {
+                if (context.IsDisposed || !ImageSourceMatches(context, nodeId, src)) { smaller.Dispose(); return; }
+                if (!context.Images.TryGetValue(nodeId, out var now) || !ReferenceEquals(now, expected)) { smaller.Dispose(); return; }
+                AcceptDecoded(context, nodeId, src, smaller, natural ?? (smallerW, smallerH), ratioOnly);
+            }
+            BrowserDebugLog.Log("shrink", $"src={src} {expectedW}x{expectedH}->{smallerW}x{smallerH}");
+            if (ReferenceEquals(current, context)) ContentChanged?.Invoke();
+        }
+        catch (OperationCanceledException) { /* superseded: stay silent */ }
+        catch (Exception ex) { AddImageDiagnostic(context, $"image downsample failed ({src}): {ex.Message}"); }
+    }
+
+    /// <summary>Whether the node's current collection already
+    /// satisfies the target: same source and a stored variant at
+    /// or above the bucket, swapping in a retained larger variant
+    /// when the stored one falls short. Repaints on a swap.</summary>
+    private bool ResolveCollected(PageContext context, string nodeId, string src, int displayW, int displayH)
+    {
+        bool swapped;
+        lock (context.ResourceGate)
+        {
+            if (!TrySatisfyFromCache(context, nodeId, src, displayW, displayH, out swapped)) return false;
+        }
+        if (swapped && ReferenceEquals(current, context)) ContentChanged?.Invoke();
+        return true;
     }
 
     public (double Width, double Height)? GetIntrinsicSize(string sourceNodeId)
@@ -7564,7 +8021,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var committedSvg = CaptureSvgPictures(context, document, layout, styles);
             var committedDecorations = FragmentPainter.CaptureTextDecorations(layout, document, styles);
             context.Committed = new PageContext.CommittedState(layout, styles, committedTransforms, committedBackground, committedLegendGaps, committedIndex, committedEffects, committedSvg, committedDecorations);
-        }
+            // Image right-sizing (G3): the freshly published boxes
+            // are the display sizes the next paint needs.
+            DownsampleOversizedImages(context, layout);        }
         if (LayoutProfile.Enabled)
         {
             // Relayout decomposition (Report 7, WS4): the engine's
@@ -8459,10 +8918,27 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         IReadOnlyDictionary<int, SKPicture>? SvgPictures,
         IReadOnlyDictionary<int, ComputedStyle>? TextDecorations);
 
-    public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
+    /// <summary>Paints into either rung (G1): the surface abstraction
+    /// carries the canvas, and the submit happens in the finally so
+    /// every painted path presents.</summary>
+    public void Paint(IPageSurface surface, double viewportWidth, SKRect? visibleRect = null)
+    {
+        ArgumentNullException.ThrowIfNull(surface);
+        try { PaintCanvas(surface.Canvas, viewportWidth, visibleRect, surface); }
+        finally { surface.Flush(); }
+    }
+
+    public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null) =>
+        Paint(new CpuSurface(canvas), viewportWidth, visibleRect);
+
+    private void PaintCanvas(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, IPageSurface? surface = null)
     {
         ArgumentNullException.ThrowIfNull(canvas);
         SetViewport(viewportWidth, RequestedViewport().Height);
+        // The GPU rung paints collected images from their
+        // surface-resident texture (G3); every other path keeps
+        // the CPU lookup.
+        var images = surface is GpuSurface gpu && current is { } imageContext ? GpuImageLookupFor(imageContext, gpu) : null;
         // Painting walks the document (transform composition, child
         // frames) as well as the layout snapshot: the same gate as
         // Relayout, held across the whole paint.
@@ -8473,11 +8949,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (!Monitor.TryEnter(sync, 0))
                 {
                     WheelTrace.Log($"paint dispatch: gate busy at entry, snapshot path (gen={current?.Generation})");
-                    PaintSnapshot(canvas, viewportWidth, visibleRect);
+                    PaintSnapshot(canvas, viewportWidth, visibleRect, images);
                     return;
                 }
                 WheelTrace.Log($"paint dispatch: gate acquired at entry (gen={current?.Generation})");
-                try { PaintCore(canvas, viewportWidth, visibleRect); }
+                try { PaintCore(canvas, viewportWidth, visibleRect, null, images); }
                 finally { Monitor.Exit(sync); }
                 return;
             }
@@ -8488,15 +8964,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 {
                     var waited = waitWatch.ElapsedMilliseconds;
                     var coreWatch = System.Diagnostics.Stopwatch.StartNew();
-                    PaintCore(canvas, viewportWidth, visibleRect);
+                    PaintCore(canvas, viewportWidth, visibleRect, null, images);
                     WheelTrace.Log($"paint gateWait={waited}ms core={coreWatch.ElapsedMilliseconds}ms width={viewportWidth:F0}");
                 }
                 return;
             }
-            lock (sync) { PaintCore(canvas, viewportWidth, visibleRect); }
+            lock (sync) { PaintCore(canvas, viewportWidth, visibleRect, null, images); }
             return;
         }
-        PaintCore(canvas, viewportWidth, visibleRect);
+        PaintCore(canvas, viewportWidth, visibleRect, null, images);
     }
 
     /// <summary>Gate-free paint of the committed state. Reads only the
@@ -8508,7 +8984,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// selection highlight are skipped for the frame (they walk the
     /// live document); the next gated paint repaints everything and is
     /// the recovery rendering.</summary>
-    private void PaintSnapshot(SKCanvas canvas, double viewportWidth, SKRect? visibleRect)
+    private void PaintSnapshot(SKCanvas canvas, double viewportWidth, SKRect? visibleRect, Func<string, SKImage?>? images = null)
     {
         var context = current;
         WheelTrace.Log($"snapshot paint attempt gen={context?.Generation} committed={context?.Committed is not null}");
@@ -8518,8 +8994,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         WheelTrace.Log($"snapshot paint gen={context.Generation}");
         var state = new SnapshotPaintState(context, committed.Layout, committed.Styles, committed.Transforms,
             committed.Background, committed.LegendGaps, committed.SvgPictures, committed.TextDecorations);
-        PaintCore(canvas, viewportWidth, visibleRect, state);
-    }
+        PaintCore(canvas, viewportWidth, visibleRect, state, images);    }
 
     public void PaintSnapshotForChecks(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
         => PaintSnapshot(canvas, viewportWidth, visibleRect);
@@ -8574,10 +9049,99 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return true;
     }
 
-    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, SnapshotPaintState? snapshot = null)
+    /// <summary>G5 animation fast path: when the only change since
+    /// the committed paint is the animation clock, resample the
+    /// overlay and re-composite over retained layers — no cascade,
+    /// no layout, no retained repaints for transform/opacity-only
+    /// frames. Returns false the moment anything else changed (or
+    /// could have), so the full path stays the default: an
+    /// ineligible frame costs one overlay resample. The overlay gate
+    /// (transform/opacity only) plus the clip/mask bail below are the
+    /// whole contract; every other input is the committed
+    /// generation's. A null band index on this path is deliberate:
+    /// the committed index was built under the old transforms. The
+    /// advanced styles, transforms, and bundle are republished, so
+    /// style and snapshot readers never see a stale frame.</summary>
+    private bool TryPaintAnimationFrame(SKCanvas canvas, double viewportWidth, SKRect? visibleRect, Func<string, SKImage?>? images)
+    {
+        var context = current;
+        if (context is null || context.Document is not { } document) return false;
+        if (context.Committed is not { } committed || committed.Layout is null) return false;
+        if (!context.Animations.HasRunning) return false;
+        if (context.ChildFrames.Count > 0) return false;
+        if (context.StyleRevision != context.LaidOutStyleRevision
+            || document.LayoutEpoch != context.LaidOutLayoutEpoch
+            || context.ImageRevision != context.LaidOutImageRevision
+            || context.FrameRevision != context.LaidOutFrameRevision) return false;
+        // Mirrors Relayout's own call below (default 768 height):
+        // a resized viewport needs the full path.
+        if (Math.Abs(context.LaidOutWidth - viewportWidth) >= 0.5
+            || Math.Abs(context.LaidOutHeight - 768) >= 0.5) return false;
+        var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
+            context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null);
+        if (context.LaidOutInteraction != interaction) return false;
+        var overlay = context.Animations.Resample(AnimationNow);
+        foreach (var (_, props) in overlay)
+            foreach (var (property, _) in props)
+                if (!string.Equals(property, "transform", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(property, "opacity", StringComparison.OrdinalIgnoreCase))
+                    return false;
+        // Clip and mask ops bake the animated node's own transform
+        // at paint time: a retained image would carry the old one.
+        // An animated node with its own clip/mask op takes the full
+        // path; every other node's matrices are unchanged, so the
+        // committed effects plan stays exactly valid.
+        if (committed.Effects is { } fx && overlay.Count > 0)
+        {
+            var animated = new HashSet<string>(overlay.Keys, StringComparer.Ordinal);
+            var chains = fx.Chains;
+            for (var i = 0; i < committed.Layout.Fragments.Count && i < chains.Length; i++)
+            {
+                if (committed.Layout.Fragments[i].SourceNodeId is not { } sid || !animated.Contains(sid)) continue;
+                foreach (var op in chains[i])
+                    if ((op.Kind == CssVisualEffects.EffectKind.Clip || op.Kind == CssVisualEffects.EffectKind.Mask)
+                        && string.Equals(op.NodeId, sid, StringComparison.Ordinal))
+                        return false;
+            }
+        }
+        var styles = new Dictionary<string, ComputedStyle>(committed.Styles, StringComparer.Ordinal);
+        foreach (var (nodeId, animated) in overlay)
+        {
+            if (!styles.TryGetValue(nodeId, out var baseStyle)) return false;
+            var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
+            foreach (var (property, value) in animated) merged[property] = value;
+            styles[nodeId] = new ComputedStyle(merged, baseStyle.MarginTopFromUserAgent, baseStyle.MarginBottomFromUserAgent);
+        }
+        images ??= ImageLookupFor(context);
+        var selectionRects = context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
+            ? SelectionGeometry.SelectionRects(committed.Layout, paintDocument, paintSelection) : null;
+        if (!ReferenceEquals(compositorContext, context)) { Layers.Reset(); compositorContext = context; }
+        var transforms = CssTransform.ComposeMap(document, styles, committed.Layout);
+        Layers.Paint(document, committed.Layout, styles, fontFamily: null, images: images, background: committed.Background, svgRoots: context.SvgRoots, controls: nodeId => ControlPaintFor(context, nodeId, committed.Layout, null), popup: PopupPaintOf(context),
+            selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
+            shadowNodes: ShadowNodesFor(context, committed.Layout),
+            composedTransforms: transforms, legendGaps: null,
+            bandIndex: null, effectsPlan: committed.Effects,
+            backgroundImages: images, viewportWidth, context.GlBridge, canvas, visibleRect,
+            canvasEpoch: context.CanvasStore.MutationEpoch, imageRevision: context.ImageRevision);
+        // Republish the advanced generation (a paint failure keeps
+        // the old one, like the layout publication point): style and
+        // snapshot readers see the sampled values and transforms.
+        // The band index is dropped (it was built under the old
+        // transforms; snapshots fall back to the full walk); the
+        // effects plan object is still exactly valid (animated nodes
+        // carry no clip/mask ops, every other matrix is unchanged).
+        context.Styles = styles;
+        context.Committed = new PageContext.CommittedState(committed.Layout, styles, transforms,
+            committed.Background, committed.LegendGaps, null, committed.Effects);
+        WheelTrace.Log($"paintcore animation-fastpath gen={context.Generation} composite-only={Layers.LastCompositeOnly} repainted={Layers.LastRepaintedLayers}");
+        return true;
+    }
+
+    private void PaintCore(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null, SnapshotPaintState? snapshot = null, Func<string, SKImage?>? images = null)
     {
         if (snapshot is not null && !ReferenceEquals(current, snapshot.Context)) return;
-        if (snapshot is null && TryPaintProvisional(canvas, viewportWidth, visibleRect)) return;
+        if (snapshot is null && TryPaintProvisional(canvas, viewportWidth, visibleRect, images)) return;
         if (snapshot is null && current is { Layout: null, Provisional: null } firstContext
             && Monitor.TryEnter(firstContext.LayoutGate, 0))
         {
@@ -8589,7 +9153,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var firstSync = firstContext.JsEngine?.SyncRoot;
                     RelayoutCore(firstContext, firstViewport.Width, firstViewport.Height,
                         ungated: firstSync is null || !Monitor.IsEntered(firstSync), prefixOnly: true);
-                    if (TryPaintProvisional(canvas, viewportWidth, visibleRect)) return;
+                    if (TryPaintProvisional(canvas, viewportWidth, visibleRect, images)) return;
                 }
             }
             finally { Monitor.Exit(firstContext.LayoutGate); }
@@ -8600,21 +9164,36 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (!TryPaintRelayout(viewportWidth, out var tryLayout))
             {
-                PaintSnapshot(canvas, viewportWidth, visibleRect);
+                PaintSnapshot(canvas, viewportWidth, visibleRect, images);
                 return;
             }
             laidOut = tryLayout;
         }
+        else if (TryPaintAnimationFrame(canvas, viewportWidth, visibleRect, images)) return;
         else laidOut = Relayout(viewportWidth);
         if (laidOut is not null && current is { } context && (snapshot?.Styles ?? context.Styles) is { } styles)
         {
+            images ??= ImageLookupFor(context);
             WheelTrace.Log($"paintcore layout ready gen={context.Generation} fragments={laidOut.Fragments.Count}");
             var paintTrace = snapshot is null ? context.Trace.Start("Paint", context.TraceRoot) : -1;
+            var paintWatch = snapshot is null && PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             try
             {
                 var selectionRects = snapshot is null && context.Document is { } paintDocument && ValidSelection(context) is { } paintSelection
                     ? SelectionGeometry.SelectionRects(laidOut, paintDocument, paintSelection) : null;
-                FragmentPainter.Paint(canvas, laidOut, styles, images: ImageLookupFor(context), backgroundImages: ImageLookupFor(context), background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
+                if (snapshot is null)
+                {
+                    if (!ReferenceEquals(compositorContext, context)) { Layers.Reset(); compositorContext = context; }
+                    Layers.Paint(context.Document, laidOut, styles, fontFamily: null, images: images, background: PageBackground(), svgRoots: context.SvgRoots, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, null), popup: PopupPaintOf(context),
+                        selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
+                        shadowNodes: ShadowNodesFor(context, laidOut),
+                        composedTransforms: context.Committed?.Transforms, legendGaps: null,
+                        bandIndex: context.Committed is { } committedForPaint && ReferenceEquals(laidOut, committedForPaint.Layout) ? committedForPaint.FragmentIndex : null,
+                        effectsPlan: context.Committed is { } committedForFx && ReferenceEquals(laidOut, committedForFx.Layout) ? committedForFx.Effects : null,
+                        backgroundImages: images, viewportWidth, context.GlBridge, canvas, visibleRect,
+                        canvasEpoch: context.CanvasStore.MutationEpoch, imageRevision: context.ImageRevision);
+                }
+                else FragmentPainter.Paint(canvas, laidOut, styles, images: images, backgroundImages: images, background: snapshot?.Background ?? PageBackground(), svgRoots: snapshot is null ? context.SvgRoots : null, document: snapshot is null ? context.Document : null, controls: nodeId => ControlPaintFor(context, nodeId, laidOut, snapshot), popup: snapshot is null ? PopupPaintOf(context) : null,
                     selectionRect: fragment => selectionRects is not null && selectionRects.TryGetValue(fragment, out var r) ? r : null,
                     cullRect: visibleRect, shadowNodes: snapshot is null ? ShadowNodesFor(context, laidOut) : null,
                     composedTransforms: snapshot?.Transforms ?? context.Committed?.Transforms, legendGaps: snapshot?.LegendGaps,
@@ -8627,7 +9206,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 if (snapshot is null)
                 {
                     PaintChildFrames(canvas, context, visibleRect);
-                    context.Trace.End(paintTrace);
+                    context.Trace.End(paintTrace, detail: $"fragments={laidOut.Fragments.Count}");
+                    if (paintWatch is not null) { paintWatch.Stop(); BrowserDebugLog.Log("paint", $"gen={context.Generation} full={paintWatch.ElapsedMilliseconds}ms fragments={laidOut.Fragments.Count}"); }
                 }
             }
             catch (Exception ex) { if (snapshot is null) context.Trace.End(paintTrace, TraceState.Failed, ex.Message); throw; }
@@ -8640,10 +9220,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         else if (snapshot is null) canvas.Clear(SKColors.White);
     }
 
-    private bool TryPaintProvisional(SKCanvas canvas, double viewportWidth, SKRect? visibleRect)
+    private bool TryPaintProvisional(SKCanvas canvas, double viewportWidth, SKRect? visibleRect, Func<string, SKImage?>? images = null)
     {
         var context = current;
         if (context?.Document is not { } document || context.Provisional is not { } prefix) return false;
+        images ??= ImageLookupFor(context);
         using var lease = context.AcquirePaintLease();
         if (lease is null) return false;
         if (!Monitor.TryEnter(context.LayoutGate, 0)) return false;
@@ -8671,9 +9252,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             BrowserDebugLog.Log("layout", $"prefix discarded gen={context.Generation} reason=overflow-proof");
             return false;
         }
-        if (!FragmentPainter.PaintProvisional(canvas, context, prefix, ImageLookupFor(context),
+        if (!FragmentPainter.PaintProvisional(canvas, context, prefix, images,
             PageBackgroundFor(context, prefix.Styles), context.SvgRoots, document, nodeId => ControlPaintOf(context, nodeId),
-            visibleRect, FragmentPainter.ComputeShadowNodes(prefix.Styles), ImageLookupFor(context)))
+            visibleRect, FragmentPainter.ComputeShadowNodes(prefix.Styles), images))
         {
             context.DiscardProvisional(prefix);
             return false;

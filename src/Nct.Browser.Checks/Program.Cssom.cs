@@ -69,12 +69,15 @@ internal partial class Program
     internal static async Task Section121()
     {
 // ---- 121. Visual effects: css-masking, css-filter-effects,
-// content-visibility (Tier-3 slice E). Filters paint through a
-// per-element saveLayer group (never per-fragment); clip-path clips
-// at paint and excludes hit-testing; content-visibility:hidden
-// paints and hit-tests nothing while keeping its layout box;
-// auto renders normally. Recorded NOT BUILT: backdrop-filter,
-// clip-path:url(), non-gradient masks (see the slice record).
+// content-visibility (Tier-3 slice E). Filters execute on the
+// compositor's retained layer surfaces (G5; band-equal to the old
+// per-element saveLayer grouping, never per-fragment);
+// backdrop-filter composites the filtered beneath-content under
+// its element at composite time; clip-path clips at paint and
+// excludes hit-testing; content-visibility:hidden paints and
+// hit-tests nothing while keeping its layout box; auto renders
+// normally. Recorded NOT BUILT: clip-path:url(), non-gradient
+// masks (see the slice record).
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
     var fxFetch = new VisualEffects121Fetcher();

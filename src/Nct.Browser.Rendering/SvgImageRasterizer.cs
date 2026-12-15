@@ -31,6 +31,135 @@ internal static class ImageDecoding
         if (image is not null) return image;
         return SvgImageRasterizer.TryRasterize(fetched);
     }
+
+    /// <summary>The decode-target bucket grid (G3): display sizes
+    /// round up to a 64px multiple, capped at the natural size, so
+    /// one variant serves a size class and the cache key space
+    /// stays small. Unknown display (0) decodes full — today's
+    /// behavior, never an upscale.</summary>
+    internal static int Bucketize(int display, int natural)
+    {
+        if (display <= 0 || natural <= 0) return natural;
+        if (display >= natural) return natural;
+        return Math.Min(((display + 63) / 64) * 64, natural);
+    }
+
+    /// <summary>Decodes for a layout-intended size (G3): raster
+    /// formats subsample in the codec when the supported size
+    /// covers the bucket, else full-decode plus a high-quality
+    /// downscale to the exact bucket; SVG rasterizes at the
+    /// clamped size. The natural size is always reported
+    /// (intrinsic sizing records it, never the decoded size),
+    /// even when the image comes back smaller. A target never
+    /// loses an image: every failure lands on the full decode.</summary>
+    public static (SKImage? Image, (int W, int H)? Natural) DecodeSized(FetchedPage fetched, int targetWidth, int targetHeight)
+    {
+        if (SvgImageRasterizer.LooksLikeSvg(fetched))
+            return SvgImageRasterizer.TryRasterizeSized(fetched, targetWidth, targetHeight);
+        SKCodec? codec = null;
+        try { codec = SKCodec.Create(SKData.CreateCopy(fetched.Bytes)); }
+        catch { codec = null; }
+        if (codec is null)
+            return FullFallback(fetched);
+        using (codec)
+        {
+            var natural = (codec.Info.Width, codec.Info.Height);
+            if (natural.Item1 <= 0 || natural.Item2 <= 0)
+                return FullFallback(fetched);
+            var bucketW = Bucketize(targetWidth, natural.Item1);
+            var bucketH = Bucketize(targetHeight, natural.Item2);
+            if (bucketW >= natural.Item1 && bucketH >= natural.Item2)
+                return FullFallback(fetched, natural);
+            var scale = Math.Min(1.0f, Math.Min(bucketW / (float)natural.Item1, bucketH / (float)natural.Item2));
+            SKSizeI scaled;
+            try { scaled = codec.GetScaledDimensions(scale); }
+            catch { return FullThenDownscale(fetched, natural, bucketW, bucketH); }
+            if (scaled.Width <= 0 || scaled.Height <= 0 || (scaled.Width >= natural.Item1 && scaled.Height >= natural.Item2))
+                return FullThenDownscale(fetched, natural, bucketW, bucketH);
+            try
+            {
+                var info = new SKImageInfo(scaled.Width, scaled.Height, SKColorType.Rgba8888, SKAlphaType.Premul);
+                using var bitmap = new SKBitmap(info);
+                var result = codec.GetPixels(info, bitmap.GetPixels());
+                if (result == SKCodecResult.Success || result == SKCodecResult.IncompleteInput)
+                {
+                    var image = SKImage.FromBitmap(bitmap);
+                    // The codec scales uniformly: an aspect-mismatched
+                    // bucket can undershoot in one dimension. Below
+                    // the bucket is a miss, not a variant — downscale
+                    // from full to the exact bucket instead, so every
+                    // stored variant satisfies its need.
+                    if (image is not null && image.Width >= bucketW && image.Height >= bucketH)
+                        return (image, natural);
+                    image?.Dispose();
+                }
+            }
+            catch { }
+            return FullThenDownscale(fetched, natural, bucketW, bucketH);
+        }
+    }
+
+    /// <summary>Full decode, then a high-quality downscale when
+    /// the codec offered no subsample (PNG has none): the bucket
+    /// is still honored, at the cost of transient full-size
+    /// memory during this decode.</summary>
+    private static (SKImage? Image, (int W, int H)? Natural) FullThenDownscale(FetchedPage fetched, (int W, int H) natural, int bucketW, int bucketH)
+    {
+        var (full, _) = FullFallback(fetched, natural);
+        if (full is null) return (null, natural);
+        if (full.Width <= bucketW && full.Height <= bucketH) return (full, natural);
+        var smaller = Downsample(full, bucketW, bucketH);
+        if (smaller is null) return (full, natural);
+        full.Dispose();
+        return (smaller, natural);
+    }
+
+    private static (SKImage? Image, (int W, int H)? Natural) FullFallback(FetchedPage fetched, (int W, int H)? natural = null)
+    {
+        try
+        {
+            var full = SKImage.FromEncodedData(fetched.Bytes);
+            if (full is null) return (null, natural);
+            natural ??= (full.Width, full.Height);
+            return (full, natural);
+        }
+        catch { return (null, natural); }
+    }
+
+    /// <summary>High-quality CPU downscale that never upscales: a
+    /// no-op (null) when the image already fits the target. The
+    /// post-layout pass uses this when the accepted variant is
+    /// larger than the layout needs; the fetched bytes are gone by
+    /// then, so the best retained variant is the source.</summary>
+    public static SKImage? Downsample(SKImage image, int targetWidth, int targetHeight)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        var w = Math.Max(1, Math.Min(targetWidth, image.Width));
+        var h = Math.Max(1, Math.Min(targetHeight, image.Height));
+        if (w >= image.Width && h >= image.Height) return null;
+        return ResampleExact(image, w, h);
+    }
+
+    /// <summary>High-quality CPU resample to an exact size, up or
+    /// down. Null when the size already matches or the resample
+    /// cannot be established.</summary>
+    public static SKImage? ResampleExact(SKImage image, int width, int height)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        width = Math.Max(1, width);
+        height = Math.Max(1, height);
+        if (width == image.Width && height == image.Height) return null;
+        try
+        {
+            using var surface = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul));
+            if (surface is null) return null;
+            using var paint = new SKPaint { FilterQuality = SKFilterQuality.High };
+            surface.Canvas.DrawImage(image, new SKRect(0, 0, width, height), paint);
+            surface.Canvas.Flush();
+            return surface.Snapshot();
+        }
+        catch { return null; }
+    }
 }
 
 internal static class SvgImageRasterizer
@@ -40,10 +169,17 @@ internal static class SvgImageRasterizer
     private static readonly IReadOnlyDictionary<string, ComputedStyle> EmptyStyles =
         new Dictionary<string, ComputedStyle>();
 
-    public static SKImage? TryRasterize(FetchedPage fetched)
+    public static SKImage? TryRasterize(FetchedPage fetched) => TryRasterizeSized(fetched, 0, 0).Image;
+
+    /// <summary>Rasterizes at the clamped size (G3): the bucket
+    /// covering the layout-intended size, capped at the intrinsic
+    /// size, keeping the aspect. The reported natural size is
+    /// always the unclamped intrinsic size (the fitted default
+    /// for ratio-only), so intrinsic sizing never sees the clamp.</summary>
+    public static (SKImage? Image, (int W, int H)? Natural) TryRasterizeSized(FetchedPage fetched, int targetWidth, int targetHeight)
     {
-        if (!LexborHtmlParser.IsAvailable) return null;
-        if (!LooksLikeSvg(fetched)) return null;
+        if (!LexborHtmlParser.IsAvailable) return (null, null);
+        if (!LooksLikeSvg(fetched)) return (null, null);
         // The shared parser and the paint are serialized: SVG
         // decodes are rare next to raster decodes, and this keeps
         // the native parser's per-parse state uncontended.
@@ -53,19 +189,38 @@ internal static class SvgImageRasterizer
             {
                 var result = new BrowserDocumentSlot().Load(Parser, fetched.Bytes, "utf-8");
                 var document = result.Document;
-                if (document is null) return null;
+                if (document is null) return (null, null);
                 var svg = document.Descendants(document.DocumentNode)
                     .FirstOrDefault(n => string.Equals(n.Name, "svg", StringComparison.OrdinalIgnoreCase));
-                if (svg is null) return null;
+                if (svg is null) return (null, null);
                 var (width, height) = IntrinsicSize(svg);
-                if (width <= 0 || height <= 0) return null;
-                using var surface = SKSurface.Create(new SKImageInfo(width, height));
-                if (surface is null) return null;
+                if (width <= 0 || height <= 0) return (null, null);
+                // Clamp the raster to the layout-intended bucket,
+                // preserving the ratio: a vector source loses no
+                // detail below its intrinsic size, and the natural
+                // size below stays unclamped.
+                var rasterW = width;
+                var rasterH = height;
+                var bucketW = ImageDecoding.Bucketize(targetWidth, width);
+                var bucketH = ImageDecoding.Bucketize(targetHeight, height);
+                if (bucketW < width || bucketH < height)
+                {
+                    // Max, not min: the raster must cover the bucket
+                    // in both dimensions (uniform codec scales can
+                    // undershoot one side the same way). Aspect is
+                    // preserved; the painter scales to the box either
+                    // way, and proportional displays land exact.
+                    var scale = Math.Min(1.0, Math.Max(bucketW / (double)width, bucketH / (double)height));
+                    rasterW = Math.Max(1, (int)Math.Round(width * scale));
+                    rasterH = Math.Max(1, (int)Math.Round(height * scale));
+                }
+                using var surface = SKSurface.Create(new SKImageInfo(rasterW, rasterH));
+                if (surface is null) return (null, null);
                 surface.Canvas.Clear(SKColors.Transparent);
-                SvgPainter.Paint(surface.Canvas, svg, document, ImageStyles(document, fetched, width, height), new SKRect(0, 0, width, height));
-                return surface.Snapshot();
+                SvgPainter.Paint(surface.Canvas, svg, document, ImageStyles(document, fetched, rasterW, rasterH), new SKRect(0, 0, rasterW, rasterH));
+                return (surface.Snapshot(), (width, height));
             }
-            catch { return null; }
+            catch { return (null, null); }
         }
     }
 
@@ -140,7 +295,7 @@ internal static class SvgImageRasterizer
         return builder.ToString();
     }
 
-    private static bool LooksLikeSvg(FetchedPage fetched)
+    internal static bool LooksLikeSvg(FetchedPage fetched)
     {
         if (fetched.ContentType is { } type && type.Contains("svg", StringComparison.OrdinalIgnoreCase)) return true;
         // Sniff: skip a BOM, whitespace, an xml declaration,

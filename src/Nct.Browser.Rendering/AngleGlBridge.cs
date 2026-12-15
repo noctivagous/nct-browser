@@ -47,6 +47,14 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
     private const uint GL_MAX_TEXTURE_SIZE = 0x0D33;
     private const uint GL_RGBA = 0x1908;
     private const uint GL_UNSIGNED_BYTE = 0x1401;
+    private const uint GL_TEXTURE_2D = 0x0DE1;
+    private const uint GL_TEXTURE_MIN_FILTER = 0x2801;
+    private const uint GL_TEXTURE_MAG_FILTER = 0x2800;
+    private const uint GL_NEAREST = 0x2600;
+    private const uint GL_TEXTURE_WRAP_S = 0x2802;
+    private const uint GL_TEXTURE_WRAP_T = 0x2803;
+    private const uint GL_CLAMP_TO_EDGE = 0x812F;
+    private const uint GL_RGBA8 = 0x8058;
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate IntPtr EglGetDisplayDelegate(IntPtr displayId);
@@ -396,7 +404,19 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
         public int Height;
         public GlVersionInfo Version = new("", "", "", "", 0);
         public string[] Extensions = [];
+        // G4 sharing probe: true when this context joined the
+        // newest pre-existing context's share group at creation
+        // (order-independent: whichever comes second joins the
+        // first). PresentTexture is this context's copy target for
+        // no-readback presentation, owned by the share group.
+        public bool Shared;
+        public uint PresentTexture;
     }
+
+    // Newest live context: the share source for the next context
+    // (share groups are transitive, so the chain keeps every
+    // context mutually visible no matter the creation order).
+    private IntPtr newestShareContext;
 
     // One gate for every instance: EGL current-context state is
     // per-thread, so all traffic re-makes current under this lock.
@@ -658,7 +678,27 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
         var surface = fCreatePbuffer!.Invoke(sharedDisplay, configs[0], surfaceAttribs);
         if (surface == IntPtr.Zero) return false;
         var contextAttribs = new[] { EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE };
-        var context = fCreateContext!.Invoke(sharedDisplay, configs[0], IntPtr.Zero, contextAttribs);
+        // G4 sharing probe: join the newest context's share group
+        // when one exists, falling back to unshared when the rig
+        // refuses a shared context (then presentation stays on
+        // the readback rung exactly as before).
+        var shareWith = newestShareContext;
+        var context = IntPtr.Zero;
+        if (shareWith != IntPtr.Zero)
+        {
+            try { context = fCreateContext!.Invoke(sharedDisplay, configs[0], shareWith, contextAttribs); }
+            catch { context = IntPtr.Zero; }
+            if (context != IntPtr.Zero && !fMakeCurrent!.Invoke(sharedDisplay, surface, surface, context))
+            {
+                fDestroyContext!.Invoke(sharedDisplay, context);
+                context = IntPtr.Zero;
+            }
+        }
+        var shared = context != IntPtr.Zero;
+        if (!shared)
+        {
+            context = fCreateContext!.Invoke(sharedDisplay, configs[0], IntPtr.Zero, contextAttribs);
+        }
         if (context == IntPtr.Zero)
         {
             fDestroySurface!.Invoke(sharedDisplay, surface);
@@ -698,7 +738,9 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
             Height = height,
             Version = info,
             Extensions = extensions,
+            Shared = shared,
         };
+        newestShareContext = context;
         return true;
     }
 
@@ -755,7 +797,103 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
     {
         if (!surfaces.TryGetValue(contextId, out var surface)) return;
         surfaces.Remove(contextId);
+        if (surface.Context == newestShareContext)
+        {
+            newestShareContext = IntPtr.Zero;
+            foreach (var rest in surfaces.Values) newestShareContext = rest.Context;
+        }
+        if (surface.PresentTexture != 0)
+        {
+            try
+            {
+                if (EnsureCurrent(surface))
+                {
+                    var tex = surface.PresentTexture;
+                    ProcByName<DeleteObjectsDelegate>("glDeleteTextures")?.Invoke(1, ref tex);
+                }
+            }
+            catch { }
+            surface.PresentTexture = 0;
+        }
         ReleaseHandles(surface.NativeSurface, surface.Context);
+    }
+
+    /// <summary>G1 page surface: a dedicated EGL pbuffer context for the
+    /// page's GPU surface (Ganesh renders into FBO 0 of this drawable).
+    /// Separate from WebGL canvas contexts; shares only the display.</summary>
+    private const string PageSurfaceId = "nct-page-surface";
+
+    /// <summary>Creates (or reuses, recreating on size change) the page
+    /// surface context and makes it current on this thread. Skia's
+    /// Ganesh backend requires the context to be current wherever it
+    /// submits; callers re-make current before submit (see
+    /// MakePageSurfaceCurrent) since EGL currentness is per-thread.</summary>
+    internal bool EnsurePageSurfaceCurrent(int width, int height, out string? error)
+    {
+        lock (EglGate)
+        {
+            error = null;
+            if (disposed) { error = "ANGLE bridge disposed"; return false; }
+            if (width <= 0 || height <= 0 || width > 16384 || height > 16384) { error = $"page surface {width}x{height} outside the 1..16384 range"; return false; }
+            if (surfaces.TryGetValue(PageSurfaceId, out var existing) && (existing.Width != width || existing.Height != height))
+                DestroyLocked(PageSurfaceId);
+            if (!surfaces.TryGetValue(PageSurfaceId, out var surface))
+            {
+                if (!EnsureLoaded() || !EnsureDisplay()) { error = "EGL load/display failed"; return false; }
+                var pageAttribs = new WebGlContextAttributes { Alpha = true };
+                if (!TryCreatePass(PageSurfaceId, width, height, pageAttribs, EGL_OPENGL_ES3_BIT, 3, 0)
+                    && !TryCreatePass(PageSurfaceId, width, height, pageAttribs, EGL_OPENGL_ES2_BIT, 2, 0))
+                { error = "page surface context creation failed (ES3 and ES2 passes)"; return false; }
+                surface = surfaces[PageSurfaceId];
+            }
+            if (!EnsureCurrent(surface)) { error = "page surface make-current failed"; return false; }
+            return true;
+        }
+    }
+
+    /// <summary>Re-makes the page surface context current on this
+    /// thread (no-op when there is none). Skia submits on the calling
+    /// thread, so every submit path calls this first.</summary>
+    internal bool MakePageSurfaceCurrent()
+    {
+        lock (EglGate)
+        {
+            if (disposed) return false;
+            return surfaces.TryGetValue(PageSurfaceId, out var surface) && EnsureCurrent(surface);
+        }
+    }
+
+    /// <summary>Destroys the page surface context (device-loss path and
+    /// surface resize). The Ganesh context above it must be abandoned
+    /// first by its owner.</summary>
+    internal void DestroyPageSurface()
+    {
+        lock (EglGate) DestroyLocked(PageSurfaceId);
+    }
+
+    /// <summary>Identity string for the page surface context (size +
+    /// GL renderer), for stop-condition evidence. "none" when absent.</summary>
+    internal string GetPageSurfaceInfo()
+    {
+        lock (EglGate)
+        {
+            if (disposed) return "page surface: bridge disposed";
+            if (!surfaces.TryGetValue(PageSurfaceId, out var surface)) return "page surface: none";
+            try { return $"page surface: {surface.Width}x{surface.Height} {surface.Version?.Renderer ?? "?"}"; }
+            catch { return "page surface: unknown"; }
+        }
+    }
+
+    /// <summary>Resolves a GL entry point through eglGetProcAddress for
+    /// Skia's GRGlInterface loader. Returns IntPtr.Zero when unknown.</summary>
+    internal IntPtr GetGlProcAddress(string name)
+    {
+        lock (EglGate)
+        {
+            if (disposed || fGetProcAddress is null) return IntPtr.Zero;
+            try { return fGetProcAddress.Invoke(name); }
+            catch { return IntPtr.Zero; }
+        }
     }
 
     public GlVersionInfo? GetVersionInfo(string contextId)
@@ -778,6 +916,9 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
 
     public byte[]? ReadPixels(string contextId, int x, int y, int width, int height)
     {
+        // G0 baseline: readback-rung frame cost, opt-in via NCT_PAINT_TRACE=1
+        // like PaintTrace (negligible when off: one bool check).
+        var readWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         lock (EglGate)
         {
             if (disposed || fReadPixels is null) return null;
@@ -808,7 +949,79 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
                 }
             }
             finally { pinned.Free(); }
+            if (readWatch is not null) { readWatch.Stop(); BrowserDebugLog.Log("webgl", $"readback {width}x{height} {readWatch.ElapsedMilliseconds}ms"); }
             return bytes;
+        }
+    }
+
+    public bool TryGetContextSize(string contextId, out int width, out int height)
+    {
+        lock (EglGate)
+        {
+            if (!disposed && surfaces.TryGetValue(contextId, out var surface))
+            {
+                width = surface.Width;
+                height = surface.Height;
+                return true;
+            }
+            width = 0;
+            height = 0;
+            return false;
+        }
+    }
+
+    /// <summary>No-readback presentation (G4 sharing probe): copies
+    /// the drawing buffer into this context's group-visible texture
+    /// and finishes, so a page-context consumer can wrap it without
+    /// a CPU round-trip. False when the context never joined a
+    /// share group, is unknown, or any GL step fails — the caller
+    /// then presents through the readback hook exactly as before.</summary>
+    public bool TryPresentSharedTexture(string contextId, out uint textureId, out int width, out int height)
+    {
+        textureId = 0;
+        width = 0;
+        height = 0;
+        lock (EglGate)
+        {
+            if (disposed) return false;
+            if (!surfaces.TryGetValue(contextId, out var surface) || !surface.Shared) return false;
+            width = surface.Width;
+            height = surface.Height;
+            if (!EnsureCurrent(surface)) return false;
+            var gen = ProcByName<GenObjectsDelegate>("glGenTextures");
+            var copy = ProcByName<CopyTexImage2DDelegate>("glCopyTexImage2D");
+            var finish = ProcByName<NoArgDelegate>("glFinish");
+            if (gen is null || copy is null) return false;
+            if (surface.PresentTexture == 0)
+            {
+                uint tex = 0;
+                try { gen.Invoke(1, ref tex); } catch { tex = 0; }
+                if (tex == 0) return false;
+                surface.PresentTexture = tex;
+                try
+                {
+                    ProcByName<BindFramebufferDelegate>("glBindTexture")?.Invoke(GL_TEXTURE_2D, tex);
+                    ProcByName<TexParameteriDelegate>("glTexParameteri")?.Invoke(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, unchecked((int)GL_NEAREST));
+                    ProcByName<TexParameteriDelegate>("glTexParameteri")?.Invoke(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, unchecked((int)GL_NEAREST));
+                    ProcByName<TexParameteriDelegate>("glTexParameteri")?.Invoke(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, unchecked((int)GL_CLAMP_TO_EDGE));
+                    ProcByName<TexParameteriDelegate>("glTexParameteri")?.Invoke(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, unchecked((int)GL_CLAMP_TO_EDGE));
+                }
+                catch { return false; }
+            }
+            else
+            {
+                try { ProcByName<BindFramebufferDelegate>("glBindTexture")?.Invoke(GL_TEXTURE_2D, surface.PresentTexture); }
+                catch { return false; }
+            }
+            try { copy.Invoke(GL_TEXTURE_2D, 0, GL_RGBA8, 0, 0, surface.Width, surface.Height, 0); }
+            catch { return false; }
+            try { finish?.Invoke(); } catch { }
+            var code = 0;
+            try { code = ProcByName<GetErrorDelegate>("glGetError")?.Invoke() ?? 0; } catch { }
+            BrowserDebugLog.Log("webgl", $"present-texture {contextId} tex={surface.PresentTexture} err={code}");
+            if (code != 0) return false;
+            textureId = surface.PresentTexture;
+            return true;
         }
     }
 
@@ -849,6 +1062,8 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
     /// the bottom row, with no mirror and no row flip.</summary>
     public byte[]? ReadPixelsBottomUp(string contextId, int x, int y, int width, int height)
     {
+        // G0 baseline: see ReadPixels (same opt-in gate).
+        var readWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         lock (EglGate)
         {
             if (disposed || fReadPixels is null) return null;
@@ -860,6 +1075,7 @@ public sealed class AngleGlBridge : IGlBridge, IDisposable
             var pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned);
             try { fReadPixels.Invoke(x, y, width, height, GL_RGBA, GL_UNSIGNED_BYTE, pinned.AddrOfPinnedObject()); }
             finally { pinned.Free(); }
+            if (readWatch is not null) { readWatch.Stop(); BrowserDebugLog.Log("webgl", $"readback-bottomup {width}x{height} {readWatch.ElapsedMilliseconds}ms"); }
             return bytes;
         }
     }

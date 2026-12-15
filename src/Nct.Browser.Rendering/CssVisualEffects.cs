@@ -26,9 +26,13 @@ namespace Nct.Browser.Rendering;
 /// spec (filter, then clip, then mask).
 ///
 /// Recorded boundaries (NOT BUILT, never faked):
-/// - backdrop-filter: the paint model cannot snapshot the backdrop
-///   cheaply at this seam (arbitrary canvas, incl. picture recording),
-///   so the property is ignored entirely.
+/// - backdrop-filter: built at the COMPOSITOR seam (G5), not here.
+///   The paint model cannot snapshot the backdrop cheaply at this
+///   paint seam (arbitrary canvas, incl. picture recording), so the
+///   property stays ignored by the fragment paint: a backdrop-filter
+///   element promotes to a compositor layer root, and the composite
+///   filters the already-composited lower layers beneath it. There
+///   are deliberately no Backdrop ops in the per-fragment chains.
 /// - clip-path: url(...) referencing an SVG clipPath: SvgPainter has no
 ///   clip machinery (clip paths are listed as unsupported there), so
 ///   writing a parallel clipPath-unit mapping would be a second slice.
@@ -81,6 +85,17 @@ public static class CssVisualEffects
             FilterKind.Blur => new SKPaint { ImageFilter = SKImageFilter.CreateBlur(A, A) },
             FilterKind.DropShadow => new SKPaint { ImageFilter = SKImageFilter.CreateDropShadow(A, B, C, C, Color) },
             _ => new SKPaint { ColorFilter = SKColorFilter.CreateColorMatrix(ColorMatrix()) },
+        };
+
+        /// <summary>The same function as a composable image filter, so
+        /// the compositor can apply a whole chain to a retained layer
+        /// image in one draw (G5). Colour-matrix kinds wrap in
+        /// CreateColorFilter; ordering is the caller's Compose chain.</summary>
+        public SKImageFilter ToImageFilter() => Kind switch
+        {
+            FilterKind.Blur => SKImageFilter.CreateBlur(A, A),
+            FilterKind.DropShadow => SKImageFilter.CreateDropShadow(A, B, C, C, Color),
+            _ => SKImageFilter.CreateColorFilter(SKColorFilter.CreateColorMatrix(ColorMatrix())),
         };
 
         /// <summary>4x5 row-major colour matrix. Offsets are in the
@@ -835,7 +850,14 @@ public static class CssVisualEffects
 
     // ================= filter =================
 
-    private static List<FilterFn>? ParseFilter(string? raw, ComputedStyle style)
+    /// <summary>Parses the CSS filter chain in declaration order
+    /// (first function first). Internal so the G5 compositor can
+    /// promote a filtered element to a layer root and apply the
+    /// chain at composite time from the same parse. A null style
+    /// resolves font-relative lengths against the 16px default and
+    /// currentcolor against black: the canvas-2D seam (G5), which
+    /// has neither a cascade style nor an element color.</summary>
+    internal static List<FilterFn>? ParseFilter(string? raw, ComputedStyle? style = null)
     {
         if (IsNone(raw)) return null;
         var result = new List<FilterFn>();
@@ -848,7 +870,7 @@ public static class CssVisualEffects
         return result.Count == 0 ? null : result;
     }
 
-    private static FilterFn? ParseFilterFn(string piece, ComputedStyle style, out bool valid)
+    private static FilterFn? ParseFilterFn(string piece, ComputedStyle? style, out bool valid)
     {
         valid = true;
         int open = piece.IndexOf('(');
@@ -904,7 +926,7 @@ public static class CssVisualEffects
         }
     }
 
-    private static FilterFn? ParseDropShadow(string args, ComputedStyle style, out bool valid)
+    private static FilterFn? ParseDropShadow(string args, ComputedStyle? style, out bool valid)
     {
         valid = true;
         double fontSize = FontSizeOf(style);
@@ -915,7 +937,7 @@ public static class CssVisualEffects
             if (token.Equals("currentcolor", StringComparison.OrdinalIgnoreCase))
             {
                 if (color is not null) { valid = false; return null; }
-                color = FragmentPainter.ParseColor(style.Get("color")) ?? SKColors.Black;
+                color = FragmentPainter.ParseColor(style?.Get("color")) ?? SKColors.Black;
                 continue;
             }
             if (FragmentPainter.ParseColor(token) is { } parsed)
@@ -933,8 +955,44 @@ public static class CssVisualEffects
         if (lengths.Count is < 2 or > 3) { valid = false; return null; }
         double blur = lengths.Count == 3 ? lengths[2] : 0;
         if (blur < 0) { valid = false; return null; }
-        SKColor shadow = color ?? FragmentPainter.ParseColor(style.Get("color")) ?? SKColors.Black;
+        SKColor shadow = color ?? FragmentPainter.ParseColor(style?.Get("color")) ?? SKColors.Black;
         return new FilterFn(FilterKind.DropShadow, (float)lengths[0], (float)lengths[1], (float)(blur / 2), shadow);
+    }
+
+    /// <summary>Composes a parsed filter chain (declaration order,
+    /// first function first) into one image filter: each function
+    /// wraps the accumulation, so sequential draws compose exactly
+    /// left to right like the painter's nested saveLayers. Shared
+    /// by the compositor (layer and backdrop filters, G5) and the
+    /// canvas-2D seam (G5): one mapping, never forked. The caller
+    /// owns the returned filter; intermediates are native ref-held
+    /// by the compose, so their wrappers are released here.</summary>
+    internal static SKImageFilter ComposeImageFilters(List<FilterFn> chain)
+    {
+        var parts = new List<SKImageFilter>();
+        try
+        {
+            SKImageFilter? acc = null;
+            foreach (var fn in chain)
+            {
+                var f = fn.ToImageFilter();
+                parts.Add(f);
+                var next = acc is null ? f : SKImageFilter.CreateCompose(f, acc);
+                if (!ReferenceEquals(next, f)) parts.Add(next);
+                acc = next;
+            }
+            var result = acc ?? throw new InvalidOperationException("Empty filter chain.");
+            foreach (var part in parts)
+                if (!ReferenceEquals(part, result))
+                    try { part.Dispose(); } catch { }
+            return result;
+        }
+        catch
+        {
+            foreach (var part in parts)
+                try { part.Dispose(); } catch { }
+            throw;
+        }
     }
 
     // ================= clip-path =================
