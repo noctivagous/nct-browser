@@ -2497,6 +2497,10 @@ internal sealed partial class DomBindings
         // DocumentOrShadowRoot mixin member, ED CSSOM-1 6.2.3.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
             ("adoptedStyleSheets", getAdoptedStyleSheets, setAdoptedStyleSheets));
+        // document.timeline (Web Animations): the document timeline
+        // singleton, read off the bridge's animation clock.
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            ("timeline", GetDocumentTimeline, null));
         // The splices: element and document wrappers now resolve
         // through the interface prototypes. The shadow wrapper
         // class's prototype is adopted in InstallCustomElements
@@ -2617,6 +2621,7 @@ internal sealed partial class DomBindings
             ("getClientRects", CallGetClientRects, 0),
             ("attachShadow", CallAttachShadow, 1),
             ("insertAdjacentHTML", CallInsertAdjacentHTML, 2),
+            ("animate", CallAnimate, 2),
             ("getAnimations", CallGetAnimations, 0));
         // Document: the creation family (createComment included
         // -- the main document gains it here; it previously

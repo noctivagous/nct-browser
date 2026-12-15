@@ -1701,6 +1701,31 @@ internal sealed partial class DomBindings
             try { sasState = SvgAnimatedStringStateOf(obj); } catch (InvalidCastException) { }
             return JSValueMakeBoolean(ctx, sasState is not null);
         }
+        // Web Animations wrappers carry their state in the private
+        // data (AnimationTarget, JsEffectHolder, TimelineHolder),
+        // answered here the way the Attr/SVG arms answer theirs.
+        // Group/sequence effects answer their own constructors
+        // (spec text; Chrome 158 ships neither); anything else in
+        // a JsEffectHolder is a KeyframeEffect.
+        if (name is "Animation" or "KeyframeEffect" or "GroupEffect" or "SequenceEffect" or "DocumentTimeline")
+        {
+            var priv = JSObjectGetPrivate(obj);
+            object? waState = null;
+            try { waState = priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target; }
+            catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, waState switch
+            {
+                AnimationTarget => name == "Animation",
+                JsEffectHolder h => name == (h.State.Kind switch
+                {
+                    "group" => "GroupEffect",
+                    "sequence" => "SequenceEffect",
+                    _ => "KeyframeEffect",
+                }),
+                TimelineHolder => name == "DocumentTimeline",
+                _ => false,
+            });
+        }
         if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDetachedDocument")))
             return JSValueMakeBoolean(ctx, name is "EventTarget" or "Node" or "Document");
         // Node wrappers carry a Target in their private data and

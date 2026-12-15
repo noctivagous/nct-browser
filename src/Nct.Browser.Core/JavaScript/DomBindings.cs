@@ -1570,6 +1570,7 @@ internal sealed partial class DomBindings : IDisposable
         InstallAbortAndFetch();
         InstallFetchApi();
         InstallFontLoading();
+        InstallWebAnimations();
         InstallPromiseRejectionReporting();
         InstallPerformanceAndLocation();
         InstallMutationObserver();
@@ -3120,11 +3121,34 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback getAnimationCurrentTime = GetAnimationCurrentTime;
     private static readonly SetPropertyCallback setAnimationCurrentTime = SetAnimationCurrentTime;
     private static readonly GetPropertyCallback getAnimationStartTime = GetAnimationStartTime;
+    private static readonly SetPropertyCallback setAnimationStartTime = SetAnimationStartTime;
     private static readonly GetPropertyCallback getAnimationName = GetAnimationName;
     private static readonly GetPropertyCallback getTransitionProperty = GetTransitionProperty;
     private static readonly GetPropertyCallback getAnimationId = GetAnimationId;
+    private static readonly SetPropertyCallback setAnimationId = SetAnimationId;
+    private static readonly GetPropertyCallback getAnimationEffect = GetAnimationEffect;
+    private static readonly SetPropertyCallback setAnimationEffect = SetAnimationEffect;
+    private static readonly GetPropertyCallback getAnimationTimeline = GetAnimationTimeline;
+    private static readonly SetPropertyCallback setAnimationTimeline = SetAnimationTimeline;
+    private static readonly GetPropertyCallback getAnimationPlaybackRate = GetAnimationPlaybackRate;
+    private static readonly SetPropertyCallback setAnimationPlaybackRate = SetAnimationPlaybackRate;
+    private static readonly GetPropertyCallback getAnimationPending = GetAnimationPending;
+    private static readonly GetPropertyCallback getAnimationReplaceState = GetAnimationReplaceState;
+    private static readonly GetPropertyCallback getAnimationReady = GetAnimationReady;
+    private static readonly GetPropertyCallback getAnimationFinished = GetAnimationFinished;
+    private static readonly GetPropertyCallback getAnimationOnFinish = GetAnimationOnFinish;
+    private static readonly SetPropertyCallback setAnimationOnFinish = SetAnimationOnFinish;
+    private static readonly GetPropertyCallback getAnimationOnCancel = GetAnimationOnCancel;
+    private static readonly SetPropertyCallback setAnimationOnCancel = SetAnimationOnCancel;
+    private static readonly GetPropertyCallback getAnimationOnRemove = GetAnimationOnRemove;
+    private static readonly SetPropertyCallback setAnimationOnRemove = SetAnimationOnRemove;
+    private static readonly CallAsFunctionCallback callAnimationFinish = CallAnimationFinish;
+    private static readonly CallAsFunctionCallback callAnimationReverse = CallAnimationReverse;
+    private static readonly CallAsFunctionCallback callAnimationPersist = CallAnimationPersist;
+    private static readonly CallAsFunctionCallback callAnimationCommitStyles = CallAnimationCommitStyles;
+    private static readonly CallAsFunctionCallback callAnimationUpdatePlaybackRate = CallAnimationUpdatePlaybackRate;
 
-    private sealed record AnimationTarget(DomBindings Bindings, string AnimationId);
+    private sealed record AnimationTarget(DomBindings Bindings, string AnimationId, long Generation, JsAnimationState? Js);
 
 
 
@@ -7640,6 +7664,7 @@ internal sealed partial class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsString(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsUndefined(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNull(IntPtr ctx, IntPtr value);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsArray(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsStrictEqual(IntPtr ctx, IntPtr a, IntPtr b);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeNumber(IntPtr ctx, double number);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern double JSValueToNumber(IntPtr ctx, IntPtr value, out IntPtr exception);

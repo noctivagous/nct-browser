@@ -379,6 +379,16 @@ internal sealed partial class DomBindings
             return new EventTargetReceiver(detached.Bindings, "#doc-" + detached.Key, thisObject, null);
         if (EventTargetStateOf(thisObject) is { } standalone)
             return new EventTargetReceiver(standalone.Bindings, standalone.Key, thisObject, null);
+        // Web Animations targets carry their state in private data; the
+        // IsObject guard keeps the receiver validation total (a primitive
+        // thisObject would fault inside JavaScriptCore on GetPrivate).
+        if (JSValueIsObject(ctx, thisObject))
+        {
+            AnimationTarget? animation = null;
+            try { animation = AnimationTargetOf(thisObject); } catch (InvalidCastException) { }
+            if (animation is not null)
+                return new EventTargetReceiver(animation.Bindings, animation.Bindings.AnimationListenerKey(animation), thisObject, null);
+        }
         if (IdbTargetOf(ctx, thisObject) is { } idb)
             return new EventTargetReceiver(idb.Bindings, idb.Key, thisObject, null);
         return null;

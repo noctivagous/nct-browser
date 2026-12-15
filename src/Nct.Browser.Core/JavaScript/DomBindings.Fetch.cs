@@ -173,11 +173,24 @@ internal sealed partial class DomBindings
     /// <summary>True for the realm's standard Error subclass names:
     /// those must be constructed as genuine instances (a page testing
     /// e instanceof TypeError must see a TypeError, per Web IDL), not
-    /// as a generic Error with the name overwritten. DOMException-style
-    /// names (DataCloneError, NotSupportedError, ...) keep the
-    /// Error-plus-name shape, which is their platform convention.</summary>
+    /// as a generic Error with the name overwritten.</summary>
     private static bool IsErrorConstructorName(string name) =>
         name is "Error" or "TypeError" or "RangeError" or "SyntaxError" or "ReferenceError" or "URIError" or "EvalError";
+
+    /// <summary>True for the DOMException legacy and modern names:
+    /// those construct through the realm's DOMException constructor
+    /// (a page testing e instanceof DOMException must see one, with
+    /// the legacy code, per Web IDL). SyntaxError stays on the JS
+    /// path above: the engine's existing SyntaxError surface is the
+    /// genuine JS constructor.</summary>
+    private static bool IsDOMExceptionName(string name) =>
+        name is "IndexSizeError" or "DOMStringSizeError" or "HierarchyRequestError" or "WrongDocumentError"
+            or "InvalidCharacterError" or "NoDataAllowedError" or "NoModificationAllowedError" or "NotFoundError"
+            or "NotSupportedError" or "InUseAttributeError" or "InvalidStateError" or "InvalidModificationError"
+            or "NamespaceError" or "InvalidAccessError" or "ValidationError" or "TypeMismatchError" or "SecurityError"
+            or "NetworkError" or "AbortError" or "URLMismatchError" or "QuotaExceededError" or "TimeoutError"
+            or "InvalidNodeTypeError" or "DataCloneError" or "NotAllowedError" or "NotReadableError"
+            or "ConstraintError" or "DataError" or "TransactionInactiveError" or "UnknownError";
 
     private IntPtr MakeNamedError(string name, string message)
     {
@@ -194,6 +207,22 @@ internal sealed partial class DomBindings
                     if (ctorEx == IntPtr.Zero && err != IntPtr.Zero) return err;
                 }
                 finally { Marshal.FreeHGlobal(buffer); }
+            }
+        }
+        if (IsDOMExceptionName(name))
+        {
+            var domCtor = GetGlobalProp("DOMException");
+            if (domCtor != IntPtr.Zero && JSValueIsObject(context, domCtor))
+            {
+                var args = Marshal.AllocHGlobal(IntPtr.Size * 2);
+                try
+                {
+                    Marshal.WriteIntPtr(args, MakeString(context, message));
+                    Marshal.WriteIntPtr(args + IntPtr.Size, MakeString(context, name));
+                    var err = JSObjectCallAsConstructor(context, domCtor, 2, args, out var ctorEx);
+                    if (ctorEx == IntPtr.Zero && err != IntPtr.Zero) return err;
+                }
+                finally { Marshal.FreeHGlobal(args); }
             }
         }
         var source = JSStringCreateWithUTF8CString("new Error('" + message.Replace("'", "") + "')");
@@ -588,6 +617,22 @@ internal sealed partial class DomBindings
                     if (ctorEx == IntPtr.Zero && err != IntPtr.Zero) return err;
                 }
                 finally { Marshal.FreeHGlobal(buffer); }
+            }
+        }
+        if (IsDOMExceptionName(name))
+        {
+            var domCtor = GetGlobalPropStatic(ctx, "DOMException");
+            if (domCtor != IntPtr.Zero && JSValueIsObject(ctx, domCtor))
+            {
+                var args = Marshal.AllocHGlobal(IntPtr.Size * 2);
+                try
+                {
+                    Marshal.WriteIntPtr(args, MakeString(ctx, message));
+                    Marshal.WriteIntPtr(args + IntPtr.Size, MakeString(ctx, name));
+                    var err = JSObjectCallAsConstructor(ctx, domCtor, 2, args, out var ctorEx);
+                    if (ctorEx == IntPtr.Zero && err != IntPtr.Zero) return err;
+                }
+                finally { Marshal.FreeHGlobal(args); }
             }
         }
         var source = JSStringCreateWithUTF8CString("new Error('" + message.Replace("'", "") + "')");

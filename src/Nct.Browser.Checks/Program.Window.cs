@@ -205,7 +205,8 @@ else Console.WriteLine("83: skipped (no Lexbor/JSC)");
 
     // Timing math: delay/fill, direction, zero-duration, easing.
     var fillBoth = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(5), 1,
-        AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false);
+        AnimationDirection.Normal, AnimationFillMode.Both, TimingFunction.Identity, false,
+        TimeSpan.Zero, 0, "linear");
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(2)) is { Phase: AnimationPhase.Before, Progress: 0 },
         "116: before the delay with backwards fill the animation holds its start");
     Check(AnimationClock.Sample(fillBoth, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0 },
@@ -217,7 +218,8 @@ else Console.WriteLine("83: skipped (no Lexbor/JSC)");
         && AnimationClock.Sample(fillNone, TimeSpan.FromSeconds(15)).Phase == AnimationPhase.None,
         "116: fill none has no effect outside the active phase");
     var alternate = new AnimationSpec("s", TimeSpan.FromSeconds(10), TimeSpan.Zero, 2,
-        AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false);
+        AnimationDirection.Alternate, AnimationFillMode.None, TimingFunction.Identity, false,
+        TimeSpan.Zero, 0, "linear");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(5)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
         "116: the first alternate iteration runs forwards");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(15)) is { Phase: AnimationPhase.Active, Progress: 0.5 },
@@ -225,7 +227,8 @@ else Console.WriteLine("83: skipped (no Lexbor/JSC)");
     Check(AnimationClock.Sample(alternate, TimeSpan.FromSeconds(20)).Phase == AnimationPhase.None,
         "116: after the last iteration a non-filling animation has no effect");
     var zeroDur = new AnimationSpec("s", TimeSpan.Zero, TimeSpan.Zero, 1,
-        AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false);
+        AnimationDirection.Normal, AnimationFillMode.Forwards, TimingFunction.Identity, false,
+        TimeSpan.Zero, 0, "linear");
     Check(AnimationClock.Sample(zeroDur, TimeSpan.Zero) is { Phase: AnimationPhase.After, Progress: 1 },
         "116: a zero-duration forwards animation applies its end value immediately");
     var easeIn = TimingFunction.Parse("ease-in");
