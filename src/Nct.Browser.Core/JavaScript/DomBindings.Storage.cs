@@ -135,7 +135,10 @@ internal sealed partial class DomBindings
     private Target? StyleTargetOf(IntPtr thisObject, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(thisObject);
+        // T1 brand gate: TargetOf on a class-prototype receiver reads
+        // non-GCHandle private bits and terminates the process before
+        // any null check can run; identity first, TypeError after.
+        var target = StyleWrapperTargetOf(thisObject);
         if (target is null) exception = MakeNamedError("TypeError", "Illegal invocation");
         return target;
     }

@@ -1897,6 +1897,7 @@ internal sealed partial class DomBindings
         var obj = JSObjectMake(context, styleClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(context, obj);
         styleWrappers[node.Id] = obj;
+        styleWrapperHandles.Add(obj);
         return obj;
     }
 
@@ -1907,12 +1908,12 @@ internal sealed partial class DomBindings
         return target is null ? JSValueMakeUndefined(ctx) : target.Bindings.MakeStyleWrapper(target.Node);
     }
 
-    private static bool StyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) => TargetOf(obj) is not null;
+    private static bool StyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) => StyleWrapperTargetOf(obj) is not null;
 
     private static IntPtr StyleGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(obj);
+        var target = StyleWrapperTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
         var name = FromName(propertyName);
         // The CSSStyleDeclaration method surface and structural members
@@ -1946,7 +1947,7 @@ internal sealed partial class DomBindings
     private static bool StyleSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(obj);
+        var target = StyleWrapperTargetOf(obj);
         if (target is null) return false;
         var name = FromName(propertyName);
         // Method names and structural members are not declarations:
@@ -2007,7 +2008,7 @@ internal sealed partial class DomBindings
     private IntPtr CallStyleSetProperty(IntPtr ctx, IntPtr[] args)
     {
         if (args.Length < 3) return JSValueMakeUndefined(ctx);
-        var target = TargetOf(args[0]);
+        var target = StyleWrapperTargetOf(args[0]);
         if (target is null) return JSValueMakeUndefined(ctx);
         var name = ToManagedString(ctx, args[1]).Trim().ToLowerInvariant();
         if (name.Length == 0) return JSValueMakeUndefined(ctx);
@@ -2026,7 +2027,7 @@ internal sealed partial class DomBindings
     private IntPtr CallStyleGetPropertyValue(IntPtr ctx, IntPtr[] args)
     {
         if (args.Length < 2) return MakeString(ctx, "");
-        var target = TargetOf(args[0]);
+        var target = StyleWrapperTargetOf(args[0]);
         if (target is null) return MakeString(ctx, "");
         var (declarations, index) = StyleDeclarationOf(target, ToManagedString(ctx, args[1]));
         return MakeString(ctx, index >= 0 ? StripImportant(declarations[index].Value) : "");
@@ -2035,7 +2036,7 @@ internal sealed partial class DomBindings
     private IntPtr CallStyleGetPropertyPriority(IntPtr ctx, IntPtr[] args)
     {
         if (args.Length < 2) return MakeString(ctx, "");
-        var target = TargetOf(args[0]);
+        var target = StyleWrapperTargetOf(args[0]);
         if (target is null) return MakeString(ctx, "");
         var (declarations, index) = StyleDeclarationOf(target, ToManagedString(ctx, args[1]));
         return MakeString(ctx, index >= 0 && declarations[index].Value.EndsWith("!important", StringComparison.OrdinalIgnoreCase) ? "important" : "");
@@ -2044,7 +2045,7 @@ internal sealed partial class DomBindings
     private IntPtr CallStyleRemoveProperty(IntPtr ctx, IntPtr[] args)
     {
         if (args.Length < 2) return MakeString(ctx, "");
-        var target = TargetOf(args[0]);
+        var target = StyleWrapperTargetOf(args[0]);
         if (target is null) return MakeString(ctx, "");
         var (declarations, index) = StyleDeclarationOf(target, ToManagedString(ctx, args[1]));
         if (index < 0) return MakeString(ctx, "");
@@ -2057,7 +2058,7 @@ internal sealed partial class DomBindings
     private IntPtr CallStyleItem(IntPtr ctx, IntPtr[] args)
     {
         if (args.Length < 2) return MakeString(ctx, "");
-        var target = TargetOf(args[0]);
+        var target = StyleWrapperTargetOf(args[0]);
         if (target is null) return MakeString(ctx, "");
         var declarations = ParseDeclarations(target.Node.GetAttribute("style"));
         var index = (int)JSValueToNumber(ctx, args[1], out _);
@@ -2152,6 +2153,7 @@ internal sealed partial class DomBindings
         var obj = JSObjectMake(context, computedStyleClass, GCHandle.ToIntPtr(handle));
         JSValueProtect(context, obj);
         computedStyleObjects.Add(obj);
+        styleWrapperHandles.Add(obj);
         return obj;
     }
 
@@ -2170,12 +2172,12 @@ internal sealed partial class DomBindings
         return target.Bindings.MakeComputedStyleWrapper(target.Node);
     }
 
-    private static bool ComputedStyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) => TargetOf(obj) is not null;
+    private static bool ComputedStyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName) => StyleWrapperTargetOf(obj) is not null;
 
     private static IntPtr ComputedStyleGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(obj);
+        var target = StyleWrapperTargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
         var name = FromName(propertyName);
         if (name == "getPropertyValue") return target.Bindings.GetComputedGetPropertyValueFn();
@@ -2194,7 +2196,7 @@ internal sealed partial class DomBindings
     {
         // The computed style is read-only: writes are ignored.
         exception = IntPtr.Zero;
-        return TargetOf(obj) is not null;
+        return StyleWrapperTargetOf(obj) is not null;
     }
 
     private IntPtr GetComputedGetPropertyValueFn()
@@ -2219,7 +2221,7 @@ internal sealed partial class DomBindings
     private IntPtr CallComputedGetPropertyValue(IntPtr ctx, IntPtr[] args)
     {
         if (args.Length < 2) return MakeString(ctx, "");
-        var target = TargetOf(args[0]);
+        var target = StyleWrapperTargetOf(args[0]);
         if (target is null) return MakeString(ctx, "");
         var name = CamelToKebab(ToManagedString(ctx, args[1]));
         var value = target.Bindings.animations?.GetComputedProperty(target.Node.Id, name);

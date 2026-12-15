@@ -1003,6 +1003,15 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr elementClass;
     private IntPtr styleClass;
     private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
+    // T1 brand registry: every live NctStyle/NctComputedStyle wrapper handle.
+    // Class-prototype objects can carry non-GCHandle private bits, and
+    // GCHandle.FromIntPtr on such bits terminates the process instead of
+    // throwing, so the style surface resolves targets by identity here
+    // and never touches private data on unbranded receivers. Static
+    // because the class callbacks are static delegates, matching the
+    // neighboring static registries; entries live as long as the
+    // wrappers they brand, which are JSValueProtect'd for the realm.
+    private static readonly HashSet<IntPtr> styleWrapperHandles = new();
     private readonly HashSet<IntPtr> computedStyleObjects = [];
     private IntPtr documentClass;
     private IntPtr selectionClass;
@@ -2428,6 +2437,13 @@ internal sealed partial class DomBindings : IDisposable
         var priv = JSObjectGetPrivate(obj);
         return priv == IntPtr.Zero ? null : (Target)GCHandle.FromIntPtr(priv).Target!;
     }
+
+    // T1 brand gate: only MakeStyleWrapper/MakeComputedStyleWrapper products
+    // resolve; any other receiver (class prototypes, foreign objects) is an
+    // illegal invocation and reads back as absent, matching the sibling
+    // WrapElement brand discipline.
+    private static Target? StyleWrapperTargetOf(IntPtr obj)
+        => styleWrapperHandles.Contains(obj) ? TargetOf(obj) : null;
 
     // ---- class construction -------------------------------------------------
 
