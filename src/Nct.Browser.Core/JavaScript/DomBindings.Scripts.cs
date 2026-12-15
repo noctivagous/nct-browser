@@ -771,6 +771,43 @@ internal sealed partial class DomBindings
         linkLoadsDelivered.Remove(node.Id + "\n" + href);
     }
 
+    /// <summary>Opens a new load cycle for (element, src): the
+    /// host's image collection calls this when a source change
+    /// sends the node back to fetch, clearing the pair's delivered
+    /// record so the new settle fires its own event. Same-cycle
+    /// recollection settles keep deduping.</summary>
+    internal void ResetImageLoad(BrowserDocument.Node node, string src)
+    {
+        imageLoadsDelivered.Remove(node.Id + "\n" + src);
+    }
+
+    // ---- img load/error delivery (T2a) ---------------------------
+    // The view settles every collected img through the engine's
+    // NotifyImageSettled. Delivery is posted to the page scheduler
+    // (never made from a fetch continuation) and fires once per
+    // (element, src): a recollection re-settling the same src does
+    // not re-fire, a detached element receives nothing, and an
+    // element whose src changed since the fetch belongs to a new
+    // load cycle the next collection settles. The event reuses the
+    // script path's non-bubbling delivery -- an img's load does
+    // not bubble in a browser either. Until this step the engine
+    // fetched and decoded images itself yet fired zero events and
+    // left complete false (bcomplete-diagnosis img-firing probe).
+    private readonly HashSet<string> imageLoadsDelivered = new(StringComparer.Ordinal);
+
+    public void NotifyImageSettled(BrowserDocument.Node node, string src, bool success)
+    {
+        scheduler.Post(() =>
+        {
+            if (disposed) return;
+            if (!ReferenceEquals(document.GetById(node.Id), node)) return;
+            if (!string.Equals(node.GetAttribute("src"), src, StringComparison.Ordinal)) return;
+            SettleImageDecodeWaiters(node, src, success);
+            if (!imageLoadsDelivered.Add(node.Id + "\n" + src)) return;
+            DispatchScriptEvent(node, success ? "load" : "error");
+        });
+    }
+
     // ---- DS3: dynamic module scripts ------------------------
 
     /// <summary>Prepares one dynamic module script: the

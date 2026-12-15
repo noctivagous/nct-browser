@@ -2127,7 +2127,13 @@ internal sealed partial class DomBindings
             ("decoding", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "decoding", DecodingKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "decoding", value, out ex)),
             ("loading", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "loading", LoadingKeywords, "eager", "eager", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "loading", value, out ex)),
             ("referrerPolicy", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "referrerpolicy", ValidReferrerPolicies, "", "", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "referrerpolicy", value, out ex)),
-            ("fetchPriority", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "fetchpriority", FetchPriorityKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "fetchpriority", value, out ex)));
+            ("fetchPriority", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "fetchpriority", FetchPriorityKeywords, "auto", "auto", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "fetchpriority", value, out ex)),
+            ("complete", GetImageComplete, null),
+            ("naturalWidth", GetImageNaturalWidth, null),
+            ("naturalHeight", GetImageNaturalHeight, null),
+            ("currentSrc", GetImageCurrentSrc, null));
+        DefineRegisteredMethods(tagInterfacePrototypes["HTMLImageElement"], ReceiverBrand.HtmlImageElement,
+            ("decode", CallImageDecode, 0));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLIFrameElement"], ReceiverBrand.HtmlIFrameElement,
             ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
             ("allow", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "allow", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "allow", value, out ex)),

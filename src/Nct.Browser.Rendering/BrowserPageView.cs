@@ -2066,11 +2066,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     throw;
                 }
                 finally { decodeGate.Release(); }
-                if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
-                AcceptDecodedResult(context, nodeId, src, decoded.Image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
+                if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); SettleImage(context, nodeId, src, success: false); return; }
+                if (AcceptDecodedResult(context, nodeId, src, decoded.Image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched)))
+                    SettleImage(context, nodeId, src, success: true);
             }
             catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
-            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
+            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); SettleImage(context, nodeId, src, success: false); }
         }
 
         var outstanding = new List<WorkHandle<FetchedPage>>();
@@ -2079,8 +2080,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (context.Token.IsCancellationRequested) break;
             if (ResolveCollected(context, nodeId, src, displayW, displayH)) continue;
             if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
-            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
+            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); SettleImage(context, nodeId, src, success: false); continue; }
             var target = new Uri(baseUri, src);
+            ResetImageLoadForTarget(context, nodeId, src);
             if (!byUri.TryGetValue((target.AbsoluteUri, cors), out var fetchHandle))
             {
                 // Incremental admission: wait until an earlier
@@ -2144,7 +2146,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 (SKImage? Image, (int W, int H)? Natural) decoded;
                 try { decoded = ImageDecoding.DecodeSized(fetched, displayW, displayH); }
                 catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
-                if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); return; }
+                if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); SettleImage(context, nodeId, src, success: false); return; }
                 var image = decoded.Image;
                 context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}, {(long)image.Width * image.Height * 4} bytes");
                 // Dims are read before the accept: a concurrent
@@ -2153,10 +2155,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var acceptedW = image.Width;
                 var acceptedH = image.Height;
                 var accepted = AcceptDecodedResult(context, nodeId, src, image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
+                if (accepted) SettleImage(context, nodeId, src, success: true);
                 if (decodeWatch is not null && accepted) { decodeWatch.Stop(); BrowserDebugLog.Log("decode", $"src={src} {acceptedW}x{acceptedH} {(long)acceptedW * acceptedH * 4}B {decodeWatch.ElapsedMilliseconds}ms"); }
             }
             catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
-            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); }
+            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); SettleImage(context, nodeId, src, success: false); }
         }
 
         foreach (var (nodeId, src, cors, displayW, displayH) in targets)
@@ -2164,8 +2167,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (context.Token.IsCancellationRequested) break;
             if (ResolveCollected(context, nodeId, src, displayW, displayH)) continue;
             if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
-            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); continue; }
+            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); SettleImage(context, nodeId, src, success: false); continue; }
             var target = new Uri(baseUri, src);
+            ResetImageLoadForTarget(context, nodeId, src);
             if (!byUri.TryGetValue((target.AbsoluteUri, cors), out var fetchTask))
             {
                 fetchTask = FetchSharedAsync(target, cors);
@@ -2193,6 +2197,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// (G3): the bytes are identical, so the image is too.</summary>
     private void AcceptDataUriImage(PageContext context, string nodeId, string src)
     {
+        ResetImageLoadForTarget(context, nodeId, src);
         var comma = src.IndexOf(',');
         var label = comma >= 0 ? src[..comma] : "data:";
         if (comma < 0) { AddImageDiagnostic(context, $"image did not decode ({label}): malformed data: URL"); return; }
@@ -2203,12 +2208,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (meta.EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
             {
-                if (payload.Length > 64_000_000) { AddImageDiagnostic(context, $"image not decoded ({label}): data: URL exceeds the size limit"); return; }
+                if (payload.Length > 64_000_000) { AddImageDiagnostic(context, $"image not decoded ({label}): data: URL exceeds the size limit"); SettleImage(context, nodeId, src, success: false); return; }
                 bytes = Convert.FromBase64String(payload);
             }
             else bytes = Encoding.UTF8.GetBytes(Uri.UnescapeDataString(payload));
         }
-        catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); return; }
+        catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); SettleImage(context, nodeId, src, success: false); return; }
         var mediaType = meta.Split(';')[0];
         var fetched = new FetchedPage(new Uri("about:blank"), 200, mediaType.Length > 0 ? mediaType : null, null, bytes);
         var displays = DisplaySizesFor(context);
@@ -2216,14 +2221,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var decodeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         (SKImage? Image, (int W, int H)? Natural) decoded;
         try { decoded = ImageDecoding.DecodeSized(fetched, display.W, display.H); }
-        catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); return; }
-        if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode ({label})"); return; }
+        catch (Exception ex) { AddImageDiagnostic(context, $"image did not decode ({label}): {ex.Message}"); SettleImage(context, nodeId, src, success: false); return; }
+        if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode ({label})"); SettleImage(context, nodeId, src, success: false); return; }
         var dataImage = decoded.Image;
         // Data-URL decodes log like worker decodes (G3): they were
         // previously invisible to the decoded-bytes figures, which
         // would undercount every inline image.
         if (decodeWatch is not null) { decodeWatch.Stop(); BrowserDebugLog.Log("decode", $"src={src} {dataImage.Width}x{dataImage.Height} {(long)dataImage.Width * dataImage.Height * 4}B {decodeWatch.ElapsedMilliseconds}ms"); }
-        AcceptDecodedResult(context, nodeId, src, dataImage, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
+        if (AcceptDecodedResult(context, nodeId, src, dataImage, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched)))
+            SettleImage(context, nodeId, src, success: true);
     }
 
     /// <summary>G0 baseline: managed + native memory at navigation
@@ -3706,6 +3712,32 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.JsEngine is not { } engine || context.Document is not { } document) return;
         var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
         if (node is not null) engine.DispatchEvent(node, type);
+    }
+
+    // ---- img load/error settle (T2a) -----------------------------------
+    // Records the settle (drives complete) and asks the engine to
+    // deliver the element's load/error on the page scheduler. Silent
+    // when the context is gone: the engine call is disposal-quiet
+    // and the record dies with the context. A source change opens a
+    // new load cycle first (ResetImageLoadForTarget), so an
+    // A-to-B-to-A round trip fires again while a same-src
+    // recollection keeps deduping in the bindings.
+    private void SettleImage(PageContext context, string nodeId, string src, bool success)
+    {
+        lock (context.ResourceGate) context.ImageSettled.Add(nodeId);
+        if (context.Document is not { } document || context.JsEngine is not { } engine) return;
+        var node = document.GetById(nodeId);
+        if (node is not null) engine.NotifyImageSettled(node, src, success);
+    }
+
+    private void ResetImageLoadForTarget(PageContext context, string nodeId, string src)
+    {
+        lock (context.ResourceGate)
+        {
+            if (ImageSourceMatches(context, nodeId, src)) return;
+        }
+        if (context.Document?.GetById(nodeId) is not { } node) return;
+        context.JsEngine?.ResetImageLoad(node, src);
     }
 
     /// <summary>Parses one stylesheet the host collected,
@@ -5742,7 +5774,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context), idb: (fetcher as PageFetcher)?.IdbDatabases, gl: context.GlBridge, parserInsertion: new ParserInsertionBridge(this, context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context), idb: (fetcher as PageFetcher)?.IdbDatabases, gl: context.GlBridge, parserInsertion: new ParserInsertionBridge(this, context), images: new ImageBridge(this, context));
         return context.JsEngine;
     }
 
@@ -7461,6 +7493,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         if (context.FrameCallback is not null && ReferenceEquals(current, context) && !context.IsDisposed)
             PulseFrameCallback(context);
+    }
+
+    private sealed class ImageBridge(BrowserPageView view, PageContext context) : IImageBridge
+    {
+        public ImageState? GetImageState(string nodeId)
+        {
+            lock (context.ResourceGate)
+            {
+                if (context.IsDisposed) return null;
+                var has = context.Images.ContainsKey(nodeId);
+                var settled = has || context.ImageSettled.Contains(nodeId);
+                if (!settled) return null;
+                context.Images.TryGetValue(nodeId, out var image);
+                context.ImageSizes.TryGetValue(nodeId, out var size);
+                context.ImageSources.TryGetValue(nodeId, out var source);
+                return new ImageState(image is not null, settled, (int)size.Width, (int)size.Height, source);
+            }
+        }
     }
 
     private sealed class AnimationBridge(BrowserPageView view, PageContext context) : IAnimationBridge

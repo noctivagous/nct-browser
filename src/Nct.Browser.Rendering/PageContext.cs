@@ -321,6 +321,12 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// under the gate) and disposed with the context.</summary>
     internal List<SKImage> RetiredImages { get; } = [];
     internal Dictionary<string, (double Width, double Height)> ImageSizes { get; } = new(StringComparer.Ordinal);
+    /// <summary>Nodes whose current-source load settled (T2a): a
+    /// load or an error event was (or will be, once the scheduler
+    /// delivers it) fired. Success is implied by Images; this set
+    /// additionally records failures, so complete stays true for
+    /// broken images per spec. Entries die with the context.</summary>
+    internal HashSet<string> ImageSettled { get; } = new(StringComparer.Ordinal);
     /// <summary>Decoded variants shared by source and size (G3):
     /// keyed by the collected src string and the variant's ACTUAL
     /// pixel size (a codec subsample can overshoot the bucket).

@@ -318,6 +318,102 @@ internal sealed partial class DomBindings
     private static bool IsHrefElement(BrowserDocument.Node node) =>
         node.Name is "link" or "a" or "area" or "base";
 
+    // ---- img load state (T2a) ------------------------------------------------
+    // complete / naturalWidth / naturalHeight / currentSrc read the
+    // host image bridge; without a bridge (or for a node the host
+    // never collected) every read is the absent shape. complete is
+    // true with no src or once the current source settled either
+    // way (broken counts as complete, per spec); sizes are 0 and
+    // currentSrc "" until a decoded image is available.
+    private static ImageState? ImageStateOf(BrowserDocument.Node node, DomBindings bindings)
+        => bindings.images?.GetImageState(node.Id);
+
+    private static IntPtr GetImageComplete(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeBoolean(ctx, false);
+        if (target.Node.GetAttribute("src") is null) return JSValueMakeBoolean(ctx, true);
+        return JSValueMakeBoolean(ctx, ImageStateOf(target.Node, target.Bindings) is { Settled: true });
+    }
+
+    private static IntPtr GetImageNaturalWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNumber(ctx, 0);
+        return JSValueMakeNumber(ctx, ImageStateOf(target.Node, target.Bindings)?.NaturalWidth ?? 0);
+    }
+
+    private static IntPtr GetImageNaturalHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNumber(ctx, 0);
+        return JSValueMakeNumber(ctx, ImageStateOf(target.Node, target.Bindings)?.NaturalHeight ?? 0);
+    }
+
+    private static IntPtr GetImageCurrentSrc(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        var source = target is null ? null : ImageStateOf(target.Node, target.Bindings)?.Source;
+        if (target is null || string.IsNullOrEmpty(source)) return MakeString(ctx, "");
+        if (target.Bindings.BaseUrlString(target) is { } baseUrl
+            && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
+            && Uri.TryCreate(baseUri, source, out var resolved))
+            return MakeString(ctx, resolved.AbsoluteUri);
+        return MakeString(ctx, source);
+    }
+
+    // decode() resolves undefined once the current source is
+    // decodable and rejects EncodingError when it is not; a load
+    // still in flight parks a native deferred promise that the
+    // settle step resolves (same deferred shape as fetch). A src
+    // change supersedes parked waiters with AbortError.
+    private readonly Dictionary<string, List<(IntPtr Resolve, IntPtr Reject)>> imageDecodeWaiters = new(StringComparer.Ordinal);
+
+    private static IntPtr CallImageDecode(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null) return RejectPromiseWith(ctx, MakeNamedErrorStatic(ctx, "EncodingError", "No image to decode."));
+        var src = target.Node.GetAttribute("src");
+        if (src is null) return RejectPromiseWith(ctx, MakeNamedErrorStatic(ctx, "EncodingError", "No image to decode."));
+        var state = ImageStateOf(target.Node, target.Bindings);
+        if (state is { Available: true }) return ResolvePromiseWith(ctx, JSValueMakeUndefined(ctx));
+        if (state is { Settled: true }) return RejectPromiseWith(ctx, MakeNamedErrorStatic(ctx, "EncodingError", "The image could not be decoded."));
+        var promise = JSObjectMakeDeferredPromise(ctx, out var resolve, out var reject, out var promiseEx);
+        if (promiseEx != IntPtr.Zero || promise == IntPtr.Zero)
+            return RejectPromiseWith(ctx, MakeNamedErrorStatic(ctx, "EncodingError", "Could not create the decode promise."));
+        JSValueProtect(ctx, resolve);
+        JSValueProtect(ctx, reject);
+        var bindings = target.Bindings;
+        var key = target.Node.Id + "\n" + src;
+        if (!bindings.imageDecodeWaiters.TryGetValue(key, out var waiters)) bindings.imageDecodeWaiters[key] = waiters = new();
+        waiters.Add((resolve, reject));
+        return promise;
+    }
+
+    private void SettleImageDecodeWaiters(BrowserDocument.Node node, string src, bool success)
+    {
+        var prefix = node.Id + "\n";
+        foreach (var key in imageDecodeWaiters.Keys.Where(k => k.StartsWith(prefix, StringComparison.Ordinal)).ToList())
+        {
+            var waiters = imageDecodeWaiters[key];
+            imageDecodeWaiters.Remove(key);
+            var current = string.Equals(key, prefix + src, StringComparison.Ordinal);
+            foreach (var (resolve, reject) in waiters)
+            {
+                if (current && success) CallWithOneArg(resolve, JSValueMakeUndefined(context));
+                else CallWithOneArg(reject, MakeNamedError(current ? "EncodingError" : "AbortError",
+                    current ? "The image could not be decoded." : "The image load was superseded."));
+                if (resolve != IntPtr.Zero) JSValueUnprotect(context, resolve);
+                if (reject != IntPtr.Zero) JSValueUnprotect(context, reject);
+            }
+        }
+    }
+
     private static IntPtr GetHref(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
