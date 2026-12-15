@@ -90,6 +90,49 @@ internal sealed partial class DomBindings
         return MakeString(ctx, entry.InvalidDefault);
     }
 
+    // ---- plain string ARIA reflection (T5) ------------------------------------
+    // WPT html/dom/aria-attribute-reflection.html: the members of
+    // that file the enumerated table does not cover (role plus
+    // the non-enumerated aria* names). Each test reads the
+    // content attribute verbatim, writes it verbatim, and drops
+    // it on null/undefined (reading null absent). No folding,
+    // no defaults -- the enumerated members already installed
+    // satisfy that file's remaining tests through the T4 path.
+    private static readonly Dictionary<string, string> AriaStrings = new()
+    {
+        ["role"] = "role",
+        ["ariaBrailleLabel"] = "aria-braillelabel",
+        ["ariaBrailleRoleDescription"] = "aria-brailleroledescription",
+        ["ariaColCount"] = "aria-colcount",
+        ["ariaColIndex"] = "aria-colindex",
+        ["ariaColSpan"] = "aria-colspan",
+        ["ariaKeyShortcuts"] = "aria-keyshortcuts",
+        ["ariaLabel"] = "aria-label",
+        ["ariaLevel"] = "aria-level",
+        ["ariaPlaceholder"] = "aria-placeholder",
+        ["ariaPosInSet"] = "aria-posinset",
+        ["ariaRelevant"] = "aria-relevant",
+        ["ariaRoleDescription"] = "aria-roledescription",
+        ["ariaRowCount"] = "aria-rowcount",
+        ["ariaRowIndex"] = "aria-rowindex",
+        ["ariaRowSpan"] = "aria-rowspan",
+        ["ariaSetSize"] = "aria-setsize",
+        ["ariaValueMax"] = "aria-valuemax",
+        ["ariaValueMin"] = "aria-valuemin",
+        ["ariaValueNow"] = "aria-valuenow",
+        ["ariaValueText"] = "aria-valuetext",
+    };
+
+    private static IntPtr GetAriaString(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (!AriaStrings.TryGetValue(Utf8FromJsString(propertyName), out var attribute)) return JSValueMakeUndefined(ctx);
+        var raw = target.Node.GetAttribute(attribute);
+        return raw is null ? JSValueMakeNull(ctx) : MakeString(ctx, raw);
+    }
+
     private static bool SetAriaEnum(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -102,6 +145,21 @@ internal sealed partial class DomBindings
                 target.Bindings.DocOf(target).RemoveAttribute(target.Node, entry.DomAttr);
             else
                 target.Bindings.DocOf(target).SetAttribute(target.Node, entry.DomAttr, ToManagedString(ctx, value));
+        });
+    }
+
+    private static bool SetAriaString(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        if (!AriaStrings.TryGetValue(Utf8FromJsString(propertyName), out var attribute)) return false;
+        return Guard(ctx, ref exception, () =>
+        {
+            if (JSValueIsNull(ctx, value) || JSValueIsUndefined(ctx, value))
+                target.Bindings.DocOf(target).RemoveAttribute(target.Node, attribute);
+            else
+                target.Bindings.DocOf(target).SetAttribute(target.Node, attribute, ToManagedString(ctx, value));
         });
     }
 }

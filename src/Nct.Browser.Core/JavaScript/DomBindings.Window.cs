@@ -1870,6 +1870,31 @@ internal sealed partial class DomBindings
             ("ariaRequired", GetAriaEnum, SetAriaEnum),
             ("ariaSelected", GetAriaEnum, SetAriaEnum),
             ("ariaSort", GetAriaEnum, SetAriaEnum));
+        // Plain string ARIA reflection (T5): the members of
+        // aria-attribute-reflection.html the enumerated table
+        // does not cover -- role plus the non-enumerated names.
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
+            ("role", GetAriaString, SetAriaString),
+            ("ariaBrailleLabel", GetAriaString, SetAriaString),
+            ("ariaBrailleRoleDescription", GetAriaString, SetAriaString),
+            ("ariaColCount", GetAriaString, SetAriaString),
+            ("ariaColIndex", GetAriaString, SetAriaString),
+            ("ariaColSpan", GetAriaString, SetAriaString),
+            ("ariaKeyShortcuts", GetAriaString, SetAriaString),
+            ("ariaLabel", GetAriaString, SetAriaString),
+            ("ariaLevel", GetAriaString, SetAriaString),
+            ("ariaPlaceholder", GetAriaString, SetAriaString),
+            ("ariaPosInSet", GetAriaString, SetAriaString),
+            ("ariaRelevant", GetAriaString, SetAriaString),
+            ("ariaRoleDescription", GetAriaString, SetAriaString),
+            ("ariaRowCount", GetAriaString, SetAriaString),
+            ("ariaRowIndex", GetAriaString, SetAriaString),
+            ("ariaRowSpan", GetAriaString, SetAriaString),
+            ("ariaSetSize", GetAriaString, SetAriaString),
+            ("ariaValueMax", GetAriaString, SetAriaString),
+            ("ariaValueMin", GetAriaString, SetAriaString),
+            ("ariaValueNow", GetAriaString, SetAriaString),
+            ("ariaValueText", GetAriaString, SetAriaString));
         DefineRegisteredAccessors(textPrototype, ReceiverBrand.Text,
             ("assignedSlot", GetAssignedSlot, null));
         DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.Element,
