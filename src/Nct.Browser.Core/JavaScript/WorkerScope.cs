@@ -2049,9 +2049,8 @@ public sealed class WorkerScope : IDisposable
         network.Fetch(new PageFetchRequest(resolved.AbsoluteUri, method, headers, body, contentType, "same-origin", mode),
             (result, failure) =>
             {
-                // The bridge invokes this on the page engine's queue: enqueue
-                // lock-free and let the worker thread move it onto the task
-                // queue under the worker gate (worker-then-page lock order).
+                // The bridge may invoke this on a transport thread. Enqueue
+                // without touching JS; only the worker thread settles it.
                 if (closed || disposed) return;
                 inbox.Enqueue(() => CompleteFetch(call, result, failure));
                 Signal();
@@ -2397,9 +2396,8 @@ public sealed class WorkerScope : IDisposable
             network.Fetch(new PageFetchRequest(url, "GET", [], null, null, "same-origin", "cors"),
                 (result, failure) =>
                 {
-                    // Same lock-free handoff as the fetch path: the bridge
-                    // invokes this on the page engine's queue; the worker
-                    // thread moves it onto its task queue (worker-then-page).
+                    // Same lock-free handoff as fetch: transport completion
+                    // only enqueues; the worker thread settles the promise.
                     if (closed || disposed) return;
                     inbox.Enqueue(() => CompleteCacheAddFetch(add, index, result, failure));
                     Signal();

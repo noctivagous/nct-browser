@@ -603,7 +603,7 @@ internal sealed class ServiceWorkerRegistry : IDisposable
             scope = WorkerScope.CreateServiceWorker(
                 scriptUri.AbsoluteUri,
                 PageOrigin.Serialize(scriptUri) ?? "null",
-                view.WorkerNetworkBridge(context),
+                view.WorkerRealmNetworkBridge(context),
                 CacheStore,
                 hooks,
                 view.ImportScriptFetcher(context));

@@ -5571,7 +5571,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     // fetch beside it: the same checked worker-script
                     // load the initial fetch uses, bound to this page
                     // context (one host function serves both globals).
-                    scope = WorkerScope.CreateDedicatedWorker(scriptTarget.AbsoluteUri, SerializePageOrigin(context), view.WorkerNetworkBridge(context), view.ImportScriptFetcher(context));
+                    scope = WorkerScope.CreateDedicatedWorker(scriptTarget.AbsoluteUri, SerializePageOrigin(context), view.WorkerRealmNetworkBridge(context), view.ImportScriptFetcher(context));
                 }
                 catch (Exception ex)
                 {
@@ -5665,6 +5665,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal IPageNetworkBridge WorkerNetworkBridge(PageContext context)
     {
         return new PageNetworkBridge(this, context) { SkipServiceWorkers = true };
+    }
+
+    // WorkerScope's completion callback only enqueues work to the worker's
+    // own inbox. It must not depend on the page's pump: navigation can be
+    // waiting for a worker fetch while that pump is not running. Page Cache
+    // Storage still uses WorkerNetworkBridge and the page's task queue.
+    internal IPageNetworkBridge WorkerRealmNetworkBridge(PageContext context)
+    {
+        return new PageNetworkBridge(this, context) { SkipServiceWorkers = true, DirectWorkerCompletion = true };
     }
 
     private void QueueSwCompletion(PageContext context, Action completion)
@@ -6232,13 +6241,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         /// directly rather than re-entering the registration that may
         /// cover it.</summary>
         internal bool SkipServiceWorkers;
+        internal bool DirectWorkerCompletion;
+
+        private void Complete(Action<PageFetchResult?, PageFetchFailure?> completion, PageFetchResult? result, PageFetchFailure? failure)
+        {
+            if (DirectWorkerCompletion)
+            {
+                // WorkerScope performs the only JS work later on its own
+                // thread; its callback is a thread-safe inbox handoff.
+                if (!context.IsDisposed) completion(result, failure);
+            }
+            else view.QueueFetchCompletion(context, completion, result, failure);
+        }
 
         public void Fetch(PageFetchRequest request, Action<PageFetchResult?, PageFetchFailure?> completion)
         {
             if (context.Token.IsCancellationRequested) return;
             if (context.Uri is not { } baseUri || !Uri.TryCreate(baseUri, request.Url, out var target))
             {
-                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
+                Complete(completion, null, new PageFetchFailure("the URL does not resolve against the page URL"));
                 return;
             }
             // Blob URLs resolve against this page's own store (fetch()
@@ -6252,12 +6273,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var headers = blobType.Length > 0
                         ? (IReadOnlyList<KeyValuePair<string, string>>)[new KeyValuePair<string, string>("Content-Type", blobType)]
                         : [];
-                    view.QueueFetchCompletion(context, completion,
+                    Complete(completion,
                         new PageFetchResult(200, target.OriginalString, blobType.Length > 0 ? blobType : null, null, blobData, headers), null);
                 }
                 else
                 {
-                    view.QueueFetchCompletion(context, completion, null,
+                    Complete(completion, null,
                         new PageFetchFailure("the blob URL is not known to this page (unknown or revoked)."));
                 }
                 return;
@@ -6266,7 +6287,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // establishable origin gets no script fetch at all.
             if (PageOrigin.Of(context.Uri) is null)
             {
-                view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("Script fetch is unavailable: the page has no establishable origin."));
+                Complete(completion, null, new PageFetchFailure("Script fetch is unavailable: the page has no establishable origin."));
                 return;
             }
             _ = RunAsync();
@@ -6301,17 +6322,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                         }
                         catch (Exception ex)
                         {
-                            view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("The service worker fetch dispatch failed: " + ex.Message));
+                            Complete(completion, null, new PageFetchFailure("The service worker fetch dispatch failed: " + ex.Message));
                             return;
                         }
                         if (swFailure is not null)
                         {
-                            view.QueueFetchCompletion(context, completion, null, new PageFetchFailure(swFailure));
+                            Complete(completion, null, new PageFetchFailure(swFailure));
                             return;
                         }
                         if (swResult is not null)
                         {
-                            view.QueueFetchCompletion(context, completion, swResult, null);
+                            Complete(completion, swResult, null);
                             return;
                         }
                     }
@@ -6348,14 +6369,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var crossOrigin = !PageOrigin.SameOrigin(context.Uri, target);
                     if (request.Mode == "same-origin" && crossOrigin)
                     {
-                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("fetch mode 'same-origin' forbids a cross-origin request; no request was sent."));
+                        Complete(completion, null, new PageFetchFailure("fetch mode 'same-origin' forbids a cross-origin request; no request was sent."));
                         return;
                     }
                     // Fetch §4.1: a no-cors request with a redirect
                     // mode other than follow is a network error.
                     if (request.Mode == "no-cors" && request.Redirect != "follow")
                     {
-                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("fetch mode 'no-cors' forbids the redirect mode '" + request.Redirect + "'."));
+                        Complete(completion, null, new PageFetchFailure("fetch mode 'no-cors' forbids the redirect mode '" + request.Redirect + "'."));
                         return;
                     }
                     // The sticky tainting mirror (Fetch §4.1): basic
@@ -6416,12 +6437,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     var redirected = !SameRequestTarget(target, fetched.FinalUri);
                     if (request.Redirect == "error" && redirected)
                     {
-                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("redirect mode 'error' forbids following a redirect."));
+                        Complete(completion, null, new PageFetchFailure("redirect mode 'error' forbids following a redirect."));
                         return;
                     }
                     if (request.Redirect == "manual" && redirected)
                     {
-                        view.QueueFetchCompletion(context, completion, new PageFetchResult(0, "", null, null, [], [], "", "opaqueredirect", true), null);
+                        Complete(completion, new PageFetchResult(0, "", null, null, [], [], "", "opaqueredirect", true), null);
                         return;
                     }
                     // The final evaluation keys on the sticky
@@ -6434,25 +6455,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     // denies it before sending.)
                     if (!crossedOrigin)
                     {
-                        view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ScriptVisibleHeaders(fetched.Headers), fetched.StatusText, "basic", redirected), null);
+                        Complete(completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ScriptVisibleHeaders(fetched.Headers), fetched.StatusText, "basic", redirected), null);
                         return;
                     }
                     if (request.Mode == "no-cors")
                     {
-                        view.QueueFetchCompletion(context, completion, new PageFetchResult(0, "", null, null, [], [], "", "opaque", false), null);
+                        Complete(completion, new PageFetchResult(0, "", null, null, [], [], "", "opaque", false), null);
                         return;
                     }
                     var credentialed = credentials == ScriptCredentials.Include;
                     if (!CorsPolicy.Allows(fetched.Headers, serializedOrigin, credentialed))
                     {
-                        view.QueueFetchCompletion(context, completion, null, new PageFetchFailure("CORS: the cross-origin response carries no Access-Control-Allow-Origin grant for this origin; the body is not exposed."));
+                        Complete(completion, null, new PageFetchFailure("CORS: the cross-origin response carries no Access-Control-Allow-Origin grant for this origin; the body is not exposed."));
                         return;
                     }
-                    view.QueueFetchCompletion(context, completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ExposedHeaders(fetched.Headers, credentialed), fetched.StatusText, "cors", redirected), null);
+                    Complete(completion, new PageFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.ContentType, fetched.CharacterSet, fetched.Bytes, CorsPolicy.ExposedHeaders(fetched.Headers, credentialed), fetched.StatusText, "cors", redirected), null);
                 }
                 catch (Exception ex)
                 {
-                    view.QueueFetchCompletion(context, completion, null, new PageFetchFailure(ex.Message));
+                    Complete(completion, null, new PageFetchFailure(ex.Message));
                 }
             }
         }
