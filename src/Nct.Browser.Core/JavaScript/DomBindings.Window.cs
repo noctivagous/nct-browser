@@ -1846,6 +1846,30 @@ internal sealed partial class DomBindings
             ("clientTop", GetClientTop, null));
         DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
             ("assignedSlot", GetAssignedSlot, null));
+        // Enumerated ARIA reflection (T4): the 20 members of
+        // elements-aria-enumerated.js, shared Get/Set dispatching on
+        // the registered name through the transcribed enum table.
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
+            ("ariaAtomic", GetAriaEnum, SetAriaEnum),
+            ("ariaAutoComplete", GetAriaEnum, SetAriaEnum),
+            ("ariaBusy", GetAriaEnum, SetAriaEnum),
+            ("ariaChecked", GetAriaEnum, SetAriaEnum),
+            ("ariaCurrent", GetAriaEnum, SetAriaEnum),
+            ("ariaDisabled", GetAriaEnum, SetAriaEnum),
+            ("ariaExpanded", GetAriaEnum, SetAriaEnum),
+            ("ariaHasPopup", GetAriaEnum, SetAriaEnum),
+            ("ariaHidden", GetAriaEnum, SetAriaEnum),
+            ("ariaInvalid", GetAriaEnum, SetAriaEnum),
+            ("ariaLive", GetAriaEnum, SetAriaEnum),
+            ("ariaModal", GetAriaEnum, SetAriaEnum),
+            ("ariaMultiLine", GetAriaEnum, SetAriaEnum),
+            ("ariaMultiSelectable", GetAriaEnum, SetAriaEnum),
+            ("ariaOrientation", GetAriaEnum, SetAriaEnum),
+            ("ariaPressed", GetAriaEnum, SetAriaEnum),
+            ("ariaReadOnly", GetAriaEnum, SetAriaEnum),
+            ("ariaRequired", GetAriaEnum, SetAriaEnum),
+            ("ariaSelected", GetAriaEnum, SetAriaEnum),
+            ("ariaSort", GetAriaEnum, SetAriaEnum));
         DefineRegisteredAccessors(textPrototype, ReceiverBrand.Text,
             ("assignedSlot", GetAssignedSlot, null));
         DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.Element,
