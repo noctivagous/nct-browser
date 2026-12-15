@@ -3233,4 +3233,36 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("280: skipped (native engines unavailable)");
     }
+
+    internal static async Task Section283()
+    {
+// ---- 283. CSSStyleDeclaration prototype-receiver brand check (T1:
+// census bcomplete-diagnosis: value-reading cssText/length off
+// CSSStyleDeclaration.prototype killed the browser process - the
+// native getter dereferenced a peer-less receiver, uncaught. The
+// prototype accessors now follow the section-163 brand discipline:
+// a peer-less receiver throws a catchable TypeError instead).
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var view283 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view283.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<!DOCTYPE html><html><head><title>Section 283</title></head><body><div id=\"t\" style=\"color: red; margin: 0;\"></div></body></html>"));
+    await view283.RunScriptsAsync();
+    string S283(string s) => view283.Evaluate(s) as string ?? "";
+    bool B283(string s) => S283(s) == "yes";
+    view283.Relayout(1280, 800);
+    Check(B283("(function(){try{CSSStyleDeclaration.prototype.cssText;return 'no';}catch(e){return (e instanceof TypeError && e.message==='Illegal invocation')?'yes':'no';}})()"),
+        "283: value-reading cssText off CSSStyleDeclaration.prototype throws a catchable Illegal-invocation TypeError (bcomplete-diagnosis; the process survives)");
+    Check(B283("(function(){try{CSSStyleDeclaration.prototype.length;return 'no';}catch(e){return (e instanceof TypeError && e.message==='Illegal invocation')?'yes':'no';}})()"),
+        "283: value-reading length off CSSStyleDeclaration.prototype throws a catchable Illegal-invocation TypeError (bcomplete-diagnosis)");
+    Check(B283("(function(){var e=document.getElementById('t'); return (e.style.cssText.indexOf('color')>=0 && e.style.length===2)?'yes':'no';})()"),
+        "283: the brand check keeps instance service: style cssText round-trips and length counts the two declarations");
+    Check(B283("(function(){var e=document.getElementById('t'); e.style.cssText='padding: 1px'; return (e.style.length===1 && e.style.getPropertyValue('padding')==='1px')?'yes':'no';})()"),
+        "283: cssText assignment still writes through: one declaration remains and reads back");
+    Check(B283("(function(){var e=document.getElementById('t'); var c=getComputedStyle(e); return (typeof c.cssText==='string' && typeof c.length==='number')?'yes':'no';})()"),
+        "283: computed styles expose cssText/length as instance service (no prototype read involved)");
+    Console.WriteLine("Browser CSSStyleDeclaration brand checks passed");
+}
+else Console.WriteLine("283: skipped (native engines unavailable)");
+    }
 }
