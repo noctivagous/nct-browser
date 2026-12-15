@@ -1477,9 +1477,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 else Console.WriteLine("skip: lexbor/JSC unavailable - radius/overflow checks not run");
     }
 
-    internal static async Task Section310()
+    internal static async Task Section322()
     {
-// ---- 310. GPU surface (G1): the page paints identically on the GPU
+// ---- 322. GPU surface (G1): the page paints identically on the GPU
 // rung; the CPU rung stays complete behind a single switch; device
 // loss falls back without a failed paint. Readback equality is
 // asserted within a per-backend band recorded here (max channel
@@ -1578,9 +1578,9 @@ if (LexborHtmlParser.IsAvailable)
 else Console.WriteLine("skip: lexbor unavailable - GPU surface checks not run");
     }
 
-    internal static async Task Section311()
+    internal static async Task Section323()
     {
-// ---- 311. Retained layers (G2): scrolling and transform/opacity
+// ---- 323. Retained layers (G2): scrolling and transform/opacity
 // animation frames composite without repainting any subtree, and a
 // mutation repaints only its own layer. Proven by the compositor's
 // repaint counters, not by impression.
