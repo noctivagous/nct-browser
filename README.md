@@ -51,3 +51,24 @@ and files through the whole pipeline to a painted PNG. The JavaScriptCore
 binding is real, with DOM bindings (document/element wrappers) and page scripts executed on navigation. Nothing
 silently falls back to a different parser or script engine. See
 `docs/ARCHITECTURE.md`.
+
+### Integrate-all programme (December 2026)
+
+Final gate at `bd61961`: Checks 9609/0 in all three regimes (defaults,
+three-opt-out, index-off, each with in-child regime proof), ParityChecks
+exit 0, kevlar bb-replay exit 0 with 0 diagnostics.
+
+| Capability | Where it lives |
+|---|---|
+| Wasm/webgpu censuses, html-entities, stage-natives, checks build-performance | On main, records (T-A `0f673bb`) |
+| named-colours §285, kernel-h1-offset §282, govuk-button §281, ua-stylesheet §294, text-measure §284, relayout-waste pins, canvas-bridge §273 | On main, verified (T-B) |
+| Fetch stack §§282–285 against §§297–299 | On main, reconciled (T-C) |
+| IDL reflection §288 | On main (T-D) |
+| Workers §§300–305 | On main (T-E) |
+| Web Animations §335, 120 pins | On main (`bd61961`, T-F) |
+| shadow-dom §295, iframes §291, media-surface §287, indexeddb §306, css-property-tail §293, webgl §309 | On main, verified (T-G) |
+| slice/components, slice/transforms-fonts, slice/workers, slice/webappapis, slice/control-metrics | On main, verified (T-H) |
+| candidate/scanline-census, integration/scanline | Parked: scanline tooling + 307→308 port, no owning tranche |
+| candidate/skin-shell | Parked: 55-file shell surface, no owning tranche |
+| candidate/viewport-first | Parked: viewport/paint work, no owning tranche |
+| landing/fetch-api-297, slice/fwcdn/blob/r9/yt1 product dirt, sw-integrate conflict | Parked: unlanded remainders, trees left as found (T-I report) |
