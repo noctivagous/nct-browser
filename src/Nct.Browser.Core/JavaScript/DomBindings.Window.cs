@@ -194,6 +194,10 @@ internal sealed partial class DomBindings
             "makeImageData" => bindings.CanvasMakeImageData(ctx, host, args),
             "makeResizeObserver" => bindings.MakeResizeObserverObject(ctx, args),
             "windowPostMessage" => bindings.PostMessage(ctx, args, out exception),
+            "windowOnMessageGet" => bindings.WindowOnMessageGet(),
+            "windowOnMessageSet" => bindings.WindowOnMessageSet(ctx, args),
+            "windowOnMessageErrorGet" => bindings.WindowOnMessageErrorGet(),
+            "windowOnMessageErrorSet" => bindings.WindowOnMessageErrorSet(ctx, args),
             "workerOnPropGet" => bindings.WorkerOnPropGet(host, args),
             "workerOnPropSet" => bindings.WorkerOnPropSet(host, args),
             "swOnPropGet" => bindings.SwOnPropGet(host, args),
@@ -883,8 +887,59 @@ internal sealed partial class DomBindings
                 if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
                 if (state.StoppedImmediate) break;
             }
+            RunEventHandler(WindowListenerKey, state.Type, global, args, state);
         }
         finally { Marshal.FreeHGlobal(args); }
+    }
+
+    // window.onmessage / window.onmessageerror (T6): global-object
+    // ACCESSORS on the location pattern (host get/set, no setup
+    // script): the getter returns the stored window handler or
+    // null, the setter stores a function or removes on
+    // non-objects. The handlers run where the window listeners
+    // run (see DeliverToWindowListeners and the window dispatch
+    // paths in DomBindings.Events).
+    private void InstallWindowEventHandlers()
+    {
+        InstallGlobalAccessor("onmessage", "windowOnMessageGet", "windowOnMessageSet");
+        InstallGlobalAccessor("onmessageerror", "windowOnMessageErrorGet", "windowOnMessageErrorSet");
+    }
+
+    private void InstallGlobalAccessor(string name, string getter, string setter)
+    {
+        var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
+        SetProp(descriptor, "get", MakeHostFunction(getter));
+        SetProp(descriptor, "set", MakeHostFunction(setter));
+        SetProp(descriptor, "enumerable", JSValueMakeBoolean(context, true));
+        SetProp(descriptor, "configurable", JSValueMakeBoolean(context, true));
+        var objectCtor = GetGlobalProp("Object");
+        var defineProperty = GetNamedProp(context, objectCtor, "defineProperty");
+        var global = JSContextGetGlobalObject(context);
+        var args = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(args, 0, global);
+            Marshal.WriteIntPtr(args, IntPtr.Size, MakeString(context, name));
+            Marshal.WriteIntPtr(args, IntPtr.Size * 2, descriptor);
+            JSObjectCallAsFunction(context, defineProperty, objectCtor, 3, args, out _);
+        }
+        finally { Marshal.FreeHGlobal(args); }
+    }
+
+    private IntPtr WindowOnMessageGet() => GetEventHandler(WindowListenerKey, "message");
+
+    private IntPtr WindowOnMessageSet(IntPtr ctx, IntPtr[] args)
+    {
+        SetEventHandler(WindowListenerKey, "message", args.Length > 0 ? args[0] : IntPtr.Zero);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private IntPtr WindowOnMessageErrorGet() => GetEventHandler(WindowListenerKey, "messageerror");
+
+    private IntPtr WindowOnMessageErrorSet(IntPtr ctx, IntPtr[] args)
+    {
+        SetEventHandler(WindowListenerKey, "messageerror", args.Length > 0 ? args[0] : IntPtr.Zero);
+        return JSValueMakeUndefined(ctx);
     }
 
     /// <summary>window.location is an ACCESSOR on the global object,
@@ -1588,6 +1643,7 @@ internal sealed partial class DomBindings
         InstallXPath();
         InstallScreenInterface();
         InstallWindowInterface(eventTargetPrototype);
+        InstallWindowEventHandlers();
         InstallMigratedMembers();
     }
 
@@ -1896,6 +1952,11 @@ internal sealed partial class DomBindings
             ("ariaValueMin", GetAriaString, SetAriaString),
             ("ariaValueNow", GetAriaString, SetAriaString),
             ("ariaValueText", GetAriaString, SetAriaString));
+        // Event-handler IDL attribute (T6): node-level handler for
+        // the only internally dispatched mouse event; page-
+        // dispatched events of any type reach the same slot.
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
+            ("onclick", GetElementHandler, SetElementHandler));
         DefineRegisteredAccessors(textPrototype, ReceiverBrand.Text,
             ("assignedSlot", GetAssignedSlot, null));
         DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.Element,
@@ -3067,8 +3128,11 @@ internal sealed partial class DomBindings
     private void DispatchMessageEvent(string? envelope, string origin)
     {
         if (disposed) return;
-        if (!listeners.TryGetValue(WindowListenerKey, out var byType)) return;
-        if (!byType.TryGetValue("message", out var list) || list.Count == 0) return;
+        List<ListenerEntry>? listenerList = null;
+        if (listeners.TryGetValue(WindowListenerKey, out var byType) && byType.TryGetValue("message", out var found) && found.Count > 0)
+            listenerList = found;
+        if (listenerList is null && !eventHandlers.ContainsKey(HandlerKey(WindowListenerKey, "message"))) return;
+        var list = listenerList ?? [];
         var state = new EventState { Type = "message", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
         if (envelope is not null && TransportDecode(envelope, out var value, out var ports, out _))
@@ -3093,7 +3157,11 @@ internal sealed partial class DomBindings
     private void DispatchWindowMessageError(string origin)
     {
         if (disposed) return;
-        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("messageerror", out var list) || list.Count == 0) return;
+        List<ListenerEntry>? errorListenerList = null;
+        if (listeners.TryGetValue(WindowListenerKey, out var byType) && byType.TryGetValue("messageerror", out var found) && found.Count > 0)
+            errorListenerList = found;
+        if (errorListenerList is null && !eventHandlers.ContainsKey(HandlerKey(WindowListenerKey, "messageerror"))) return;
+        var list = errorListenerList ?? [];
         var state = new EventState { Type = "messageerror", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
         SetProp(eventObject, "data", JSValueMakeUndefined(context));

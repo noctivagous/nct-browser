@@ -868,6 +868,8 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback getMessageEventLastEventId = GetMessageEventLastEventId;
     private static readonly GetPropertyCallback getMessageEventSource = GetMessageEventSource;
     private static readonly GetPropertyCallback getMessageEventPorts = GetMessageEventPorts;
+    private static readonly GetPropertyCallback getElementHandler = GetElementHandler;
+    private static readonly SetPropertyCallback setElementHandler = SetElementHandler;
     private static readonly GetPropertyCallback getHistoryLength = GetHistoryLength;
     private static readonly GetPropertyCallback getHistoryState = GetHistoryState;
     private static readonly GetPropertyCallback getScrollRestoration = GetScrollRestoration;

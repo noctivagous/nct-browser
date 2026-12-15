@@ -456,6 +456,9 @@ internal sealed partial class DomBindings
                 if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
                 if (state.StoppedImmediate) break;
             }
+            // The window's event-handler IDL attribute runs where the
+            // window listeners run, after them.
+            RunEventHandler(WindowListenerKey, state.Type, global, callArgs, state);
         }
         finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentNode = null; }
         return state.Prevented;
@@ -495,7 +498,10 @@ internal sealed partial class DomBindings
     /// browsers. Returns true when a listener called preventDefault.</summary>
     internal bool DispatchWindowEvent(string type)
     {
-        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue(type, out var list) || list.Count == 0) return false;
+        List<ListenerEntry>? listenerList = null;
+        if (listeners.TryGetValue(WindowListenerKey, out var byType) && byType.TryGetValue(type, out var found) && found.Count > 0)
+            listenerList = found;
+        if (listenerList is null && !eventHandlers.ContainsKey(HandlerKey(WindowListenerKey, type))) return false;
         var state = new EventState { Type = type, TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this };
         var handle = GCHandle.Alloc(state);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
@@ -504,13 +510,17 @@ internal sealed partial class DomBindings
         {
             Marshal.WriteIntPtr(args, eventObject);
             var global = JSContextGetGlobalObject(context);
-            foreach (var entry in list.ToArray())
+            if (listenerList is not null)
             {
-                if (entry.Once) RemoveListener(WindowListenerKey, type, entry.Function, entry.Capture);
-                JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
-                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
-                if (state.StoppedImmediate) break;
+                foreach (var entry in listenerList.ToArray())
+                {
+                    if (entry.Once) RemoveListener(WindowListenerKey, type, entry.Function, entry.Capture);
+                    JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
+                    if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                    if (state.StoppedImmediate) break;
+                }
             }
+            RunEventHandler(WindowListenerKey, type, global, args, state);
         }
         finally { Marshal.FreeHGlobal(args); }
         return state.Prevented;
@@ -599,15 +609,87 @@ internal sealed partial class DomBindings
         // a child node's listeners live under its scope key, never
         // under the bare node id that may collide with a page node.
         var key = ListenerKeyOf(node);
-        if (!listeners.TryGetValue(key, out var byType) || !byType.TryGetValue(state.Type, out var list)) return;
-        foreach (var entry in list.ToArray())
+        if (listeners.TryGetValue(key, out var byType) && byType.TryGetValue(state.Type, out var list))
         {
-            if (capture is { } wanted && entry.Capture != wanted) continue;
-            if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
-            JSObjectCallAsFunction(context, entry.Function, WrapNode(node), 1, args, out var ex);
-            if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
-            if (state.StoppedImmediate) break;
+            foreach (var entry in list.ToArray())
+            {
+                if (capture is { } wanted && entry.Capture != wanted) continue;
+                if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
+                JSObjectCallAsFunction(context, entry.Function, WrapNode(node), 1, args, out var ex);
+                if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                if (state.StoppedImmediate) break;
+            }
         }
+        // Event-handler IDL attributes run at target and on bubble
+        // at their own node, after the node's listeners; never on
+        // capture. A node with no listeners still runs its handler.
+        if (capture != true && eventHandlers.ContainsKey(HandlerKey(key, state.Type)))
+            RunEventHandler(key, state.Type, WrapNode(node), args, state);
+    }
+
+    // ---- Event-handler IDL attributes (T6) ------------------------------------
+    // node.onclick plus window.onmessage/onmessageerror: one
+    // function slot per (target bucket, type) beside the listener
+    // registry. Handlers are not listeners: they never capture,
+    // they run at target and on bubble at their own node, and the
+    // window pair runs where the window listeners run. A
+    // non-object set removes the handler (the WebIDL
+    // LegacyTreatNonObjectAsNull shape); the getter returns the
+    // function or null. Content attributes (onclick="...") are
+    // NOT compiled here -- parked (see the T6 report): compiling
+    // them needs the document scope chain the engine does not
+    // have, and silently compiling in the wrong scope would be
+    // worse than absent.
+    private readonly Dictionary<string, IntPtr> eventHandlers = new(StringComparer.Ordinal);
+
+    private static string HandlerKey(string bucket, string type) => bucket + "\0" + type;
+
+    private void SetEventHandler(string bucket, string type, IntPtr value)
+    {
+        var key = HandlerKey(bucket, type);
+        if (eventHandlers.TryGetValue(key, out var old) && old != IntPtr.Zero) JSValueUnprotect(context, old);
+        if (value == IntPtr.Zero || !JSValueIsObject(context, value)) { eventHandlers.Remove(key); return; }
+        JSValueProtect(context, value);
+        eventHandlers[key] = value;
+    }
+
+    private IntPtr GetEventHandler(string bucket, string type)
+        => eventHandlers.TryGetValue(HandlerKey(bucket, type), out var fn) && fn != IntPtr.Zero ? fn : JSValueMakeNull(context);
+
+    private static readonly Dictionary<string, string> ElementHandlerTypes = new(StringComparer.Ordinal)
+    {
+        ["onclick"] = "click",
+    };
+
+    private static IntPtr GetElementHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeUndefined(ctx);
+        if (!ElementHandlerTypes.TryGetValue(Utf8FromJsString(propertyName), out var type)) return JSValueMakeUndefined(ctx);
+        return target.Bindings.GetEventHandler(target.Bindings.ListenerKeyOf(target.Node), type);
+    }
+
+    private static bool SetElementHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        if (!ElementHandlerTypes.TryGetValue(Utf8FromJsString(propertyName), out var type)) return false;
+        target.Bindings.SetEventHandler(target.Bindings.ListenerKeyOf(target.Node), type, value);
+        return true;
+    }
+
+    /// <summary>Runs the stored handler for a bucket/type after the
+    /// bucket's listeners, with the same this-arg and event object.
+    /// Skipped on immediate-stop like the listeners are; capture
+    /// delivery never runs handlers.</summary>
+    private void RunEventHandler(string bucket, string type, IntPtr thisArg, IntPtr args, EventState state)
+    {
+        if (state.StoppedImmediate) return;
+        if (!eventHandlers.TryGetValue(HandlerKey(bucket, type), out var handler) || handler == IntPtr.Zero) return;
+        JSObjectCallAsFunction(context, handler, thisArg, 1, args, out var ex);
+        if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
     }
 
     private static IntPtr CallDispatchEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
