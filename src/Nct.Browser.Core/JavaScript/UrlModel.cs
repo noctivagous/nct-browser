@@ -172,6 +172,68 @@ internal sealed class UrlState
         _ => null,
     };
 
+    // T3: one component read, shared by the URL getters and the
+    // hyperlink-utils getters (anchors/areas). Null for an
+    // unknown part name; every known part serializes exactly as
+    // the URL surface always has.
+    public string? GetPart(string name) => name switch
+    {
+        "href" => Href,
+        "protocol" => Scheme + ":",
+        "username" => Username,
+        "password" => Password,
+        "host" => Host is null ? "" : Host + (Port is { } p && p != DefaultPort(Scheme) ? ":" + p : ""),
+        "hostname" => Host ?? "",
+        "port" => Port is { } p && p != DefaultPort(Scheme) ? p.ToString(CultureInfo.InvariantCulture) : "",
+        "pathname" => Host is not null && Path.Length == 0 ? "/" : Path,
+        "search" => Params.Serialize() is { Length: > 0 } s ? "?" + s : "",
+        "hash" => Fragment is { Length: > 0 } f ? "#" + f : "",
+        "origin" => Origin,
+        _ => null,
+    };
+
+    // T3: one component write, shared by the URL setters and the
+    // hyperlink-utils setters. Mutates in place; false when the
+    // part is unknown or the mutation does not apply (bad href).
+    public bool TrySetPart(string name, string text)
+    {
+        switch (name)
+        {
+            case "href": return TrySetHref(text);
+            case "protocol":
+                var scheme = text.TrimEnd(':').ToLowerInvariant();
+                if (scheme.Length > 0 && char.IsLetter(scheme[0]) && scheme.All(c => char.IsLetterOrDigit(c) || c is '+' or '-' or '.')) Scheme = scheme;
+                return true;
+            case "username": Username = text; return true;
+            case "password": Password = text; return true;
+            case "host":
+                if (Host is not null && TryParse(Scheme + "://" + text + "/", null) is { } hostParsed)
+                { Host = hostParsed.Host; Port = hostParsed.Port; }
+                return true;
+            case "hostname":
+                if (Host is not null && TryParse(Scheme + "://" + text + "/", null) is { } nameParsed) Host = nameParsed.Host;
+                return true;
+            case "port":
+                text = text.Trim();
+                if (text.Length == 0) Port = null;
+                else if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port <= 65535)
+                    Port = port == DefaultPort(Scheme) ? null : port;
+                return true;
+            case "pathname":
+                if (Host is not null) Path = text.StartsWith('/') ? text : "/" + text;
+                return true;
+            case "search":
+                var query = text.StartsWith('?') ? text[1..] : text;
+                if (query.Length == 0) { Params.ReplaceWith(""); QueryPresent = false; }
+                else { Params.ReplaceWith(query); QueryPresent = true; }
+                return true;
+            case "hash":
+                Fragment = text.Length == 0 ? null : text.StartsWith('#') ? text[1..] : text;
+                return true;
+            default: return false;
+        }
+    }
+
     public string Href
     {
         get
@@ -248,6 +310,12 @@ internal sealed class UrlState
         while (stop > start && input[stop - 1] <= ' ') stop--;
         input = input[start..stop].Replace("\t", "").Replace("\n", "").Replace("\r", "");
         var own = OwnScheme(input);
+        // T3: a non-special scheme without "//" is an opaque path
+        // (mailto:addr must round-trip verbatim); .NET Uri accepts
+        // some of these and reshapes them into hierarchical form,
+        // so never let Uri see them.
+        if (own is not null && !IsSpecialScheme(own) && !input[(own.Length + 1)..].StartsWith("//"))
+            return OpaqueFallback(input, own);
         var forSpecial = own is not null
             ? IsSpecialScheme(own)
             : baseHref is not null && IsSpecialScheme(SchemeGuess(baseHref));

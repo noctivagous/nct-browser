@@ -304,25 +304,14 @@ internal sealed partial class DomBindings
         return bindings.WrapElement(created);
     }
 
+    // T3: reads and writes go through the shared UrlState part
+    // accessors (the hyperlink-utils surface reuses them); the
+    // shapes below are unchanged.
     private static IntPtr GetUrlProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         if (UrlOf(obj) is not { } url) return JSValueMakeUndefined(ctx);
-        return FromName(propertyName) switch
-        {
-            "href" => MakeString(ctx, url.Href),
-            "protocol" => MakeString(ctx, url.Scheme + ":"),
-            "username" => MakeString(ctx, url.Username),
-            "password" => MakeString(ctx, url.Password),
-            "host" => MakeString(ctx, url.Host is null ? "" : url.Host + (url.Port is { } p && p != UrlState.DefaultPort(url.Scheme) ? ":" + p : "")),
-            "hostname" => MakeString(ctx, url.Host ?? ""),
-            "port" => MakeString(ctx, url.Port is { } p && p != UrlState.DefaultPort(url.Scheme) ? p.ToString(CultureInfo.InvariantCulture) : ""),
-            "pathname" => MakeString(ctx, url.Host is not null && url.Path.Length == 0 ? "/" : url.Path),
-            "search" => MakeString(ctx, url.Params.Serialize() is { Length: > 0 } s ? "?" + s : ""),
-            "hash" => MakeString(ctx, url.Fragment is { Length: > 0 } f ? "#" + f : ""),
-            "origin" => MakeString(ctx, url.Origin),
-            _ => JSValueMakeUndefined(ctx),
-        };
+        return url.GetPart(FromName(propertyName)) is { } s ? MakeString(ctx, s) : JSValueMakeUndefined(ctx);
     }
 
     private static bool SetUrlProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -330,47 +319,13 @@ internal sealed partial class DomBindings
         exception = IntPtr.Zero;
         if (UrlOf(obj) is not { } url) return false;
         var text = ToManagedString(ctx, value);
-        switch (FromName(propertyName))
+        var name = FromName(propertyName);
+        if (!url.TrySetPart(name, text))
         {
-            case "href":
-                if (!url.TrySetHref(text))
-                {
-                    if (url.Bindings is { } b) exception = b.MakeNamedError("TypeError", $"Invalid URL: {text}");
-                    return false;
-                }
-                return true;
-            case "protocol":
-                var scheme = text.TrimEnd(':').ToLowerInvariant();
-                if (scheme.Length > 0 && char.IsLetter(scheme[0]) && scheme.All(c => char.IsLetterOrDigit(c) || c is '+' or '-' or '.')) url.Scheme = scheme;
-                return true;
-            case "username": url.Username = text; return true;
-            case "password": url.Password = text; return true;
-            case "host":
-                if (url.Host is not null && UrlState.TryParse(url.Scheme + "://" + text + "/", null) is { } hostParsed)
-                { url.Host = hostParsed.Host; url.Port = hostParsed.Port; }
-                return true;
-            case "hostname":
-                if (url.Host is not null && UrlState.TryParse(url.Scheme + "://" + text + "/", null) is { } nameParsed) url.Host = nameParsed.Host;
-                return true;
-            case "port":
-                text = text.Trim();
-                if (text.Length == 0) url.Port = null;
-                else if (int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var port) && port <= 65535)
-                    url.Port = port == UrlState.DefaultPort(url.Scheme) ? null : port;
-                return true;
-            case "pathname":
-                if (url.Host is not null) url.Path = text.StartsWith('/') ? text : "/" + text;
-                return true;
-            case "search":
-                var query = text.StartsWith('?') ? text[1..] : text;
-                if (query.Length == 0) { url.Params.ReplaceWith(""); url.QueryPresent = false; }
-                else { url.Params.ReplaceWith(query); url.QueryPresent = true; }
-                return true;
-            case "hash":
-                url.Fragment = text.Length == 0 ? null : text.StartsWith('#') ? text[1..] : text;
-                return true;
-            default: return false;
+            if (name == "href" && url.Bindings is { } b) exception = b.MakeNamedError("TypeError", $"Invalid URL: {text}");
+            return false;
         }
+        return true;
     }
 
     private static IntPtr GetUrlSearchParams(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
