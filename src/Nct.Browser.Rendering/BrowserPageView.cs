@@ -9133,7 +9133,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // carry no clip/mask ops, every other matrix is unchanged).
         context.Styles = styles;
         context.Committed = new PageContext.CommittedState(committed.Layout, styles, transforms,
-            committed.Background, committed.LegendGaps, null, committed.Effects);
+            committed.Background, committed.LegendGaps, null, committed.Effects, committed.SvgPictures, committed.TextDecorations);
         WheelTrace.Log($"paintcore animation-fastpath gen={context.Generation} composite-only={Layers.LastCompositeOnly} repainted={Layers.LastRepaintedLayers}");
         return true;
     }
