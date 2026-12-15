@@ -516,7 +516,10 @@ internal sealed partial class DomBindings
         ("createDocumentFragment", callDetachedCreateDocumentFragment, 0),
         ("importNode", callDetachedImportNode, 0),
         ("adoptNode", callDetachedAdoptNode, 0),
-        ("getElementById", callDetachedGetElementById, 0)
+        ("getElementById", callDetachedGetElementById, 0),
+        ("evaluate", CallDetachedEvaluate, 5),
+        ("createExpression", CallDetachedCreateExpression, 2),
+        ("createNSResolver", CallDetachedCreateNSResolver, 1)
     ];
 
     private static IntPtr GetDetachedMarker(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

@@ -1583,6 +1583,7 @@ internal sealed partial class DomBindings
         InstallStorageInterface();
         InstallCssStyleDeclarationInterface();
         InstallElementInternalsInterface();
+        InstallXPath();
         InstallScreenInterface();
         InstallWindowInterface(eventTargetPrototype);
         InstallMigratedMembers();
@@ -1688,7 +1689,10 @@ internal sealed partial class DomBindings
             ("elementFromPoint", CallElementFromPoint, 2),
             ("elementsFromPoint", CallElementsFromPoint, 2),
             ("write", CallDocumentWrite, 1),
-            ("writeln", CallDocumentWriteln, 1));
+            ("writeln", CallDocumentWriteln, 1),
+            ("evaluate", CallDocumentEvaluate, 5),
+            ("createExpression", CallDocumentCreateExpression, 2),
+            ("createNSResolver", CallDocumentCreateNSResolver, 1));
         // DocumentFragment: the ParentNode surface, reached by
         // shadow roots through the spliced shadow chain.
         DefineRegisteredAccessors(documentFragmentPrototype, ReceiverBrand.Fragment,
