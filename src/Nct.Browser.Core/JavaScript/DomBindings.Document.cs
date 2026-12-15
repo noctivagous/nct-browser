@@ -14,20 +14,38 @@ internal sealed partial class DomBindings
 
     // ---- tranche 2: DOMImplementation + detached documents -----------
 
+    // T2: validate the allocation record BEFORE dereferencing
+    // (the CallHostFunction discipline): a receiver whose
+    // private data names no live allocation for exactly this
+    // object -- a class prototype, a foreign object, or a stale
+    // or recycled slot -- is not a target. Without this the
+    // hard cast in TargetOf reads garbage (prototype receivers
+    // AV in ChkCastClassSpecial, which no catch can contain).
     private static Target? SafeTargetOf(IntPtr obj)
     {
-        try { return TargetOf(obj); } catch (InvalidCastException) { return null; }
+        try
+        {
+            var priv = JSObjectGetPrivate(obj);
+            if (priv == IntPtr.Zero) return null;
+            if (!IsLivePrivateData(obj, priv)) return null;
+            return TargetOf(obj);
+        }
+        catch (InvalidCastException) { return null; }
     }
 
+    // T2: the allocation record is validated BEFORE dereferencing
+    // (the CallHostFunction discipline) -- a stale or recycled
+    // private-data slot AVs in the cast helper, which no catch
+    // can contain.
     private static ImplementationState? ImplementationStateOf(IntPtr obj)
     {
-        try { var priv = JSObjectGetPrivate(obj); return priv == IntPtr.Zero ? null : (ImplementationState)GCHandle.FromIntPtr(priv).Target!; }
+        try { var priv = JSObjectGetPrivate(obj); if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null; return (ImplementationState)GCHandle.FromIntPtr(priv).Target!; }
         catch (InvalidCastException) { return null; }
     }
 
     private static DetachedDocumentState? DetachedStateOf(IntPtr obj)
     {
-        try { var priv = JSObjectGetPrivate(obj); return priv == IntPtr.Zero ? null : (DetachedDocumentState)GCHandle.FromIntPtr(priv).Target!; }
+        try { var priv = JSObjectGetPrivate(obj); if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null; return (DetachedDocumentState)GCHandle.FromIntPtr(priv).Target!; }
         catch (InvalidCastException) { return null; }
     }
 
@@ -635,7 +653,10 @@ internal sealed partial class DomBindings
         Guard(ctx, ref exception, () =>
         {
             var ns = ToManagedString(ctx, ReadArg(arguments, 0));
-            node = state.Bindings.document.CreateElement(ToManagedString(ctx, ReadArg(arguments, 1)), ns.Length == 0 ? null : ns);
+            var qualified = ToManagedString(ctx, ReadArg(arguments, 1));
+            var cut = qualified.IndexOf(':');
+            node = state.Bindings.document.CreateElement(qualified, ns.Length == 0 ? null : ns);
+            if (node is not null && cut >= 0 && ns.Length > 0) state.Bindings.RecordNamespacePrefix(node, qualified[..cut]);
             state.Bindings.SetSubtreeDocumentKey(node, state.Key);
         });
         return node is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(node);
@@ -1190,12 +1211,16 @@ internal sealed partial class DomBindings
         var ns = ToManagedString(ctx, ReadArg(arguments, 0));
         var name = ToManagedString(ctx, ReadArg(arguments, 1));
         // A qualified name may carry a prefix (svg:rect); the local name
-        // is what box generation keys on.
+        // is what box generation keys on. The prefix is recorded
+        // bindings-side (T2d): the facade strips it, so the
+        // engine-side record cannot answer locate-a-namespace.
         int colon = name.IndexOf(':');
+        string? createdPrefix = colon >= 0 ? name[..colon] : null;
         if (colon >= 0) name = name[(colon + 1)..];
         BrowserDocument.Node? created = null;
         Guard(ctx, ref exception, () => created = target.Bindings.DocOf(target).CreateElement(name, ns.Length == 0 ? null : ns));
         if (created is not null) target.Bindings.RecordCreationScope(target.Scope, created);
+        if (created is not null && createdPrefix is not null && ns.Length > 0) target.Bindings.RecordNamespacePrefix(created, createdPrefix);
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(created);
     }
 

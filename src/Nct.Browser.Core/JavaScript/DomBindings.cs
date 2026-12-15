@@ -71,6 +71,18 @@ internal sealed partial class DomBindings : IDisposable
 
     private readonly Dictionary<BrowserDocument.Node, BrowserDocument> creationScopes = new();
 
+    // T2d: createElementNS prefix bindings. The facade strips the
+    // prefix at creation (box generation keys on the local name),
+    // so the engine-side record cannot answer locate-a-namespace
+    // step 1 (the element's own binding). Keyed by node reference:
+    // ids are sequential per store and collide across documents.
+    private readonly Dictionary<BrowserDocument.Node, string> nsPrefixByNode = new();
+
+    internal void RecordNamespacePrefix(BrowserDocument.Node node, string prefix)
+    {
+        nsPrefixByNode[node] = prefix;
+    }
+
     private readonly Dictionary<string, IntPtr> childDocuments = new(StringComparer.Ordinal);
 
     private readonly Dictionary<string, BrowserDocument> childDocumentRefs = new(StringComparer.Ordinal);
@@ -978,6 +990,9 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback getAttrLocalName = GetAttrLocalName;
     private static readonly GetPropertyCallback getAttrOwnerElement = GetAttrOwnerElement;
     private static readonly GetPropertyCallback getAttrSpecified = GetAttrSpecified;
+    private static readonly GetPropertyCallback getAttrNodeType = GetAttrNodeType;
+    private static readonly GetPropertyCallback getAttrNodeName = GetAttrNodeName;
+    private static readonly GetPropertyCallback getAttrNodeValue = GetAttrNodeValue;
     private static readonly GetPropertyCallback getSvgBaseVal = GetSvgBaseVal;
     private static readonly SetPropertyCallback setSvgBaseVal = SetSvgBaseVal;
     private static readonly GetPropertyCallback getSvgAnimVal = GetSvgAnimVal;

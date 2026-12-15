@@ -220,6 +220,7 @@ internal sealed partial class DomBindings
 
             "makeFormData" => bindings.MakeFormDataObject(ctx),
             "makeBlob" => bindings.MakeBlobFromHost(ctx, args, out exception),
+            "makeXPathEvaluator" => bindings.MakeXPathEvaluatorFromHost(ctx, args, out exception),
             "idb.keyRangeOnly" => bindings.IdbKeyRangeOnly(ctx, args, out exception),
             "idb.keyRangeLowerBound" => bindings.IdbKeyRangeLowerBound(ctx, args, out exception),
             "idb.keyRangeUpperBound" => bindings.IdbKeyRangeUpperBound(ctx, args, out exception),

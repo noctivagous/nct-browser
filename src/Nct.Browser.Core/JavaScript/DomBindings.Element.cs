@@ -2714,7 +2714,14 @@ internal sealed partial class DomBindings
         ("prefix", getAttrPrefix, null, 2),
         ("localName", getAttrLocalName, null, 2),
         ("ownerElement", getAttrOwnerElement, null, 2),
-        ("specified", getAttrSpecified, null, 2)
+        ("specified", getAttrSpecified, null, 2),
+        // T2d: the Node-inherited trio homed on the Attr class
+        // (the CharacterData precedent: homing, not ancestry --
+        // Node.prototype's brand rejects AttrState carriers).
+        // nodeValue mirrors value, setter included.
+        ("nodeType", getAttrNodeType, null, 2),
+        ("nodeName", getAttrNodeName, null, 2),
+        ("nodeValue", getAttrNodeValue, setAttrValue, 0)
     ];
 
     private IntPtr MakeAttr(AttrState state)
@@ -2761,6 +2768,12 @@ internal sealed partial class DomBindings
     }
 
     private static IntPtr GetAttrLocalName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, AttrStateOf(obj)?.LocalName ?? ""); }
+
+    private static IntPtr GetAttrNodeType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, AttrStateOf(obj) is null ? 0 : 2); }
+
+    private static IntPtr GetAttrNodeName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, AttrStateOf(obj)?.Name ?? ""); }
+
+    private static IntPtr GetAttrNodeValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) => GetAttrValue(ctx, obj, propertyName, out exception);
 
     private static IntPtr GetAttrSpecified(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, true); }
 

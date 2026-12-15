@@ -87,7 +87,6 @@ internal sealed partial class DomBindings
     private IntPtr xpathExpressionClass;
     private IntPtr xpathResultClass;
     private IntPtr xpathNSResolverClass;
-    private IntPtr xpathEvaluatorCtorObject;
 
     private static XPathEvaluatorState? XPathEvaluatorTargetOf(IntPtr obj)
     {
@@ -119,18 +118,24 @@ internal sealed partial class DomBindings
             [],
             [("createExpression", CallCreateExpression, 2), ("createNSResolver", CallCreateNSResolver, 1), ("evaluate", CallEvaluatorEvaluate, 5)],
             ConstructXPathEvaluator);
-        xpathEvaluatorCtorObject = JSObjectMakeConstructor(context, xpathEvaluatorClass, ConstructXPathEvaluator);
-        constructorBindings[xpathEvaluatorCtorObject] = this;
-        SetGlobal("XPathEvaluator", xpathEvaluatorCtorObject);
+        // Evaluated factory (the Blob pattern): JSObjectMakeConstructor
+        // objects report typeof "object" on this JavaScriptCore build,
+        // and the surface pin requires a genuine function.
+        SetGlobal("__nctMakeXPathEvaluator", MakeHostFunction("makeXPathEvaluator"));
+        var evaluatorFunc = EvaluateFunction("(function XPathEvaluator(){ if (!new.target) throw new TypeError(\"Constructor XPathEvaluator requires 'new' operator.\"); var o = __nctMakeXPathEvaluator(); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("XPathEvaluator", evaluatorFunc);
+        interfaceNames[evaluatorFunc] = "XPathEvaluator";
+        InstallHasInstance("XPathEvaluator");
+        var evaluatorIface = ClassProtoOf(xpathEvaluatorClass);
+        SetProp(evaluatorFunc, "prototype", evaluatorIface);
+        SetProp(evaluatorIface, "constructor", evaluatorFunc);
 
         xpathExpressionClass = CreateClass("XPathExpression",
             [],
             [("evaluate", CallXPathExpressionEvaluate, 3)]);
         var objectProto = EvaluateFunction("(Object.prototype)");
+        MakeInterface("XPathExpression", objectProto, InterfaceKind.Illegal);
         var expressionProto = AdoptClassPrototype(xpathExpressionClass, "XPathExpression", objectProto);
-        var expressionShim = EvaluateFunction("(function XPathExpression() { throw new TypeError('Illegal constructor'); })");
-        SetProp(expressionShim, "prototype", expressionProto);
-        SetGlobal("XPathExpression", expressionShim);
 
         xpathResultClass = CreateClass("XPathResult",
             [("resultType", GetXPathResultType, null, 2), ("numberValue", GetXPathNumberValue, null, 2),
@@ -138,10 +143,8 @@ internal sealed partial class DomBindings
              ("singleNodeValue", GetXPathSingleNodeValue, null, 2), ("invalidIteratorState", GetXPathInvalidIteratorState, null, 2),
              ("snapshotLength", GetXPathSnapshotLength, null, 2)],
             [("iterateNext", CallXPathIterateNext, 0), ("snapshotItem", CallXPathSnapshotItem, 1)]);
+        MakeInterface("XPathResult", objectProto, InterfaceKind.Illegal);
         var resultProto = AdoptClassPrototype(xpathResultClass, "XPathResult", objectProto);
-        var resultShim = EvaluateFunction("(function XPathResult() { throw new TypeError('Illegal constructor'); })");
-        SetProp(resultShim, "prototype", resultProto);
-        SetGlobal("XPathResult", resultShim);
         RunScript("""
             (function () {
               var values = {
@@ -169,6 +172,17 @@ internal sealed partial class DomBindings
         return obj;
     }
 
+    private IntPtr MakeXPathEvaluatorFromHost(IntPtr ctx, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (disposed) return JSValueMakeUndefined(ctx);
+        var state = new XPathEvaluatorState(this);
+        var obj = JSObjectMake(ctx, xpathEvaluatorClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        JSValueProtect(ctx, obj);
+        xpathEvaluatorHandles.Add(obj);
+        return obj;
+    }
+
     // ---- projection ------------------------------------------------------------------
     private sealed class XPathProjection
     {
@@ -186,7 +200,7 @@ internal sealed partial class DomBindings
         return colon >= 0 ? name[(colon + 1)..] : name;
     }
 
-    private static string? XPathInScopePrefix(BrowserDocument.Node node, string uri)
+    private string? XPathInScopePrefix(BrowserDocument.Node node, string uri)
     {
         for (var current = node; current is not null; current = current.Parent)
         {
@@ -357,7 +371,7 @@ internal sealed partial class DomBindings
             ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
         if (prefix == "xml") return MakeString(ctx, "http://www.w3.org/XML/1998/namespace");
         if (prefix == "xmlns") return MakeString(ctx, "http://www.w3.org/2000/xmlns/");
-        var found = LookupNamespaceUri(state.Node, prefix);
+        var found = state.Bindings.LookupNamespaceUri(state.Node, prefix);
         return found is null ? JSValueMakeNull(ctx) : MakeString(ctx, found);
     }
 
@@ -400,7 +414,7 @@ internal sealed partial class DomBindings
         var evaluator = xpathEvaluatorHandles.Contains(thisObject) ? XPathEvaluatorTargetOf(thisObject) : null;
         if (evaluator is null || count < 1)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
-        var nodeTarget = TargetOf(ReadArg(arguments, 0));
+        var nodeTarget = SafeTargetOf(ReadArg(arguments, 0));
         if (nodeTarget is null)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "The node resolver is not a node."); return JSValueMakeUndefined(ctx); }
         var bindings = evaluator.Bindings;
@@ -417,7 +431,7 @@ internal sealed partial class DomBindings
         var evaluator = xpathEvaluatorHandles.Contains(thisObject) ? XPathEvaluatorTargetOf(thisObject) : null;
         if (evaluator is null || count < 2)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
-        var contextTarget = TargetOf(ReadArg(arguments, 1));
+        var contextTarget = SafeTargetOf(ReadArg(arguments, 1));
         if (contextTarget is null)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "The context node is not a node."); return JSValueMakeUndefined(ctx); }
         return evaluator.Bindings.EvaluateXPath(ctx, ToManagedString(ctx, ReadArg(arguments, 0)), contextTarget,
@@ -429,10 +443,10 @@ internal sealed partial class DomBindings
     private static IntPtr CallDocumentEvaluate(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(thisObject);
+        var target = SafeTargetOf(thisObject);
         if (target is null || count < 2)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
-        var contextTarget = TargetOf(ReadArg(arguments, 1));
+        var contextTarget = SafeTargetOf(ReadArg(arguments, 1));
         if (contextTarget is null)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "The context node is not a node."); return JSValueMakeUndefined(ctx); }
         return target.Bindings.EvaluateXPath(ctx, ToManagedString(ctx, ReadArg(arguments, 0)), contextTarget,
@@ -446,9 +460,23 @@ internal sealed partial class DomBindings
         var state = DetachedStateOf(thisObject);
         if (state is null || count < 2)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
-        var contextTarget = TargetOf(ReadArg(arguments, 1));
-        if (contextTarget is null)
-        { exception = MakeNamedErrorStatic(ctx, "TypeError", "The context node is not a node."); return JSValueMakeUndefined(ctx); }
+        // The context node may be the detached document wrapper
+        // itself (WebIDL lets the context be the Document node):
+        // it carries a DetachedDocumentState, not a Target, so a
+        // blind TargetOf here throws inside this native callback
+        // and takes the process down. Resolve it to the detached
+        // root; genuine node arguments go through the record check.
+        BrowserDocument.Node contextNode;
+        var contextArg = ReadArg(arguments, 1);
+        var contextDetached = DetachedStateOf(contextArg);
+        if (contextDetached is not null) contextNode = contextDetached.Html;
+        else
+        {
+            var contextTarget = SafeTargetOf(contextArg);
+            if (contextTarget is null)
+            { exception = MakeNamedErrorStatic(ctx, "TypeError", "The context node is not a node."); return JSValueMakeUndefined(ctx); }
+            contextNode = contextTarget.Node;
+        }
         var bindings = state.Bindings;
         var document = bindings.document;
         XPathExpression compiled;
@@ -464,7 +492,7 @@ internal sealed partial class DomBindings
             return JSValueMakeUndefined(ctx);
         }
         var type = count >= 4 ? (ushort)JSValueToNumber(ctx, ReadArg(arguments, 3), out _) : (ushort)0;
-        return bindings.EvaluateCompiledXPathOnScope(ctx, compiled, document, state.Html, contextTarget.Node, type, out exception);
+        return bindings.EvaluateCompiledXPathOnScope(ctx, compiled, document, state.Html, contextNode, type, out exception);
     }
 
     private static IntPtr CallDetachedCreateExpression(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -496,7 +524,7 @@ internal sealed partial class DomBindings
     private static IntPtr CallDocumentCreateExpression(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(thisObject);
+        var target = SafeTargetOf(thisObject);
         if (target is null || count < 1)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
         var resolver = count >= 2 ? ReadArg(arguments, 1) : JSValueMakeNull(ctx);
@@ -506,10 +534,10 @@ internal sealed partial class DomBindings
     private static IntPtr CallDocumentCreateNSResolver(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        var target = TargetOf(thisObject);
+        var target = SafeTargetOf(thisObject);
         if (target is null || count < 1)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
-        var nodeTarget = TargetOf(ReadArg(arguments, 0));
+        var nodeTarget = SafeTargetOf(ReadArg(arguments, 0));
         if (nodeTarget is null)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "The node resolver is not a node."); return JSValueMakeUndefined(ctx); }
         var bindings = target.Bindings;
@@ -526,7 +554,7 @@ internal sealed partial class DomBindings
         var state = xpathExpressionHandles.Contains(thisObject) ? XPathExpressionTargetOf(thisObject) : null;
         if (state is null || count < 1)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation"); return JSValueMakeUndefined(ctx); }
-        var contextTarget = TargetOf(ReadArg(arguments, 0));
+        var contextTarget = SafeTargetOf(ReadArg(arguments, 0));
         if (contextTarget is null)
         { exception = MakeNamedErrorStatic(ctx, "TypeError", "The context node is not a node."); return JSValueMakeUndefined(ctx); }
         var type = count >= 2 ? (ushort)JSValueToNumber(ctx, ReadArg(arguments, 1), out _) : (ushort)0;

@@ -222,7 +222,21 @@ internal sealed partial class DomBindings
     /// no per-node prefix, so an element's own prefix cannot be
     /// answered -- declarations are the source, which is the
     /// case page content exercises.</summary>
-    private static string? LookupNamespaceUri(BrowserDocument.Node node, string? prefix)
+    // T2d: an element's own prefix binding (DOM locate-a-namespace
+    // step 1). Script-created elements consult the creation record:
+    // the facade strips the prefix at creation, so the stored name
+    // no longer names it. Detached documents keep qualified names,
+    // and parsed content may too, so a stored name carrying a colon
+    // is the fallback. No record and no colon means no prefix.
+    private string? OwnNamespacePrefix(BrowserDocument.Node node)
+    {
+        if (nsPrefixByNode.TryGetValue(node, out var recorded)) return recorded;
+        var ownName = node.Name ?? "";
+        var colon = ownName.IndexOf(':');
+        return colon >= 0 ? ownName[..colon] : null;
+    }
+
+    private string? LookupNamespaceUri(BrowserDocument.Node node, string? prefix)
     {
         BrowserDocument.Node? start = node.Kind == BrowserNodeKind.Document
             ? node.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element)
@@ -230,6 +244,9 @@ internal sealed partial class DomBindings
         for (var current = start; current is not null; current = current.Parent)
         {
             if (current.Kind != BrowserNodeKind.Element) continue;
+            if (current.Namespace is not null
+                && string.Equals(OwnNamespacePrefix(current), prefix, StringComparison.Ordinal))
+                return current.Namespace;
             var declared = string.IsNullOrEmpty(prefix)
                 ? current.GetAttribute("xmlns")
                 : current.GetAttribute("xmlns:" + prefix);
@@ -247,7 +264,7 @@ internal sealed partial class DomBindings
             ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
         if (prefix == "xml") return MakeString(ctx, "http://www.w3.org/XML/1998/namespace");
         if (prefix == "xmlns") return MakeString(ctx, "http://www.w3.org/2000/xmlns/");
-        var found = LookupNamespaceUri(target.Node, prefix);
+        var found = target.Bindings.LookupNamespaceUri(target.Node, prefix);
         return found is null ? JSValueMakeNull(ctx) : MakeString(ctx, found);
     }
 
@@ -280,7 +297,7 @@ internal sealed partial class DomBindings
         if (target is null) return JSValueMakeBoolean(ctx, false);
         var ns = count >= 1 && !JSValueIsNull(ctx, ReadArg(arguments, 0)) && !JSValueIsUndefined(ctx, ReadArg(arguments, 0))
             ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
-        var found = LookupNamespaceUri(target.Node, null);
+        var found = target.Bindings.LookupNamespaceUri(target.Node, null);
         return JSValueMakeBoolean(ctx, string.Equals(found ?? "", ns ?? "", StringComparison.Ordinal));
     }
 

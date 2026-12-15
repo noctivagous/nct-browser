@@ -1704,10 +1704,12 @@ internal sealed partial class DomBindings
         if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDetachedDocument")))
             return JSValueMakeBoolean(ctx, name is "EventTarget" or "Node" or "Document");
         // Node wrappers carry a Target in their private data and
-        // event objects an EventState; both casts are blind, so each
-        // is attempted under a guard and the other is tried on a miss.
+        // event objects an EventState; SafeTargetOf (not the blind
+        // TargetOf: it AVs on stale private data, which no catch
+        // can contain) validates the allocation record first, and
+        // the EventState cast is attempted under a guard on a miss.
         Target? target = null;
-        try { target = TargetOf(obj); } catch (InvalidCastException) { }
+        try { target = SafeTargetOf(obj); } catch (InvalidCastException) { }
         if (target is not null)
         {
             if (name == "CSSStyleDeclaration")
@@ -1845,6 +1847,23 @@ internal sealed partial class DomBindings
         {
             try { return JSValueMakeBoolean(ctx, CssomMediaListHolderOf(obj) is not null); }
             catch (InvalidCastException) { return JSValueMakeBoolean(ctx, false); }
+        }
+        // T2c: ElementInternals wrappers carry an
+        // ElementInternalsState (not a node Target), so the
+        // generic Target arm misses them; resolve by the holder
+        // state so instanceof keeps working through the adopted
+        // prototype. The record check keeps a stale or recycled
+        // slot from reading garbage (the prototype-receiver AV).
+        if (name == "ElementInternals")
+        {
+            try
+            {
+                var priv = JSObjectGetPrivate(obj);
+                if (priv != IntPtr.Zero && IsLivePrivateData(obj, priv))
+                    return JSValueMakeBoolean(ctx, InternalsTargetOf(obj) is not null);
+            }
+            catch (InvalidCastException) { }
+            return JSValueMakeBoolean(ctx, false);
         }
         return JSValueMakeBoolean(ctx, false);
     }
