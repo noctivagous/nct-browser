@@ -37,11 +37,16 @@ if (JavaScriptCoreEngine.IsAvailable)
     var png1x1 = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     var fetch = new RecordingFetcher();
     using var view = new BrowserPageView(new BrowserSession(new FakeParser(), fetch), fetch, pageCapabilities: networkGrant);
-    await view.LoadBytesAsync(Encoding.UTF8.GetBytes(
-        "img:" + png1x1 + "\nimg:missing.png\ntext:page"));
+    await view.LoadBytesAsync(Encoding.UTF8.GetBytes("text:page"));
     await view.RunScriptsAsync();
     view.Relayout(400, 300);
-    view.Evaluate("(function(){ var seen = []; var imgs = document.querySelectorAll('img'); for (var i = 0; i < imgs.length; i++) { (function(im){ im.addEventListener('load', function(){ seen.push('load:' + im.getAttribute('src').slice(0, 5)); }); im.addEventListener('error', function(){ seen.push('error:' + im.getAttribute('src')); }); })(imgs[i]); } globalThis.__seen327 = seen; return 'yes'; })()");
+    // The imgs are created from script with their listeners attached
+    // BEFORE any src is set: a parse-time img would settle during the
+    // load above, before any script could listen, and its event would
+    // be missed. Setting src from script bumps the document version,
+    // so the pump loop's image-discovery tail collects the new
+    // targets and their settle posts deliver to the attached listeners.
+    view.Evaluate("(function(){ var seen = []; function track(im){ im.addEventListener('load', function(){ seen.push('load:' + im.getAttribute('src').slice(0, 5)); }); im.addEventListener('error', function(){ seen.push('error:' + im.getAttribute('src')); }); } var good = document.createElement('img'); track(good); var bad = document.createElement('img'); track(bad); document.documentElement.appendChild(good); document.documentElement.appendChild(bad); good.src = '" + png1x1 + "'; bad.src = 'missing.png'; globalThis.__seen327 = seen; return 'yes'; })()");
     for (var i = 0; i < 100; i++) { view.PumpScriptTasks(); await Task.Delay(10); }
     Check(view.Evaluate("__seen327.slice().sort().join(',')") as string == "error:missing.png,load:data:", "327: the good data: image fires load and the undecodable one fires error (saw " + view.Evaluate("__seen327.join(',')") + ")");
     Check(view.Evaluate("(function(){ var imgs = document.querySelectorAll('img'); return (imgs[0].complete === true && imgs[1].complete === true) ? 'yes' : 'no'; })()") as string == "yes", "327: complete is true after settle (broken counts as complete)");
@@ -73,13 +78,13 @@ if (JavaScriptCoreEngine.IsAvailable)
 {
     using var view = new BrowserPageView(new BrowserSession(new FakeParser()), pageCapabilities: networkGrant);
     await view.LoadBytesAsync(Encoding.UTF8.GetBytes(
-        "form:https://example.test/sub\nninput:name:Ada\nncheck:flag:1\nradio:grp:1\nradio:grp:0\nselect:0:Red,Green,Blue\ntextarea:note\nnsubmit:go:Go\nendform\nxinput:f1:outsider:hi\ntext:page"));
+        "formid:https://example.test/sub:f1\nninput:name:Ada\nncheck:flag:1\nradio:grp:1\nradio:grp:0\nselect:0:Red,Green,Blue\ntextarea:note\nnsubmit:go:Go\nendform\nxinput:f1:outsider:hi\ntext:page"));
     await view.RunScriptsAsync();
     view.Relayout(400, 300);
-    Check(view.Evaluate("(function(){ var f = document.querySelector('form'); return (typeof f.elements === 'object' && f.elements.length === 7 && f.length === 7) ? 'yes' : 'no'; })()") as string == "yes", "328: elements has the six listed descendants plus the form= owner, and form.length mirrors it");
-    Check(view.Evaluate("(function(){ var els = document.querySelector('form').elements; return (els[0].name === 'name' && els[6].name === 'outsider' && els.item(1).type === 'checkbox' && els.length === 7) ? 'yes' : 'no'; })()") as string == "yes", "328: indexed access and item() walk the live collection in tree order");
+    Check(view.Evaluate("(function(){ var f = document.querySelector('form'); return (typeof f.elements === 'object' && f.elements.length === 8 && f.length === 8) ? 'yes' : 'no'; })()") as string == "yes", "328: elements has the seven listed descendants plus the form= owner, and form.length mirrors it");
+    Check(view.Evaluate("(function(){ var els = document.querySelector('form').elements; return (els[0].name === 'name' && els[7].name === 'outsider' && els.item(1).type === 'checkbox' && els.length === 8) ? 'yes' : 'no'; })()") as string == "yes", "328: indexed access and item() walk the live collection in tree order");
     Check(view.Evaluate("(function(){ var els = document.querySelector('form').elements; return (els.namedItem('name').value === 'Ada' && els.namedItem('outsider').value === 'hi') ? 'yes' : 'no'; })()") as string == "yes", "328: namedItem resolves by name including the form= owner");
-    Check(view.Evaluate("(function(){ var els = document.querySelector('form').elements; var n = els.length; var ok = (els[n - 1].name === 'go'); var extra = document.createElement('input'); extra.name = 'late'; document.querySelector('form').appendChild(extra); return (ok && els.length === n + 1 && els[n].name === 'late') ? 'yes' : 'no'; })()") as string == "yes", "328: the collection is live across appends");
+    Check(view.Evaluate("(function(){ var els = document.querySelector('form').elements; var n = els.length; var ok = (els[n - 1].name === 'outsider' && els[n - 2].name === 'go'); var extra = document.createElement('input'); extra.name = 'late'; document.querySelector('form').appendChild(extra); return (ok && els.length === n + 1 && els[n - 1].name === 'late' && els[n].name === 'outsider') ? 'yes' : 'no'; })()") as string == "yes", "328: the collection is live across appends (a form child lands before the form= owner)");
     Check(view.Evaluate("(function(){ var els = document.querySelector('form').elements; var g = els.namedItem('grp'); return (typeof g.value === 'string' && g.value === 'on' && g.length === 2) ? 'yes' : 'no'; })()") as string == "yes", "328: a same-name radio pair reads as a RadioNodeList whose value is the checked member");
     Check(view.Evaluate("(function(){ try { HTMLFormElement.prototype.elements; return 'no-throw'; } catch (e) { return e.name; } })()") as string == "TypeError", "328: reading elements off the prototype throws a catchable TypeError");
     Check(view.Evaluate("(function(){ var f = document.querySelector('form'); f.querySelector('[name=name]').value = 'Changed'; f.querySelector('[name=flag]').checked = false; f.querySelector('select').selectedIndex = 2; f.querySelector('textarea').value = 'edited'; f.reset(); var els = f.elements; return (els.namedItem('name').value === 'Ada' && els.namedItem('flag').checked === true && f.querySelector('select').selectedIndex === 0 && f.querySelector('textarea').value === 'note') ? 'yes' : 'no'; })()") as string == "yes", "328: reset() restores value/checked/selectedIndex/textarea to the parse-time defaults");
@@ -118,13 +123,22 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(view.Evaluate("(__in329.setValidity({ valueMissing: true }, 'need it'), (__in329.validity.valueMissing === true && __in329.validity.valid === false && __in329.checkValidity() === false && __in329.validationMessage === 'need it')) ? 'yes' : 'no'") as string == "yes", "329: setValidity drives the flags, checkValidity and the message");
     Check(view.Evaluate("(function(){ var seen = []; __el329.addEventListener('invalid', function(e){ seen.push(e.type + ':' + e.cancelable); }); var r = __in329.reportValidity(); return (r === false && seen.join(',') === 'invalid:true') ? 'yes' : 'no'; })()") as string == "yes", "329: reportValidity returns false and fires a cancelable invalid event");
     Check(view.Evaluate("(__in329.setValidity({}, ''), (__in329.validity.valid === true)) ? 'yes' : 'no'") as string == "yes", "329: clearing the flags restores validity");
-    view.Evaluate("__in329.setFormValue('42'); document.querySelector('form').requestSubmit();");
-    await view.LastSubmissionTask!;
-    Check(fetch.Requests.Count == 1 && fetch.Requests[0].Url == "https://example.test:443/sub?q=x&go=Go&ce=42", "329: the stored form value submits under the host name (" + (fetch.Requests.Count > 0 ? fetch.Requests[0].Url : "no request") + ")");
     Check(view.Evaluate("(function(){ var f = document.querySelector('form'); f.reset(); return (__el329.__resets === 1) ? 'yes' : 'no'; })()") as string == "yes", "329: owner-form reset fires formResetCallback");
     view.Evaluate("(function(){ document.querySelector('form').removeChild(__el329); return 'yes'; })()");
     for (var i = 0; i < 100; i++) { view.PumpScriptTasks(); await Task.Delay(10); }
     Check(view.Evaluate("(__el329.__form === 'null' && __in329.form === null && __in329.willValidate === false) ? 'yes' : 'no'") as string == "yes", "329: removal disassociates (callback with null; form null; willValidate false)");
+    // Submission runs last: it navigates the page away, so no
+    // page pin may follow it. The host is re-inserted first (a
+    // move re-fires association through the mutation hook), then
+    // the value is stored and the owner submits.
+    view.Evaluate("(function(){ document.querySelector('form').appendChild(__el329); return 'yes'; })()");
+    for (var i = 0; i < 100; i++) { view.PumpScriptTasks(); await Task.Delay(10); }
+    view.Evaluate("__in329.setFormValue('42'); document.querySelector('form').requestSubmit();");
+    await view.LastSubmissionTask!;
+    // requestSubmit() names no submitter, so the submit button's
+    // own value is (correctly) absent from the data set: only the
+    // text field and the internals' stored value submit.
+    Check(fetch.Requests.Count == 1 && fetch.Requests[0].Url == "https://example.test:443/sub?q=x&ce=42", "329: the stored form value submits under the host name (" + (fetch.Requests.Count > 0 ? fetch.Requests[0].Url : "no request") + ")");
     Console.WriteLine("Browser element-internals checks passed");
 }
 else Console.WriteLine("skip: JavaScriptCore unavailable - element-internals checks not run");
@@ -154,7 +168,7 @@ if (JavaScriptCoreEngine.IsAvailable)
     Check(view.Evaluate("(function(){ var it = document.evaluate('//div', document, null, 5, null); var first = it.iterateNext(); var second = it.iterateNext(); var third = it.iterateNext(); return (first.textContent === 'hello' && second.textContent === '' && third === null && it.invalidIteratorState === false) ? 'yes' : 'no'; })()") as string == "yes", "330: iterators walk and exhaust to null");
     Check(view.Evaluate("(function(){ var it = document.evaluate('//div', document, null, 5, null); it.iterateNext(); document.body.setAttribute('data-x', '1'); return (it.invalidIteratorState === true && it.iterateNext() === null) ? 'yes' : 'no'; })()") as string == "yes", "330: mutation invalidates live iterators");
     Check(view.Evaluate("(function(){ var n = document.evaluate('count(//div)', document, null, 1, null); var s = document.evaluate('string(//*[@id=\\'item\\'])', document, null, 2, null); var b = document.evaluate('boolean(//div)', document, null, 3, null); return (n.numberValue === 2 && n.resultType === 1 && s.stringValue === 'hello' && b.booleanValue === true) ? 'yes' : 'no'; })()") as string == "yes", "330: scalar types coerce count/string/boolean");
-    Check(view.Evaluate("(function(){ var r = document.evaluate(\"//div[1]/ancestor::body\", document, null, 9, null); var ps = document.evaluate('//div[text()=\\'hello\\']/following-sibling::*', document, null, 7, null); return (r.singleNodeValue === document.body && ps.snapshotLength === 1) ? 'yes' : 'no'; })()") as string == "yes", "330: axes and text() predicates resolve");
+    Check(view.Evaluate("(function(){ var r = document.evaluate(\"//div[1]/ancestor::body\", document, null, 9, null); var ps = document.evaluate('//div[text()=\\'hello\\']/following-sibling::*', document, null, 7, null); return (r.singleNodeValue === document.body && ps.snapshotLength === 3 && ps.snapshotItem(0).id === 'other') ? 'yes' : 'no'; })()") as string == "yes", "330: axes and text() predicates resolve");
     Check(view.Evaluate("(function(){ var out = []; try { document.evaluate('///', document, null, 0, null); out.push('no-throw'); } catch (e) { out.push(e.name); } try { document.evaluate('//div', document, null, 1, null); out.push('no-throw'); } catch (e) { out.push(e.name); } return out.join(','); })()") as string == "SyntaxError,TypeError", "330: malformed expressions throw SyntaxError and node-to-number results throw TypeError");
     Check(view.Evaluate("(function(){ var d = document.implementation.createHTMLDocument('t'); d.body.setAttribute('id', 'db'); var r = d.evaluate(\"//*[@id='db']\", d, null, 9, null); var e2 = new XPathEvaluator(); var r2 = e2.evaluate('count(//div)', document, null, 1, null); return (r.singleNodeValue !== null && r2.numberValue === 2) ? 'yes' : 'no'; })()") as string == "yes", "330: detached documents evaluate and XPathEvaluator evaluates against a document");
     Check(view.Evaluate("(function(){ var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg:rect'); svg.setAttribute('id', 'r1'); document.body.appendChild(svg); var nsr = document.createNSResolver(svg); var r = document.evaluate('//svg:rect', document, function(p){ return nsr.lookupNamespaceURI(p); }, 9, null); return (r.singleNodeValue === svg) ? 'yes' : 'no'; })()") as string == "yes", "330: function-form resolvers bridge lookupNamespaceURI for prefixed paths");

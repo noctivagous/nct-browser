@@ -817,10 +817,10 @@ sealed class FakeParser : IHtmlByteParser
                 var radioParts = line[6..].Split(':');
                 var radioAttrs = new List<ImportedHtmlAttribute> { new("type", "radio"), new("name", radioParts[0]) };
                 if (radioParts.Length > 1 && radioParts[1] == "1") radioAttrs.Add(new("checked", ""));
-                bodyChildren.Add(new(ImportedHtmlKind.Element, "input", Attributes: radioAttrs.ToArray()));
+                Add(new(ImportedHtmlKind.Element, "input", Attributes: radioAttrs.ToArray()));
             }
             else if (line.StartsWith("textarea:", StringComparison.Ordinal))
-                bodyChildren.Add(new(ImportedHtmlKind.Element, "textarea", Children: [new(ImportedHtmlKind.Text, Text: line[9..])]));
+                Add(new(ImportedHtmlKind.Element, "textarea", Children: [new(ImportedHtmlKind.Text, Text: line[9..])]));
             else if (line.StartsWith("select:", StringComparison.Ordinal))
             {
                 var selectParts = line[7..].Split(':');
@@ -828,7 +828,7 @@ sealed class FakeParser : IHtmlByteParser
                 var optionNodes = selectParts[1].Split(',').Select((label, i) => new ImportedHtmlNode(ImportedHtmlKind.Element, "option",
                     Attributes: i == selectedIndex ? [new("selected", "")] : [],
                     Children: [new(ImportedHtmlKind.Text, Text: label)])).ToArray();
-                bodyChildren.Add(new(ImportedHtmlKind.Element, "select", Children: optionNodes));
+                Add(new(ImportedHtmlKind.Element, "select", Children: optionNodes));
             }
         }
         var html = new ImportedHtmlNode(ImportedHtmlKind.Element, "html", Children:
