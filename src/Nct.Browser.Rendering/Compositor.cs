@@ -549,11 +549,16 @@ internal sealed class Compositor : IDisposable
         LastRepaintedFragments += fresh.Fragments.Count;
     }
 
-    /// <summary>A layer's group opacity is applied by the composite
-    /// (so opacity animation never repaints), never baked into the
-    /// retained image: every opacity op is stripped from the members'
-    /// chains (each belongs to a layer root the composite blends).
-    /// Layers without one share the caller's plan untouched.</summary>
+    /// <summary>A layer root's own group opacity is applied by the
+    /// composite (so opacity animation never repaints), never baked
+    /// into the retained image: only the root's own opacity ops
+    /// (NodeId == the layer key) are stripped from the members'
+    /// chains. Member-own and pseudo-element-own opacity ops stay
+    /// baked: the composite blends the whole retained image once,
+    /// so dropping them would paint the member at full strength
+    /// (opacity:0 ::after visible at rest, section 310 cluster C).
+    /// Layers without a root opacity share the caller's plan
+    /// untouched.</summary>
     private static CssVisualEffects.Plan? StripLayerOpacity(
         CssVisualEffects.Plan? plan, Layer layer)
     {
@@ -563,7 +568,7 @@ internal sealed class Compositor : IDisposable
         {
             if (i < 0 || i >= plan.Chains.Length) continue;
             foreach (var op in plan.Chains[i])
-                if (op.Kind == CssVisualEffects.EffectKind.Opacity) { needed = true; break; }
+                if (op.Kind == CssVisualEffects.EffectKind.Opacity && op.NodeId == layer.Key) { needed = true; break; }
             if (needed) break;
         }
         if (!needed) return plan;
@@ -573,8 +578,8 @@ internal sealed class Compositor : IDisposable
             if (i < 0 || i >= chains.Length) continue;
             var has = false;
             foreach (var op in chains[i])
-                if (op.Kind == CssVisualEffects.EffectKind.Opacity) { has = true; break; }
-            if (has) chains[i] = chains[i].Where(op => op.Kind != CssVisualEffects.EffectKind.Opacity).ToArray();
+                if (op.Kind == CssVisualEffects.EffectKind.Opacity && op.NodeId == layer.Key) { has = true; break; }
+            if (has) chains[i] = chains[i].Where(op => op.Kind != CssVisualEffects.EffectKind.Opacity || op.NodeId != layer.Key).ToArray();
         }
         return new CssVisualEffects.Plan { Skip = plan.Skip, Chains = chains, InFiltered = plan.InFiltered };
     }
