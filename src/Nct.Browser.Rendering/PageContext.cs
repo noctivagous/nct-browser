@@ -673,7 +673,9 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
         SKColor Background,
         IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps,
         FragmentBandIndex? FragmentIndex,
-        CssVisualEffects.Plan? Effects);
+        CssVisualEffects.Plan? Effects,
+        IReadOnlyDictionary<int, SKPicture>? SvgPictures,
+        IReadOnlyDictionary<int, ComputedStyle>? TextDecorations);
 
     private volatile CommittedState? committed;
 

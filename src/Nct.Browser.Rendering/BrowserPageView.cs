@@ -1581,6 +1581,39 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.SvgRoots.Count > 0) BrowserDebugLog.Log("paint", $"collected {context.SvgRoots.Count} inline svg root(s)");
     }
 
+    // Record the same SVG draw operations while the document is protected.
+    // A snapshot paint cannot walk the live DOM while another thread holds
+    // the engine gate. Pictures belong to the immutable committed generation;
+    // their Skia handles remain alive while any snapshot retains that bundle.
+    private static IReadOnlyDictionary<int, SKPicture>? CaptureSvgPictures(
+        PageContext context, BrowserDocument document, LayoutResult layout,
+        IReadOnlyDictionary<string, ComputedStyle> styles)
+    {
+        if (context.SvgRoots.Count == 0) return null;
+        Dictionary<int, SKPicture>? pictures = null;
+        try
+        {
+            for (int i = 0; i < layout.Fragments.Count; i++)
+            {
+                var fragment = layout.Fragments[i];
+                if (fragment.Text is not null || fragment.SourceNodeId is not { } id ||
+                    !context.SvgRoots.TryGetValue(id, out var svg)) continue;
+                var r = fragment.ContentBox;
+                if (r.Width <= 0 || r.Height <= 0) continue;
+                var bounds = new SKRect((float)r.X, (float)r.Y, (float)(r.X + r.Width), (float)(r.Y + r.Height));
+                using var recorder = new SKPictureRecorder();
+                SvgPainter.Paint(recorder.BeginRecording(bounds), svg, document, styles, bounds);
+                (pictures ??= []).Add(i, recorder.EndRecording());
+            }
+            return pictures;
+        }
+        catch
+        {
+            if (pictures is not null) foreach (var picture in pictures.Values) picture.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>The image elements of the context's document, captured
     /// on the caller's thread as (node id, src) pairs. Collection runs
     /// on background tasks while scripts may mutate the document, so
@@ -6747,6 +6780,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// layout snapshot.</summary>
     private sealed class LayoutBridge(BrowserPageView view, PageContext context) : IElementLayoutBridge
     {
+        public bool IsProvisionalEngaged => context.Provisional is not null;
+
         public void EnsureComplete()
         {
             // A boundary script reads the importing context, which is
@@ -7505,7 +7540,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var committedEffects = CssVisualEffects.UsesEffects(styles)
                 ? CssVisualEffects.BuildPlan(document, styles, layout, committedTransforms)
                 : null;
-            context.Committed = new PageContext.CommittedState(layout, styles, committedTransforms, committedBackground, committedLegendGaps, committedIndex, committedEffects);
+            var committedSvg = CaptureSvgPictures(context, document, layout, styles);
+            var committedDecorations = FragmentPainter.CaptureTextDecorations(layout, document, styles);
+            context.Committed = new PageContext.CommittedState(layout, styles, committedTransforms, committedBackground, committedLegendGaps, committedIndex, committedEffects, committedSvg, committedDecorations);
         }
         if (LayoutProfile.Enabled)
         {
@@ -8397,7 +8434,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         IReadOnlyDictionary<string, ComputedStyle> Styles,
         IReadOnlyDictionary<string, SKMatrix>? Transforms,
         SKColor Background,
-        IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps);
+        IReadOnlyDictionary<string, Nct.Layout.Rect>? LegendGaps,
+        IReadOnlyDictionary<int, SKPicture>? SvgPictures,
+        IReadOnlyDictionary<int, ComputedStyle>? TextDecorations);
 
     public void Paint(SKCanvas canvas, double viewportWidth, SKRect? visibleRect = null)
     {
@@ -8444,7 +8483,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// time), the ResourceGate-guarded image lookup and the control
     /// info cached by gated paints; holds a paint lease so a
     /// concurrent publish defers resource teardown until the paint
-    /// finishes. Inline SVG subtrees, child frames, popups and the
+    /// finishes. Child frames, popups and the
     /// selection highlight are skipped for the frame (they walk the
     /// live document); the next gated paint repaints everything and is
     /// the recovery rendering.</summary>
@@ -8457,7 +8496,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (lease is null) return;
         WheelTrace.Log($"snapshot paint gen={context.Generation}");
         var state = new SnapshotPaintState(context, committed.Layout, committed.Styles, committed.Transforms,
-            committed.Background, committed.LegendGaps);
+            committed.Background, committed.LegendGaps, committed.SvgPictures, committed.TextDecorations);
         PaintCore(canvas, viewportWidth, visibleRect, state);
     }
 
@@ -8559,7 +8598,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     cullRect: visibleRect, shadowNodes: snapshot is null ? ShadowNodesFor(context, laidOut) : null,
                     composedTransforms: snapshot?.Transforms ?? context.Committed?.Transforms, legendGaps: snapshot?.LegendGaps,
                     bandIndex: context.Committed is { } committedForPaint && ReferenceEquals(laidOut, committedForPaint.Layout) ? committedForPaint.FragmentIndex : null,
-                    effectsPlan: context.Committed is { } committedForFx && ReferenceEquals(laidOut, committedForFx.Layout) ? committedForFx.Effects : null);
+                    effectsPlan: context.Committed is { } committedForFx && ReferenceEquals(laidOut, committedForFx.Layout) ? committedForFx.Effects : null,
+                    svgPictures: snapshot?.SvgPictures, textDecorations: snapshot?.TextDecorations);
                 WheelTrace.Log("paintcore fragments painted");
                 if (PaintTrace.Enabled)
                     BrowserDebugLog.Log("painttrace", $"gen={context.Generation} snapshot={snapshot is not null} visited={PaintTrace.Visited} drawn={PaintTrace.Drawn} culled={PaintTrace.Culled} textFrag={PaintTrace.TextFragments} segments={PaintTrace.Segments} glyphs={PaintTrace.Glyphs} textMs={PaintTrace.TextMs} shapeMs={PaintTrace.ShapeMs} drawMs={PaintTrace.DrawMs} composeMs={PaintTrace.ComposeMs} composeEntries={PaintTrace.ComposeEntries} composeAlloc={PaintTrace.ComposeAllocBytes} images={PaintTrace.Images} controls={PaintTrace.Controls}");

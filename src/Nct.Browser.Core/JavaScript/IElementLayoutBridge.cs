@@ -61,4 +61,13 @@ public interface IElementLayoutBridge
     /// offset and the last laid-out viewport size. The default is
     /// the unscrolled 1024x768 fallback the view itself uses.</summary>
     (double X, double Y, double Width, double Height) GetViewportRect() => (0, 0, 1024, 768);
+
+    /// <summary>Whether the host currently holds an engaged provisional
+    /// (prefix) layout over the committed generation. Layout observers
+    /// follow complete publication only: while this is true, queued
+    /// observer notifications are dropped without delivery and without
+    /// arming the dedup state, so the complete checkpoint still
+    /// notifies. The default (hosts with no prefix machinery) never
+    /// engages, preserving unconditional delivery.</summary>
+    bool IsProvisionalEngaged => false;
 }

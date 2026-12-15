@@ -78,8 +78,8 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null)
-        => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages);
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null, IReadOnlyDictionary<int, SKPicture>? svgPictures = null, IReadOnlyDictionary<int, ComputedStyle>? textDecorations = null)
+        => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages, svgPictures, textDecorations);
 
     internal static bool PaintProvisional(SKCanvas canvas, PageContext context, PageContext.ProvisionalState prefix,
         Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots,
@@ -92,11 +92,11 @@ public static class FragmentPainter
             || context.AnimationRevision != prefix.AnimationRevision || CssVisualEffects.UsesEffects(prefix.Styles)
             || !OverflowClip.OnlyEmptyRules(document, prefix.Boxes, prefix.Styles)) return false;
         PaintCore(canvas, prefix.Fragments, null, prefix.Styles, null, images, background, svgRoots, document, controls, null, null,
-            cullRect, shadowNodes, null, null, null, null, backgroundImages);
+            cullRect, shadowNodes, null, null, null, null, backgroundImages, null, null);
         return true;
     }
 
-    private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages)
+    private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages, IReadOnlyDictionary<int, SKPicture>? svgPictures, IReadOnlyDictionary<int, ComputedStyle>? textDecorations)
     {
         if (background is { } pageBackground) canvas.Clear(pageBackground);
         ArgumentNullException.ThrowIfNull(canvas);
@@ -299,6 +299,8 @@ public static class FragmentPainter
                     SvgPainter.Paint(canvas, svgNode, document, styles,
                         new SKRect((float)content.X, (float)content.Y, (float)(content.X + content.Width), (float)(content.Y + content.Height)));
                 }
+                else if (svgPictures is not null && svgPictures.TryGetValue(fi, out var svgPicture))
+                    canvas.DrawPicture(svgPicture);
                 // Per-side borders (BorderPaint): each side
                 // paints at its own computed width, style and
                 // color -- a single-side border, a per-side color
@@ -410,7 +412,10 @@ public static class FragmentPainter
                     if (drawWatch is not null) PaintTrace.DrawMs += drawWatch.ElapsedMilliseconds;
                     advance += shaped.Width;
                 }
-                PaintTextDecorations(canvas, document, styles, fragment, rect.X + fragment.GlyphOffsetX, rect.X + advance, baselineY, font, fontSize, textPaint.Color);
+                ComputedStyle? decoration = null;
+                if (document is not null) decoration = FindTextDecoration(document, styles, fragment.SourceNodeId);
+                else textDecorations?.TryGetValue(fi, out decoration);
+                PaintTextDecorations(canvas, decoration, rect.X + fragment.GlyphOffsetX, rect.X + advance, baselineY, font, fontSize, textPaint.Color);
                 if (textWatch is not null) PaintTrace.TextMs += textWatch.ElapsedMilliseconds;
             }
             if (transformed) canvas.Restore();
@@ -645,11 +650,9 @@ public static class FragmentPainter
     /// the font's own underline thickness for auto / from-font.
     /// Only the solid style is drawn; double / dotted / dashed /
     /// wavy read as solid (recorded with leads block B item 1).</summary>
-    private static void PaintTextDecorations(SKCanvas canvas, BrowserDocument? document, IReadOnlyDictionary<string, ComputedStyle> styles, Fragment fragment, double x0, double x1, double baselineY, SKFont font, double fontSize, SKColor textColor)
+    private static ComputedStyle? FindTextDecoration(BrowserDocument document, IReadOnlyDictionary<string, ComputedStyle> styles, string? startId)
     {
-        if (document is null || fragment.SourceNodeId is not { } startId || x1 - x0 < 0.5) return;
-        ComputedStyle? carrier = null;
-        string? line = null;
+        if (startId is null) return null;
         var node = document.GetById(startId);
         bool self = true;
         while (node is not null)
@@ -658,7 +661,7 @@ public static class FragmentPainter
             {
                 if (style.Get("text-decoration-line") is { } declared
                     && !declared.Trim().Equals("none", StringComparison.OrdinalIgnoreCase))
-                { carrier = style; line = declared; break; }
+                    return style;
                 if (!self)
                 {
                     var display = style.Get("display");
@@ -671,7 +674,27 @@ public static class FragmentPainter
             self = false;
             node = node.Parent;
         }
-        if (carrier is null || line is null) return;
+        return null;
+    }
+
+    internal static IReadOnlyDictionary<int, ComputedStyle>? CaptureTextDecorations(LayoutResult layout, BrowserDocument document, IReadOnlyDictionary<string, ComputedStyle> styles)
+    {
+        var byNode = new Dictionary<string, ComputedStyle?>(StringComparer.Ordinal);
+        Dictionary<int, ComputedStyle>? result = null;
+        for (int i = 0; i < layout.Fragments.Count; i++)
+        {
+            var fragment = layout.Fragments[i];
+            if (fragment.Text is null || fragment.SourceNodeId is not { } id) continue;
+            if (!byNode.TryGetValue(id, out var carrier)) byNode[id] = carrier = FindTextDecoration(document, styles, id);
+            if (carrier is not null) (result ??= []).Add(i, carrier);
+        }
+        return result;
+    }
+
+    private static void PaintTextDecorations(SKCanvas canvas, ComputedStyle? carrier, double x0, double x1, double baselineY, SKFont font, double fontSize, SKColor textColor)
+    {
+        var line = carrier?.Get("text-decoration-line");
+        if (carrier is null || line is null || x1 - x0 < 0.5) return;
         var metrics = font.Metrics;
         double thickness = metrics.UnderlineThickness is { } fontThickness && fontThickness > 0
             ? fontThickness : Math.Max(1, fontSize * 0.05);

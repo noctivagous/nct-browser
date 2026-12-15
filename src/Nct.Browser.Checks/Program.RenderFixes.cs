@@ -340,6 +340,13 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         using var bmpH2 = Paint311(viewH2);
         int darkU = DarkIn(bmpH2, uBox), darkN = DarkIn(bmpH2, nBox);
         Check(darkU > darkN + 20, $"311: the inline-block link's underline paints (dark pixels {darkU} underlined vs {darkN} plain, want the underline run > 20)");
+        using var h2SnapshotSurface = SKSurface.Create(new SKImageInfo(1280, 800));
+        viewH2.PaintSnapshotForChecks(h2SnapshotSurface.Canvas, 1280);
+        using var h2SnapshotImage = h2SnapshotSurface.Snapshot();
+        using var h2SnapshotBitmap = SKBitmap.FromImage(h2SnapshotImage);
+        int snapshotU = DarkIn(h2SnapshotBitmap, uBox), snapshotN = DarkIn(h2SnapshotBitmap, nBox);
+        Check(snapshotU > snapshotN + 20,
+            $"311: committed snapshot preserves the inline-block underline (dark pixels {snapshotU} underlined vs {snapshotN} plain)");
     }
 
     // ---- H3: an SVG fill="currentcolor" presentation attribute
@@ -369,6 +376,68 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         }
         catch (Exception diagEx) { fragInfo = "diag-threw:" + diagEx.GetType().Name; }
         Check(c.Red > 200 && c.Green > 200 && c.Blue > 200, $"311: fill=currentcolor (lowercase) paints the inherited color (centre pixel {c}, want near-white; svgColor={svgColor} fill={fillAttr} frags={fragInfo})");
+        using var snapshotSurface = SKSurface.Create(new SKImageInfo(1280, 800));
+        viewH3.PaintSnapshotForChecks(snapshotSurface.Canvas, 1280);
+        using var snapshotImage = snapshotSurface.Snapshot();
+        using var snapshotBitmap = SKBitmap.FromImage(snapshotImage);
+        var snapshotPixel = snapshotBitmap.GetPixel(50, 50);
+        Check(snapshotPixel.Red > 200 && snapshotPixel.Green > 200 && snapshotPixel.Blue > 200,
+            $"311: committed snapshot paints inline SVG with inherited currentcolor (centre pixel {snapshotPixel})");
+        Check(snapshotBitmap.Bytes.SequenceEqual(bmpH3.Bytes),
+            "311: snapshot and gated paints match across the H3 SVG fixture");
+        // Hold the actual script gate on another thread to force Paint's
+        // production snapshot fallback rather than relying on a timing race.
+        var savedSnapshot = BrowserPageView.SnapshotPaintEnabled;
+        using var gateHeld = new ManualResetEventSlim();
+        using var releaseGate = new ManualResetEventSlim();
+        var sync = viewH3.CurrentContext!.JsEngine!.SyncRoot;
+        var holding = Task.Run(() => { lock (sync) { gateHeld.Set(); releaseGate.Wait(); } });
+        try
+        {
+            if (!gateHeld.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException("H3 gate holder did not start");
+            BrowserPageView.SnapshotPaintEnabled = true;
+            using var fallbackSurface = SKSurface.Create(new SKImageInfo(1280, 800));
+            viewH3.Paint(fallbackSurface.Canvas, 1280);
+            using var fallbackImage = fallbackSurface.Snapshot();
+            using var fallbackBitmap = SKBitmap.FromImage(fallbackImage);
+            var fallbackPixel = fallbackBitmap.GetPixel(50, 50);
+            Check(fallbackPixel.Red > 200 && fallbackPixel.Green > 200 && fallbackPixel.Blue > 200,
+                $"311: gate-busy production paint preserves committed inline SVG (centre pixel {fallbackPixel})");
+        }
+        finally { releaseGate.Set(); await holding; BrowserPageView.SnapshotPaintEnabled = savedSnapshot; }
+        viewH3.Evaluate("document.querySelector('path').setAttribute('fill','red')");
+        using var oldSurface = SKSurface.Create(new SKImageInfo(1280, 800));
+        viewH3.PaintSnapshotForChecks(oldSurface.Canvas, 1280);
+        using var oldImage = oldSurface.Snapshot();
+        using var oldBitmap = SKBitmap.FromImage(oldImage);
+        var oldPixel = oldBitmap.GetPixel(50, 50);
+        Check(oldPixel.Red > 200 && oldPixel.Green > 200 && oldPixel.Blue > 200,
+            $"311: snapshot SVG stays on the committed generation after a live mutation (centre pixel {oldPixel})");
+        viewH3.Relayout(1280, 800);
+        using var newSurface = SKSurface.Create(new SKImageInfo(1280, 800));
+        viewH3.PaintSnapshotForChecks(newSurface.Canvas, 1280);
+        using var newImage = newSurface.Snapshot();
+        using var newBitmap = SKBitmap.FromImage(newImage);
+        var newPixel = newBitmap.GetPixel(50, 50);
+        Check(newPixel.Red > 200 && newPixel.Green < 60 && newPixel.Blue < 60,
+            $"311: snapshot SVG advances with a new committed generation (centre pixel {newPixel})");
+        viewH3.Evaluate("document.querySelector('svg').style.transform='translateX(25px)'");
+        viewH3.Relayout(1280, 800);
+        using var transformedSnapshotSurface = SKSurface.Create(new SKImageInfo(1280, 800));
+        viewH3.PaintSnapshotForChecks(transformedSnapshotSurface.Canvas, 1280);
+        using var transformedSnapshotImage = transformedSnapshotSurface.Snapshot();
+        using var transformedSnapshotBitmap = SKBitmap.FromImage(transformedSnapshotImage);
+        var snapshotFlag = BrowserPageView.SnapshotPaintEnabled;
+        try
+        {
+            BrowserPageView.SnapshotPaintEnabled = false;
+            using var transformedGated = Paint311(viewH3);
+            Check(transformedSnapshotBitmap.Bytes.SequenceEqual(transformedGated.Bytes)
+                && transformedSnapshotBitmap.GetPixel(30, 50).Red < 60
+                && transformedSnapshotBitmap.GetPixel(50, 50).Red > 200,
+                "311: transformed SVG snapshot matches gated paint at translated positions");
+        }
+        finally { BrowserPageView.SnapshotPaintEnabled = snapshotFlag; }
     }
 
     // ---- J1: a gradient layer tiles by background-size/-repeat

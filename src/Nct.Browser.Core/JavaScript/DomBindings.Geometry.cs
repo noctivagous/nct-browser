@@ -414,6 +414,12 @@ internal sealed partial class DomBindings
     internal void NotifyLayoutChanged()
     {
         if (disposed) return;
+        // Provisional (prefix) publication is silent to observers (Step 2
+        // contract: presentation is scriptless-settled only): drop the
+        // notification before any geometry read — reads can commit through
+        // EnsureComplete — and without arming the dedup state, so the
+        // complete checkpoint still notifies.
+        if (layout?.IsProvisionalEngaged == true) return;
         foreach (var state in intersectionObservers.ToArray()) DeliverIntersection(state);
         foreach (var state in resizeObservers.ToArray()) DeliverResize(state);
         DeliverMediaQueryChanges();
