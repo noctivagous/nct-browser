@@ -80,6 +80,8 @@ internal sealed partial class DomBindings : IDisposable
     private readonly Dictionary<string, IntPtr> liveCollections = new(StringComparer.Ordinal);
     private IntPtr liveCollectionClass;
     private IntPtr allCollectionClass;
+    private IntPtr formControlsCollectionClass;
+    private IntPtr radioNodeListClass;
     private IntPtr namedNodeMapClass;
     private readonly Dictionary<string, IntPtr> namedNodeMaps = new(StringComparer.Ordinal);
     private IntPtr nodeListClass;
@@ -1438,6 +1440,8 @@ internal sealed partial class DomBindings : IDisposable
         webglObjectClass = CreateWebGlObjectClass();
         liveCollectionClass = CreateLiveCollectionClass("HTMLCollection");
         allCollectionClass = CreateLiveCollectionClass("HTMLAllCollection");
+        formControlsCollectionClass = CreateLiveCollectionClass("HTMLFormControlsCollection");
+        radioNodeListClass = CreateLiveCollectionClass("RadioNodeList");
         namedNodeMapClass = CreateNamedNodeMapClass();
         nodeListClass = CreateNodeListClass();
         datasetClass = CreateDatasetClass();
@@ -2215,6 +2219,11 @@ internal sealed partial class DomBindings : IDisposable
     /// its iframe's node id and never touches the page's entries.</summary>
     private string ControlKeyOf(Target target) =>
         target.Scope is null ? target.Node.Id : ChildScopeKey(target.Scope) + "\0" + target.Node.Id;
+
+    /// <summary>The control-state key for a bare node (T2b): same
+    /// store-namespacing as ControlKeyOf, for the collection paths
+    /// that hold nodes instead of targets.</summary>
+    private string ControlKeyOfNode(BrowserDocument.Node node) => ListenerKeyOf(node);
 
     /// <summary>The interaction snapshot for script selector
     /// matching: only the live-checked set rides it (hover/focus are
@@ -3325,6 +3334,8 @@ internal sealed partial class DomBindings : IDisposable
         public IReadOnlyList<BrowserDocument.Node> Current()
         {
             if (Kind == "children") return Scope.Children.Where(n => n.Kind == BrowserNodeKind.Element).ToArray();
+            if (Kind == "formControls" || Kind == "formControlsNamed")
+                return FormControlsOf(Bindings, Scope, Kind == "formControlsNamed" ? Query : null);
             // Store-aware (iframes block-out): a scoped collection
             // searches the child store, never the page store.
             var all = (Bindings.ChildScopeOf(Scope) ?? Bindings.document).Descendants(Scope).Where(n => n.Kind == BrowserNodeKind.Element);

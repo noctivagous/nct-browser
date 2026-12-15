@@ -1888,6 +1888,85 @@ internal sealed partial class DomBindings
         return true;
     }
 
+    // ---- form.elements + form.reset (T2b) -------------------------------------
+    // elements is the live HTMLFormControlsCollection (the
+    // formControls collection kind); length mirrors its count.
+    // reset() fires a cancelable non-bubbling reset event, then
+    // restores every listed control to its parse-time default
+    // through the same stores the setters use (the host bridge
+    // when present, the attributes otherwise).
+    private static IntPtr GetFormElements(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormElement(target.Node)) return JSValueMakeUndefined(ctx);
+        return target.Bindings.MakeLiveCollection(target.Node, "formControls", "");
+    }
+
+    private static IntPtr GetFormLength(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null || !IsFormElement(target.Node)) return JSValueMakeUndefined(ctx);
+        return JSValueMakeNumber(ctx, FormControlsOf(target.Bindings, target.Node).Count);
+    }
+
+    private static IntPtr CallFormReset(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !IsFormElement(target.Node)) return JSValueMakeUndefined(ctx);
+        var bindings = target.Bindings;
+        var state = new EventState { Type = "reset", TargetNode = target.Node, Bindings = bindings, Bubbles = false, Cancelable = true };
+        var handle = GCHandle.Alloc(state);
+        var eventObject = JSObjectMake(ctx, bindings.eventClass, GCHandle.ToIntPtr(handle));
+        if (bindings.DispatchEventObject(state, eventObject, honorBubbles: true)) return JSValueMakeUndefined(ctx);
+        foreach (var control in FormControlsOf(bindings, target.Node)) ResetControl(bindings, control);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static void ResetControl(DomBindings bindings, BrowserDocument.Node node)
+    {
+        var document = bindings.DocOfNode(node);
+        var key = bindings.ControlKeyOfNode(node);
+        var tag = node.Name ?? "";
+        if (tag.Equals("input", StringComparison.OrdinalIgnoreCase))
+        {
+            var type = node.GetAttribute("type") ?? "text";
+            if (type.Equals("checkbox", StringComparison.OrdinalIgnoreCase) || type.Equals("radio", StringComparison.OrdinalIgnoreCase))
+            {
+                var on = node.GetAttribute("checked") is not null;
+                if (bindings.controls is { } checkedBridge) checkedBridge.SetControlChecked(key, on);
+                else if (on) document.SetAttribute(node, "checked", "");
+                else document.RemoveAttribute(node, "checked");
+            }
+            else if (!type.Equals("file", StringComparison.OrdinalIgnoreCase))
+            {
+                var def = node.GetAttribute("value") ?? "";
+                if (bindings.controls is { } valueBridge) valueBridge.SetControlValue(key, def);
+                else document.SetAttribute(node, "value", def);
+            }
+        }
+        else if (tag.Equals("textarea", StringComparison.OrdinalIgnoreCase))
+        {
+            var def = TextContentOf(document, node);
+            if (bindings.controls is { } textBridge) textBridge.SetControlValue(key, def);
+            else document.SetAttribute(node, "value", def);
+        }
+        else if (tag.Equals("select", StringComparison.OrdinalIgnoreCase))
+        {
+            var options = OptionElements(bindings, node);
+            var index = options.FindIndex(o => o.GetAttribute("selected") is not null);
+            if (index < 0) index = options.Count > 0 ? 0 : -1;
+            if (bindings.controls is { } selectBridge) selectBridge.SetControlSelectedIndex(key, index);
+            else for (int i = 0; i < options.Count; i++)
+            {
+                if (i == index) document.SetAttribute(options[i], "selected", "");
+                else document.RemoveAttribute(options[i], "selected");
+            }
+        }
+    }
+
     private static IntPtr GetOffsetWidth(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;

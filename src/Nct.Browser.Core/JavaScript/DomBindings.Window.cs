@@ -2213,7 +2213,9 @@ internal sealed partial class DomBindings
             ("method", (ctx, obj, name, out ex) => ReflectEnumGet(ctx, obj, "method", MethodKeywords, "get", "get", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "method", value, out ex)),
             ("name", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "name", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "name", value, out ex)),
             ("noValidate", (ctx, obj, name, out ex) => ReflectBoolGet(ctx, obj, "novalidate", out ex), (ctx, obj, name, value, out ex) => ReflectBoolSet(ctx, obj, "novalidate", value, out ex)),
-            ("target", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "target", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "target", value, out ex)));
+            ("target", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "target", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "target", value, out ex)),
+            ("elements", GetFormElements, null),
+            ("length", GetFormLength, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLLabelElement"], ReceiverBrand.HtmlLabelElement,
             ("htmlFor", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "for", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "for", value, out ex)));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLInputElement"], ReceiverBrand.HtmlInputElement,
@@ -2505,6 +2507,7 @@ internal sealed partial class DomBindings
         DefineRegisteredMethods(tagInterfacePrototypes["HTMLFormElement"], ReceiverBrand.HtmlFormElement,
             ("requestSubmit", CallRequestSubmit, 0),
             ("submit", CallSubmitFormElement, 0),
+            ("reset", CallFormReset, 0),
             ("checkValidity", CallCheckValidity, 0),
             ("reportValidity", CallReportValidity, 0));
         DefineRegisteredMethods(tagInterfacePrototypes["HTMLDialogElement"], ReceiverBrand.HtmlDialogElement,

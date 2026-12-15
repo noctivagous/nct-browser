@@ -1337,7 +1337,14 @@ internal sealed partial class DomBindings
         var key = scope.Id + "|" + kind + "|" + query;
         if (liveCollections.TryGetValue(key, out var cached)) return cached;
         var handle = GCHandle.Alloc(new LiveCollectionTarget(this, scope, kind, query));
-        var obj = JSObjectMake(context, kind == "all" ? allCollectionClass : liveCollectionClass, GCHandle.ToIntPtr(handle));
+        var cls = kind switch
+        {
+            "all" => allCollectionClass,
+            "formControls" => formControlsCollectionClass,
+            "formControlsNamed" => radioNodeListClass,
+            _ => liveCollectionClass,
+        };
+        var obj = JSObjectMake(context, cls, GCHandle.ToIntPtr(handle));
         JSValueProtect(context, obj);
         liveCollections[key] = obj;
         return obj;
@@ -1384,6 +1391,11 @@ internal sealed partial class DomBindings
         // HTMLAllCollection's named getter: document.all exposes its
         // members by id / name as properties of the collection itself.
         if (target.Kind == "all") return NamedCollectionMatch(target, name) is not null;
+        // form.elements (T2b): named properties plus value on the
+        // RadioNodeList kind; everything else answers through the
+        // index/length/item/namedItem shape above.
+        if (target.Kind is "formControls" or "formControlsNamed" && FormControlsNamedNodes(target, name).Count > 0) return true;
+        if (target.Kind == "formControlsNamed" && name == "value") return true;
         return false;
     }
 
@@ -1423,6 +1435,11 @@ internal sealed partial class DomBindings
         }
         if (target.Kind == "all" && NamedCollectionMatch(target, name) is { } named)
             return target.Bindings.WrapNode(named);
+        if (target.Kind is "formControls" or "formControlsNamed")
+        {
+            if (name == "value" && target.Kind == "formControlsNamed") return RadioNodeListValue(ctx, target);
+            return target.Bindings.FormControlsNamed(target, name);
+        }
         return IntPtr.Zero;
     }
 
@@ -1439,11 +1456,96 @@ internal sealed partial class DomBindings
     private IntPtr CollectionNamedItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not LiveCollectionTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        if (target.Kind is "formControls" or "formControlsNamed")
+            return FormControlsNamed(target, ToManagedString(ctx, args[0]));
         var wanted = ToManagedString(ctx, args[0]);
         foreach (var node in target.Current())
             if (node.GetAttribute("id") == wanted || node.GetAttribute("name") == wanted)
                 return WrapNode(node);
         return JSValueMakeNull(ctx);
+    }
+
+    // ---- form.elements (T2b) ------------------------------------------------
+    // The form's listed controls as a live HTMLFormControlsCollection
+    // (the formControls LiveCollectionTarget kind, re-queried on every
+    // access like the tag/class collections). Listed = button,
+    // fieldset, input, object, output, select, textarea; owned = the
+    // nearest ancestor form, or the form= attribute's id target.
+    // A form= owner inside another form belongs to the id target;
+    // a descendant with form= pointing elsewhere is excluded. The
+    // walk is document order, so the collection is too.
+    private static bool IsListedControl(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name &&
+        (name.Equals("button", StringComparison.OrdinalIgnoreCase) || name.Equals("fieldset", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("input", StringComparison.OrdinalIgnoreCase) || name.Equals("object", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("output", StringComparison.OrdinalIgnoreCase) || name.Equals("select", StringComparison.OrdinalIgnoreCase)
+         || name.Equals("textarea", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsFormElement(BrowserDocument.Node node) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } name && name.Equals("form", StringComparison.OrdinalIgnoreCase);
+
+    private static IReadOnlyList<BrowserDocument.Node> FormControlsOf(DomBindings bindings, BrowserDocument.Node form, string? nameFilter = null)
+    {
+        var result = new List<BrowserDocument.Node>();
+        var document = bindings.DocOfNode(form);
+        var formId = form.GetAttribute("id");
+        foreach (var node in document.Descendants(document.DocumentNode))
+        {
+            if (!IsListedControl(node)) continue;
+            if (nameFilter is not null
+                && !string.Equals(nameFilter, node.GetAttribute("id"), StringComparison.Ordinal)
+                && !string.Equals(nameFilter, node.GetAttribute("name"), StringComparison.Ordinal)) continue;
+            var ownerAttr = node.GetAttribute("form");
+            if (!string.IsNullOrEmpty(ownerAttr))
+            {
+                if (string.IsNullOrEmpty(formId) || !string.Equals(ownerAttr, formId, StringComparison.Ordinal)) continue;
+            }
+            else
+            {
+                var owner = node.Parent;
+                while (owner is not null && !IsFormElement(owner)) owner = owner.Parent;
+                if (!ReferenceEquals(owner, form)) continue;
+            }
+            result.Add(node);
+        }
+        return result;
+    }
+
+    // The named getter: id matches win over name matches; multiple
+    // same-name radios share one live RadioNodeList (whose value is
+    // the checked member's); any other multiple match reads the
+    // first, as in browsers. Null when nothing matches.
+    private static IReadOnlyList<BrowserDocument.Node> FormControlsNamedNodes(LiveCollectionTarget target, string name)
+    {
+        var items = target.Current();
+        var byId = items.Where(n => string.Equals(name, n.GetAttribute("id"), StringComparison.Ordinal)).ToArray();
+        if (byId.Length > 0) return byId;
+        return items.Where(n => string.Equals(name, n.GetAttribute("name"), StringComparison.Ordinal)).ToArray();
+    }
+
+    private static bool IsNamedRadio(BrowserDocument.Node node, string name) =>
+        node.Kind == BrowserNodeKind.Element && node.Name is { } tag && tag.Equals("input", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(node.GetAttribute("type") ?? "text", "radio", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(name, node.GetAttribute("name"), StringComparison.Ordinal);
+
+    private IntPtr FormControlsNamed(LiveCollectionTarget target, string name)
+    {
+        var matches = FormControlsNamedNodes(target, name);
+        if (matches.Count == 0) return JSValueMakeNull(context);
+        if (matches.Count > 1 && matches.All(n => IsNamedRadio(n, name)))
+            return MakeLiveCollection(target.Scope, "formControlsNamed", name);
+        return WrapNode(matches[0]);
+    }
+
+    private static IntPtr RadioNodeListValue(IntPtr ctx, LiveCollectionTarget target)
+    {
+        foreach (var node in target.Current())
+        {
+            var on = target.Bindings.controls?.GetControlChecked(target.Bindings.ControlKeyOfNode(node))
+                ?? node.GetAttribute("checked") is not null;
+            if (on) return MakeString(ctx, node.GetAttribute("value") ?? "on");
+        }
+        return MakeString(ctx, "");
     }
 
     // ---- NamedNodeMap + Element.attributes ----------------------------
