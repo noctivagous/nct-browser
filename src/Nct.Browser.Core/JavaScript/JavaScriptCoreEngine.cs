@@ -427,6 +427,20 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         }
     }
 
+    /// <summary>The (host id, value) pairs the owner form's
+    /// submission encodes (T2c): form-associated custom elements
+    /// with a stored value, resolved against the page document by
+    /// the host. Empty outside a bound document.</summary>
+    public IReadOnlyList<(string HostId, string Value)> GetFormAssociatedValues(string formId)
+    {
+        ArgumentNullException.ThrowIfNull(formId);
+        lock (gate)
+        {
+            if (disposed) return [];
+            return dom?.GetFormAssociatedValues(formId) ?? [];
+        }
+    }
+
     /// <summary>Advances the document's script-visible ready state
     /// (A3.1): the view sets "interactive" at its DOMContentLoaded
     /// step and "complete" at its load step, in dispatch order, so

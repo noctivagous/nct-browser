@@ -1922,6 +1922,9 @@ internal sealed partial class DomBindings
         var eventObject = JSObjectMake(ctx, bindings.eventClass, GCHandle.ToIntPtr(handle));
         if (bindings.DispatchEventObject(state, eventObject, honorBubbles: true)) return JSValueMakeUndefined(ctx);
         foreach (var control in FormControlsOf(bindings, target.Node)) ResetControl(bindings, control);
+        // T2c: owner-form reset fires formResetCallback on the
+        // form's associated custom elements.
+        bindings.FireFormReset(target.Node);
         return JSValueMakeUndefined(ctx);
     }
 

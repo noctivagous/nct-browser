@@ -269,6 +269,13 @@ internal sealed partial class DomBindings
         var isClass = IsClassConstructor(ctor);
         JSValueProtect(ctx, ctor);
         var definition = new CustomElementDefinition(key, ctor, observed, isClass);
+        // T2c: `static formAssociated` is read once at define time,
+        // like observedAttributes; a throwing getter fails the
+        // define itself.
+        var formAssociatedProp = GetPropEx(ctx, ctor, "formAssociated", out var formAssociatedEx);
+        if (formAssociatedEx != IntPtr.Zero) { TraceCe($"define REJECTED name='{name}' reason=formAssociated-threw error={DescribeExceptionForTrace(formAssociatedEx)}"); exception = formAssociatedEx; return JSValueMakeUndefined(ctx); }
+        if (formAssociatedProp != IntPtr.Zero && !JSValueIsUndefined(ctx, formAssociatedProp) && !JSValueIsNull(ctx, formAssociatedProp))
+            definition.FormAssociated = JSValueToBoolean(ctx, formAssociatedProp);
         customElementRegistry[key] = definition;
         TraceCe($"define ACCEPTED name='{key}' isClass={definition.IsClass} observed=[{string.Join(",", definition.ObservedAttributes)}]");
         if (whenDefinedWaiters.Remove(key, out var waiters))
@@ -583,6 +590,10 @@ internal sealed partial class DomBindings
             }
             TraceCe($"upgrade SUCCESS node={node.Id} tag='{node.Name}' def='{definition.Name}' connected={IsEffectivelyConnected(node)}");
             customizedElements[node.Id] = definition;
+            // T2c: an upgrade can associate a form-associated host
+            // (parser-inserted into a form before its definition
+            // registered).
+            EvaluateFormAssociation(node);
             // Attributes already present replay as (name, null, value).
             foreach (var attribute in definition.ObservedAttributes)
             {

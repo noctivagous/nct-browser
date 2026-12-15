@@ -1006,6 +1006,13 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr elementClass;
     private IntPtr styleClass;
     private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
+    // T2c brand registry: every live ElementInternals wrapper handle
+    // (the T1 brand discipline, extended: class-prototype receivers
+    // carry non-GCHandle private bits that terminate the process,
+    // so internals callbacks resolve by identity, never by touching
+    // private data on unbranded receivers).
+    private static readonly HashSet<IntPtr> internalsWrapperHandles = new();
+
     // T1 brand registry: every live NctStyle/NctComputedStyle wrapper handle.
     // Class-prototype objects can carry non-GCHandle private bits, and
     // GCHandle.FromIntPtr on such bits terminates the process instead of
@@ -1314,6 +1321,8 @@ internal sealed partial class DomBindings : IDisposable
         public IntPtr Ctor = ctor;
         public string[] ObservedAttributes = observedAttributes;
         public bool IsClass = isClass;
+        // T2c: `static formAssociated`, read once at define time.
+        public bool FormAssociated;
     }
     private readonly Dictionary<string, CustomElementDefinition> customElementRegistry = new(StringComparer.Ordinal);
     private readonly Dictionary<string, CustomElementDefinition> customizedElements = new(StringComparer.Ordinal);

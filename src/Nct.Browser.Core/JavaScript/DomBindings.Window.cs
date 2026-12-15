@@ -110,6 +110,16 @@ internal sealed partial class DomBindings
         if (host.Name == "styleParentRuleGet") return bindings.StyleParentRuleGet(ctx, thisObject, out exception);
         if (host.Name == "styleCssFloatGet") return bindings.StyleCssFloatGet(ctx, thisObject, out exception);
         if (host.Name == "styleCssFloatSet") return bindings.StyleCssFloatSet(ctx, thisObject, args, out exception);
+        if (host.Name == "internalsValidityGet") return bindings.InternalsValidityGet(ctx, thisObject, out exception);
+        if (host.Name == "internalsValidationMessageGet") return bindings.InternalsValidationMessageGet(ctx, thisObject, out exception);
+        if (host.Name == "internalsFormGet") return bindings.InternalsFormGet(ctx, thisObject, out exception);
+        if (host.Name == "internalsWillValidateGet") return bindings.InternalsWillValidateGet(ctx, thisObject, out exception);
+        if (host.Name == "internalsLabelsGet") return bindings.InternalsLabelsGet(ctx, thisObject, out exception);
+        if (host.Name == "internalsShadowRootGet") return bindings.InternalsShadowRootGet(ctx, thisObject, out exception);
+        if (host.Name == "internalsCheckValidity") return bindings.InternalsCheckValidity(ctx, thisObject, args, out exception);
+        if (host.Name == "internalsReportValidity") return bindings.InternalsReportValidity(ctx, thisObject, args, out exception);
+        if (host.Name == "internalsSetValidity") return bindings.InternalsSetValidity(ctx, thisObject, args, out exception);
+        if (host.Name == "internalsSetFormValue") return bindings.InternalsSetFormValue(ctx, thisObject, args, out exception);
         if (host.Name == "domParserParse") return bindings.ParseFromStringCall(ctx, thisObject, args, out exception);
         if (host.Name.StartsWith("media", StringComparison.Ordinal)) return bindings.MediaHostDispatch(ctx, host, thisObject, args);
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
@@ -1572,6 +1582,7 @@ internal sealed partial class DomBindings
         InstallCssStyleSheet();
         InstallStorageInterface();
         InstallCssStyleDeclarationInterface();
+        InstallElementInternalsInterface();
         InstallScreenInterface();
         InstallWindowInterface(eventTargetPrototype);
         InstallMigratedMembers();
@@ -2503,7 +2514,8 @@ internal sealed partial class DomBindings
             ("assignedNodes", CallSlotAssignedNodes, 0),
             ("assignedElements", CallSlotAssignedElements, 0));
         DefineRegisteredMethods(htmlElementPrototype, ReceiverBrand.HtmlElement,
-            ("click", CallClickElement, 0));
+            ("click", CallClickElement, 0),
+            ("attachInternals", CallAttachInternals, 0));
         DefineRegisteredMethods(tagInterfacePrototypes["HTMLFormElement"], ReceiverBrand.HtmlFormElement,
             ("requestSubmit", CallRequestSubmit, 0),
             ("submit", CallSubmitFormElement, 0),

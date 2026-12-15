@@ -1557,10 +1557,18 @@ internal sealed partial class DomBindings
             customizedElements.Remove(mutation.NodeId);
             return;
         }
-        if (mutation.Kind is not ("move" or "detach")) return;
-        if (customizedElements.Count == 0 && customElementRegistry.Count == 0) return;
+        if (mutation.Kind is not ("move" or "detach" or "attribute")) return;
+        if (customizedElements.Count == 0 && customElementRegistry.Count == 0 && internalsByHost.Count == 0) return;
         var node = document.GetById(mutation.NodeId);
         if (node is null) return;
+        // T2c: a form= attribute change re-homes form-associated
+        // custom elements (the element itself and any descendants).
+        if (mutation.Kind == "attribute" && string.Equals(mutation.Attribute, "form", StringComparison.OrdinalIgnoreCase))
+        {
+            ForEachInComposedTree(node, EvaluateFormAssociation);
+            return;
+        }
+        if (mutation.Kind == "attribute") return;
         var oldParent = mutation.OldParentId is null ? null : document.GetById(mutation.OldParentId);
         var wasConnected = oldParent is not null && IsEffectivelyConnected(oldParent);
         var isConnected = IsEffectivelyConnected(node);
@@ -1583,7 +1591,12 @@ internal sealed partial class DomBindings
                 if (!wasCustomized && customizedElements.ContainsKey(n.Id)) upgradedOnEntry.Add(n.Id);
             });
             ForEachInComposedTree(node, n => { if (!upgradedOnEntry.Contains(n.Id)) FireConnected(n); });
+            // T2c: moved subtrees re-home form-associated custom
+            // elements (association fires on change, with null on
+            // disassociation).
+            ForEachInComposedTree(node, EvaluateFormAssociation);
         }
+        else ForEachInComposedTree(node, EvaluateFormAssociation);
     }
 
     private IntPtr InterfaceHasInstance(IntPtr ctx, IntPtr thisObject, IntPtr[] args)

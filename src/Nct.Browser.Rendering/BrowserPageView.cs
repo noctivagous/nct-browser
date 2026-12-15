@@ -6548,6 +6548,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
 
         var pairs = new List<(string Name, string Value, string? FileName, ControlState? FileState)>();
+        // T2c: form-associated custom elements join the dataset
+        // with their stored value under their name attribute.
+        if (context.JsEngine is { } submitEngine && context.Document is { } submitDocument)
+        {
+            foreach (var (hostId, formValue) in submitEngine.GetFormAssociatedValues(form.Id))
+            {
+                var host = submitDocument.GetById(hostId);
+                var hostName = host?.GetAttribute("name");
+                if (host is not null && !string.IsNullOrEmpty(hostName) && host.GetAttribute("disabled") is null)
+                    pairs.Add((hostName, formValue, null, null));
+            }
+        }
         foreach (var (node, state) in FormControls(context, form))
         {
             if (state.Disabled) continue;
