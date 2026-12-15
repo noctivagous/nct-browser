@@ -2181,6 +2181,10 @@ internal sealed partial class DomBindings
         if (target is null) return JSValueMakeUndefined(ctx);
         var name = FromName(propertyName);
         if (name == "getPropertyValue") return target.Bindings.GetComputedGetPropertyValueFn();
+        // T1: computed length reads a number per CSSOM (the pin
+        // guards typeof number); the count is the snapshot's own
+        // cascaded declarations, so it agrees with value reads.
+        if (name == "length") return JSValueMakeNumber(ctx, target.Bindings.animations?.GetComputedPropertyCount(target.Node.Id) ?? 0);
         // The remaining CSSStyleDeclaration method names must not fall
         // through to the computed-value lookup (they read as "" there --
         // the same defect class the inline style object had). A computed

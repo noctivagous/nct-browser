@@ -319,6 +319,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal string? GetAnimatedProperty(string nodeId, string property)
         => current is { } c ? GetAnimatedPropertyFor(c, nodeId, property) : null;
 
+    /// <summary>The cascaded declaration count behind
+    /// IAnimationBridge.GetComputedPropertyCount (same snapshot,
+    /// same fence, so the count and the value reads agree).</summary>
+    internal int? GetComputedPropertyCountFor(PageContext context, string nodeId)
+    {
+        if (!ReferenceEquals(current, context) && context.Layout is null)
+            EnsureFrontierLayout(context);
+        if (context.Styles is not { } styles) return null;
+        return styles.TryGetValue(nodeId, out var style) ? style.Values.Count : null;
+    }
+
     internal string? GetAnimatedPropertyFor(PageContext context, string nodeId, string property)
     {
         if (context.Styles is not { } styles) return null;
@@ -7457,6 +7468,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         public double NowMilliseconds => view.AnimationNow.TotalMilliseconds;
 
         public void RequestFrame(Action callback) => context.FrameCallback = callback;
+
+        public int? GetComputedPropertyCount(string nodeId) => view.GetComputedPropertyCountFor(context, nodeId);
 
         public string? GetComputedProperty(string nodeId, string property)
         {

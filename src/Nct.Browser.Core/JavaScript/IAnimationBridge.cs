@@ -19,6 +19,13 @@ public interface IAnimationBridge
     /// for the element, or null when unknown (script reads "").</summary>
     string? GetComputedProperty(string nodeId, string property);
 
+    /// <summary>The number of cascaded declarations in the
+    /// element's snapshot style (backs computed length, which
+    /// reads a number per CSSOM), or null when unknown (script
+    /// reads 0, the numeric half of the "" absence contract).
+    /// Animation-overlay-only keys are not counted.</summary>
+    int? GetComputedPropertyCount(string nodeId);
+
     /// <summary>Running animations: the element's own when
     /// <paramref name="nodeId"/> names one (plus descendants when
     /// <paramref name="subtree"/> is set), all pages ones when null.
