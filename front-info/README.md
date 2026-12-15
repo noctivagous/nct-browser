@@ -182,16 +182,22 @@ directory); nothing here runs server-side.
   "Site notes contract" below). Written by hand from the
   programme's records, never by the capture scripts.
 
-Both capture scripts load each site three times: the first load is
-the full capture, loads two and three are timing-only. The load
+Both capture scripts load each site once by default
+(`LOAD_ATTEMPTS = 1` in `capture_config.py`): that load is the full
+capture and its timing is the published value. The median-of-3 mode
+is retained -- pass `--load-attempts 3` to either script (or set
+`LOAD_ATTEMPTS = 3`) and loads two and three run timing-only, with
+the median as the published value. The load
 metric is navigation start -> the page's load event, from each
 browser's own instrumentation of that event (Chrome: the page's
 PerformanceNavigationTiming entry; NCT: the engine's navigation
 pipeline load stamp, read from the run's `--log` output -- NCT's
 entry `loadTimeMs` is the whole subprocess wall-clock and is not
-the metric). Each results entry carries `loadMsAttempts` (three
-values, `null` for a failed attempt) and `loadMsMedian` (the median
-of the attempts; `null` when fewer than two attempts succeeded).
+the metric). Each results entry carries `loadMsAttempts` (one value
+per load, `null` for a failed attempt) and `loadMsMedian` (the median
+of the successful attempts; in single-load mode the one attempt's
+value, in multi-load mode `null` when fewer than two attempts
+succeeded).
 - `tiers.json` — retained from the previous (Dec-3) page; the current
   `index.html` no longer reads it.
 - `index.html` — the info page **template** (Swiss design). It is not
@@ -340,7 +346,7 @@ After the screenshot pair, the assembler emits one load line per
 entry, inside the article:
 
 ```html
-  <div class="grid"><p class="load-line">Load &mdash; Chrome 1.84 s &middot; NCT Browser 3.27 s (median of 3)</p></div>
+  <div class="grid"><p class="load-line">Load &mdash; Chrome 1.84 s &middot; NCT Browser 3.27 s</p></div>
 ```
 
 (The assembler emits the em dash and middle dot as literal
@@ -348,8 +354,11 @@ characters; they are written as entities here to keep this file
 plain ASCII.)
 
 - The figures are the run's `loadMsMedian` values (see Files),
-  in seconds with two decimals. An engine whose median is `null`
-  (fewer than two of its three attempts succeeded) contributes no
+  in seconds with two decimals. In the default single-load mode the
+  line carries no suffix; in median-of-3 mode it ends
+  `(median of 3)`. An engine whose median is `null`
+  (its single load did not time, or fewer than two of its three
+  attempts succeeded in median mode) contributes no
   figure; when neither engine has a median, the entry carries no
   load line at all.
 - When NCT's median is `null` and its recorded outcome is a
@@ -357,10 +366,12 @@ plain ASCII.)
   `<div class="grid"><p class="load-line">The page did not finish loading within the allotted time.</p></div>`.
   No number is ever printed for a load that did not complete.
 - The assembler validates every entry's metric before publishing:
-  `loadMsAttempts` present, exactly three values, each `null` or a
+  `loadMsAttempts` present, one or more values, each `null` or a
   positive number; `loadMsMedian` present and equal to the median
-  of the successful attempts (or `null` when fewer than two
-  succeeded). A malformed metric aborts the publish.
+  of the successful attempts (in single-load mode, equal to the one
+  attempt, or `null` when it failed; in multi-load mode, `null`
+  when fewer than two succeeded). A malformed metric aborts the
+  publish.
 
 After the load line, the assembler emits the entry's site-notes
 accordion, inside the article (see "Site notes contract" below):

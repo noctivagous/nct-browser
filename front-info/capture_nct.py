@@ -21,17 +21,21 @@ capture-report.ps1 (a local pipeline tool, not in this repo),
 which invokes --report for a named site when an investigation
 needs per-element computed styles.
 
-Each site is loaded three times: the first load is the full capture;
+Each site is loaded once by default (capture_config.LOAD_ATTEMPTS):
+that single load is the full capture and its timing is the published
+load value. The median-of-3 mode is retained: with --load-attempts 3,
 loads two and three are timing-only runs (navigation + the run's
---log output, no screenshot, no report). The load metric is
+--log output, no screenshot, no report) and the published value is
+the median. The load metric is
 navigation start -> the page's load event on the engine's own
 navigation clock: the engine stamps its PerformanceTiming
 loadEventEnd at the end of the navigation pipeline, and the [nav]
 stage record in the --log output carries that stamp's offset from
 navigation start for the main context (see parse_load_event_ms).
-The three attempt values land in the entry as loadMsAttempts (null
-for a failed attempt) and loadMsMedian (the median of the attempts;
-present only when at least two attempts succeeded). The entry's
+The attempt values land in the entry as loadMsAttempts (null
+for a failed attempt) and loadMsMedian (the median of the successful
+attempts; in single-load mode the one attempt's value, in multi-load
+mode present only when at least two attempts succeeded). The entry's
 loadTimeMs stays what it always was -- the wall-clock of the whole
 capture subprocess -- and is NOT the metric.
 
@@ -261,11 +265,17 @@ def plain_result_line(entry, timeout):
     if entry.get('ok'):
         line = f'  {slug}: captured OK'
         median = entry.get('loadMsMedian')
+        n_attempts = len(entry.get('loadMsAttempts') or [])
         if median is not None:
-            line += f' (load median {median} ms over 3 loads)'
-        else:
+            if n_attempts > 1:
+                line += f' (load median {median} ms over {n_attempts} loads)'
+            else:
+                line += f' (load {median} ms, single load)'
+        elif n_attempts > 1:
             line += (' (load time not measured: fewer than 2 of '
-                     '3 loads timed)')
+                     f'{n_attempts} loads timed)')
+        else:
+            line += ' (load time not measured: the load did not time)'
         return line
     err = entry.get('error') or ''
     code = entry.get('exitCode')
@@ -281,11 +291,13 @@ def plain_result_line(entry, timeout):
     return f'  {slug}: FAILED -- {cause}'
 
 
-def median_ms(values):
+def median_ms(values, min_successes=2):
     """Median of the successful (non-None) attempt values; None
-    when fewer than two attempts succeeded."""
+    when fewer than min_successes attempts succeeded. Multi-load
+    mode keeps the default of two; single-load mode passes 1, so
+    the one attempt's value is itself the published figure."""
     vals = sorted(v for v in values if v is not None)
-    if len(vals) < 2:
+    if len(vals) < min_successes:
         return None
     n = len(vals)
     mid = n // 2
@@ -319,6 +331,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='NCT headless capture')
     ap.add_argument('--exe', default=DEFAULT_EXE)
     ap.add_argument('--timeout', type=int, default=150)
+    ap.add_argument('--load-attempts', type=int,
+                    default=capture_config.LOAD_ATTEMPTS,
+                    help='loads per site for the load metric: 1 (the '
+                         'default) publishes the capture load itself; '
+                         '3 restores the median-of-3 mode, with loads '
+                         'two and three timing-only')
     ap.add_argument('--compare-layout', action='store_true',
                     help='also emit --layout/--chrome-layout/--layout-compare')
     ap.add_argument('--chrome-path',
@@ -334,6 +352,8 @@ def main(argv=None):
                     help='region the NCT exe captures (default: the '
                          'shared capture_config value)')
     args = ap.parse_args(argv)
+    if args.load_attempts < 1:
+        ap.error('--load-attempts must be at least 1')
 
     # Front-info runs capture in the configured mode only: a
     # different effective mode would silently break the comparison
@@ -465,14 +485,15 @@ def main(argv=None):
                               f'per-site load budget is '
                               f'{LOAD_BUDGET_SEC}s')
             entry['failedRequests'] = []
-        # Loads two and three are timing-only (see module docstring).
-        # They share the site's one load budget with the first load:
+        # With --load-attempts > 1, the extra loads are timing-only
+        # (see module docstring). They share the site's one load
+        # budget with the first load:
         # an attempt starts only while budget remains, and its own
         # timeout is whatever budget is left (never more than the
         # per-attempt --timeout). An attempt the budget leaves no
         # room for lands as None, the value a failed attempt records.
         attempts = [attempt1]
-        for n in (2, 3):
+        for n in range(2, args.load_attempts + 1):
             remaining = LOAD_BUDGET_SEC - (time.time() - t0)
             if remaining <= 0:
                 attempts.append(None)
@@ -482,7 +503,8 @@ def main(argv=None):
                 os.path.join(HERE, f'nct-log-{slug}-a{n}.txt'),
                 entry.get('finalUrl')))
         entry['loadMsAttempts'] = attempts
-        entry['loadMsMedian'] = median_ms(attempts)
+        entry['loadMsMedian'] = median_ms(
+            attempts, min_successes=1 if args.load_attempts == 1 else 2)
         entry['shot'] = f'nct-shot-{slug}.webp' if os.path.exists(shot) else None
         if entry['shot'] and args.screenshot_mode == 'viewport':
             assert_shot_size(shot, (capture_config.CAPTURE_WIDTH,

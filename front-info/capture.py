@@ -10,13 +10,17 @@ Reads sites.json, launches headless Chrome with remote debugging, visits
 each site, and writes shot-<slug>.webp plus results.json (incrementally,
 so interrupted runs resume). Results + tiers.json feed index.html.
 
-Each site is loaded three times: the first load is the full capture
-(screenshot + stats); loads two and three are timing-only. The load
-metric is navigation start -> the page's load event, read from the
-page's own PerformanceNavigationTiming entry. The three attempt values
-land in the entry as loadMsAttempts (null for a failed attempt) and
-loadMsMedian (the median of the attempts; present only when at least
-two attempts succeeded).
+Each site is loaded once by default (capture_config.LOAD_ATTEMPTS):
+that single load is the full capture (screenshot + stats) and its
+timing is the published load value. The median-of-3 mode is retained:
+with --load-attempts 3, loads two and three are timing-only and the
+published value is the median. The load metric is navigation start
+-> the page's load event, read from the page's own
+PerformanceNavigationTiming entry. The attempt values land in the
+entry as loadMsAttempts (null for a failed attempt) and loadMsMedian
+(the median of the successful attempts; in single-load mode the one
+attempt's value, in multi-load mode present only when at least two
+attempts succeeded).
 """
 import argparse
 import base64
@@ -157,11 +161,17 @@ def plain_result_line(entry, timeout):
     if entry.get('ok'):
         line = f'  {slug}: captured OK'
         median = entry.get('loadMsMedian')
+        n_attempts = len(entry.get('loadMsAttempts') or [])
         if median is not None:
-            line += f' (load median {median} ms over 3 loads)'
-        else:
+            if n_attempts > 1:
+                line += f' (load median {median} ms over {n_attempts} loads)'
+            else:
+                line += f' (load {median} ms, single load)'
+        elif n_attempts > 1:
             line += (' (load time not measured: fewer than 2 of '
-                     '3 loads timed)')
+                     f'{n_attempts} loads timed)')
+        else:
+            line += ' (load time not measured: the load did not time)'
         if entry.get('load_timeout'):
             line += (f'; the page did not finish loading within '
                      f'{timeout}s, screenshot taken anyway')
@@ -178,11 +188,13 @@ def plain_result_line(entry, timeout):
     return f'  {slug}: FAILED -- {cause}'
 
 
-def median_ms(values):
+def median_ms(values, min_successes=2):
     """Median of the successful (non-None) attempt values; None
-    when fewer than two attempts succeeded."""
+    when fewer than min_successes attempts succeeded. Multi-load
+    mode keeps the default of two; single-load mode passes 1, so
+    the one attempt's value is itself the published figure."""
     vals = sorted(v for v in values if v is not None)
-    if len(vals) < 2:
+    if len(vals) < min_successes:
         return None
     n = len(vals)
     mid = n // 2
@@ -355,12 +367,20 @@ def main(argv=None):
     ap.add_argument('--only', default=None)
     ap.add_argument('--redo', action='store_true')
     ap.add_argument('--timeout', type=int, default=45)
+    ap.add_argument('--load-attempts', type=int,
+                    default=capture_config.LOAD_ATTEMPTS,
+                    help='loads per site for the load metric: 1 (the '
+                         'default) publishes the capture load itself; '
+                         '3 restores the median-of-3 mode, with loads '
+                         'two and three timing-only')
     ap.add_argument('--screenshot-mode',
                     default=capture_config.SCREENSHOT_MODE,
                     choices=('viewport', 'full-document'),
                     help='region to capture (default: the shared '
                          'capture_config value)')
     args = ap.parse_args(argv)
+    if args.load_attempts < 1:
+        ap.error('--load-attempts must be at least 1')
 
     all_sites = load_json(os.path.join(HERE, 'sites.json'), [])
     sites = list(all_sites)
@@ -417,16 +437,21 @@ def main(argv=None):
                 args.port, site, args.timeout,
                 capture_config.CAPTURE_WIDTH,
                 capture_config.CAPTURE_HEIGHT, args.screenshot_mode)
-            # Loads two and three are timing-only: the metric is
-            # the median of the three attempts (see module docstring).
+            # With --load-attempts > 1, the extra loads are
+            # timing-only and the metric is the median of the
+            # attempts; with the default 1, the capture load above
+            # is the only load and its value stands (see module
+            # docstring).
             attempts = [attempt]
-            for _ in range(2):
+            for _ in range(args.load_attempts - 1):
                 attempts.append(timing_one(
                     args.port, site, args.timeout,
                     capture_config.CAPTURE_WIDTH,
                     capture_config.CAPTURE_HEIGHT))
             entry['loadMsAttempts'] = attempts
-            entry['loadMsMedian'] = median_ms(attempts)
+            entry['loadMsMedian'] = median_ms(
+                attempts,
+                min_successes=1 if args.load_attempts == 1 else 2)
             entry['capturedAt'] = time.strftime('%Y-%m-%dT%H:%M:%S%z')
             if png:
                 shot_path = os.path.join(HERE, f'shot-{slug}.webp')

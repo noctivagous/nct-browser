@@ -15,3 +15,12 @@ produced and what the NCT capture produces with
 CAPTURE_WIDTH = 1280
 CAPTURE_HEIGHT = 800
 SCREENSHOT_MODE = "viewport"
+
+# Loads per site per engine for the load-time metric. The default
+# is now ONE load: the single full capture is also the timed load,
+# and its value is published as-is. The median-of-3 capability is
+# retained: set this to 3 (or pass --load-attempts 3 to either
+# capture script) and loads two and three run timing-only, with
+# loadMsMedian again the median of the attempts (published only
+# when at least two attempts succeeded).
+LOAD_ATTEMPTS = 1
