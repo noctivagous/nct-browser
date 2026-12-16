@@ -78,8 +78,8 @@ public static class FragmentPainter
     /// <param name="svgRoots">Optional inline-svg lookup by source node id; a box
     /// fragment whose node is an &lt;svg&gt; element gets its subtree painted into
     /// its content box by SvgPainter (needs the owning document for use-by-id).</param>
-    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null, IReadOnlyDictionary<int, SKPicture>? svgPictures = null, IReadOnlyDictionary<int, ComputedStyle>? textDecorations = null, IReadOnlySet<int>? paintMembers = null, bool retainUnderlay = false)
-        => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages, svgPictures, textDecorations, paintMembers, retainUnderlay);
+    public static void Paint(SKCanvas canvas, LayoutResult layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily = null, Func<string, SKImage?>? images = null, SKColor? background = null, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots = null, BrowserDocument? document = null, Func<string, ControlPaintInfo?>? controls = null, PopupPaintInfo? popup = null, Func<Fragment, Rect?>? selectionRect = null, Func<Fragment, IReadOnlyList<(Rect Rect, bool Active)>?>? findRects = null, SKRect? cullRect = null, IReadOnlySet<string>? shadowNodes = null, IReadOnlyDictionary<string, SKMatrix>? composedTransforms = null, IReadOnlyDictionary<string, Rect>? legendGaps = null, FragmentBandIndex? bandIndex = null, CssVisualEffects.Plan? effectsPlan = null, Func<string, SKImage?>? backgroundImages = null, IReadOnlyDictionary<int, SKPicture>? svgPictures = null, IReadOnlyDictionary<int, ComputedStyle>? textDecorations = null, IReadOnlySet<int>? paintMembers = null, bool retainUnderlay = false)
+        => PaintCore(canvas, layout.Fragments, layout, styles, fontFamily, images, background, svgRoots, document, controls, popup, selectionRect, findRects, cullRect, shadowNodes, composedTransforms, legendGaps, bandIndex, effectsPlan, backgroundImages, svgPictures, textDecorations, paintMembers, retainUnderlay);
 
     internal static bool PaintProvisional(SKCanvas canvas, PageContext context, PageContext.ProvisionalState prefix,
         Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots,
@@ -91,12 +91,12 @@ public static class FragmentPainter
             || context.ImageRevision != prefix.ImageRevision || context.FrameRevision != prefix.FrameRevision
             || context.AnimationRevision != prefix.AnimationRevision || CssVisualEffects.UsesEffects(prefix.Styles)
             || !OverflowClip.OnlyEmptyRules(document, prefix.Boxes, prefix.Styles)) return false;
-        PaintCore(canvas, prefix.Fragments, null, prefix.Styles, null, images, background, svgRoots, document, controls, null, null,
+        PaintCore(canvas, prefix.Fragments, null, prefix.Styles, null, images, background, svgRoots, document, controls, null, null, null,
             cullRect, shadowNodes, null, null, null, null, backgroundImages, null, null);
         return true;
     }
 
-    private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages, IReadOnlyDictionary<int, SKPicture>? svgPictures, IReadOnlyDictionary<int, ComputedStyle>? textDecorations, IReadOnlySet<int>? paintMembers = null, bool retainUnderlay = false)
+    private static void PaintCore(SKCanvas canvas, IReadOnlyList<Fragment> fragments, LayoutResult? layout, IReadOnlyDictionary<string, ComputedStyle> styles, string? fontFamily, Func<string, SKImage?>? images, SKColor? background, IReadOnlyDictionary<string, BrowserDocument.Node>? svgRoots, BrowserDocument? document, Func<string, ControlPaintInfo?>? controls, PopupPaintInfo? popup, Func<Fragment, Rect?>? selectionRect, Func<Fragment, IReadOnlyList<(Rect Rect, bool Active)>?>? findRects, SKRect? cullRect, IReadOnlySet<string>? shadowNodes, IReadOnlyDictionary<string, SKMatrix>? composedTransforms, IReadOnlyDictionary<string, Rect>? legendGaps, FragmentBandIndex? bandIndex, CssVisualEffects.Plan? effectsPlan, Func<string, SKImage?>? backgroundImages, IReadOnlyDictionary<int, SKPicture>? svgPictures, IReadOnlyDictionary<int, ComputedStyle>? textDecorations, IReadOnlySet<int>? paintMembers = null, bool retainUnderlay = false)
     {
         // The direct path clears the whole canvas with the page
         // background. Retained layer surfaces reset to transparent
@@ -436,6 +436,22 @@ public static class FragmentPainter
                 {
                     using var selPaint = new SKPaint { Color = new SKColor(172, 206, 247), Style = SKPaintStyle.Fill };
                     canvas.DrawRect(new SKRect((float)selRect.X, (float)selRect.Y, (float)(selRect.X + selRect.Width), (float)(selRect.Y + selRect.Height)), selPaint);
+                }
+                // Find-in-page highlights for this run, over the
+                // selection: every match translucent yellow, the
+                // active match orange. Geometry is the view's,
+                // computed from this same layout snapshot.
+                if (findRects?.Invoke(fragment) is { } found)
+                {
+                    foreach (var (box, active) in found)
+                    {
+                        using var findPaint = new SKPaint
+                        {
+                            Color = active ? new SKColor(255, 152, 0, 210) : new SKColor(255, 235, 59, 150),
+                            Style = SKPaintStyle.Fill,
+                        };
+                        canvas.DrawRect(new SKRect((float)box.X, (float)box.Y, (float)(box.X + box.Width), (float)(box.Y + box.Height)), findPaint);
+                    }
                 }
                 // Paint per fallback segment from the SAME shaped result
                 // the measurer used: glyph IDs, glyph origins (advances

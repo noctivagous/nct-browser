@@ -7,10 +7,32 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
     int Height, string? Layout, string? ChromeLayout, string? LayoutCompare, string? ChromePath, double LayoutTolerance,
     string SettleMode, int SettleTimeoutSeconds, string? SettleMarker, string? UserAgent,
     string? NctDumpInput, string? ChromeDumpInput, int LayoutMaxElements,
-    ScreenshotMode ScreenshotMode = ScreenshotMode.FullDocument)
+    ScreenshotMode ScreenshotMode = ScreenshotMode.FullDocument,
+    string Shell = "light")
 {
     internal static LaunchOptions Current { get; set; } = new(null, false, null, null, null, null, null, null, null, 1024, false,
         768, null, null, null, null, 1.0, "load", 30, null, null, null, null, 0);
+
+    /// <summary>Second-shell selection (A7 seam): --shell light|skin,
+    /// default light; the NCT_SHELL env var carries the same values
+    /// and the explicit option wins. Invalid values throw, like
+    /// every other launch-option validation.</summary>
+    internal static string ResolveShell(string? shellOption, string? shellEnv)
+    {
+        if (shellOption is not null)
+        {
+            var normalized = shellOption.ToLowerInvariant();
+            if (normalized is not ("light" or "skin")) throw new ArgumentException("--shell must be light or skin.");
+            return normalized;
+        }
+        if (!string.IsNullOrEmpty(shellEnv))
+        {
+            var normalized = shellEnv!.ToLowerInvariant();
+            if (normalized is not ("light" or "skin")) throw new ArgumentException("NCT_SHELL must be light or skin.");
+            return normalized;
+        }
+        return "light";
+    }
     internal const string Usage = "Usage: Nct.Browser.App [--url <http(s) URL> | --file <path> | <URL or path>] [--headless OUTPUT... [--width <pixels>] [--height <pixels>]]\n" +
         "OUTPUT: --screenshot <png|jpg|webp> --skp <file> --pdf <file> --report <json> --dom <file> --diagnostics <file> --log <file>\n" +
         "       --layout <json> (this browser's layout boxes, ALE snapshot format) --chrome-layout <json> (headless Chrome's, same format)\n" +
@@ -18,6 +40,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         "       [--chrome-path <chrome.exe>] [--layout-tolerance <px>] [--layout-max-elements <n; 0 = no cap>]\n" +
         "       [--settle <load|stable|marker|state>] [--settle-timeout <seconds>] [--settle-marker <js expression | css:<selector>>]\n" +
         "       [--user-agent <string>] (pin BOTH engines to this user agent, for served-state parity)\n" +
+        "       [--shell <light|skin>] (which shell hosts the browser; default light; NCT_SHELL env, same values; option wins)\n" +
         "       [--screenshot-mode <viewport|full-document>] (which region --screenshot captures; default full-document)\n" +
         "       --layout-compare <json> --nct-dump <json> --chrome-dump <json> (offline: compare two existing dumps, no page load)\n" +
         "       Nct.Browser.App --help";
@@ -32,6 +55,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         bool screenshotModeSpecified = false;
         int settleTimeoutSeconds = 30, layoutMaxElements = 0;
         bool headless = false, help = false, widthSpecified = false, sourceIsFile = false;
+        string? shell = null;
         int width = 1024, height = 768;
         double layoutTolerance = 1.0;
         for (int i = 0; i < args.Length; i++)
@@ -84,6 +108,10 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
                     screenshotModeSpecified = true;
                     screenshotMode = PageScreenshot.ParseMode(Value("--screenshot-mode"));
                     break;
+                case "--shell":
+                    if (shell is not null) throw new ArgumentException("--shell may be specified only once.");
+                    shell = Value("--shell");
+                    break;
                 case "--layout-max-elements":
                     if (!int.TryParse(Value("--layout-max-elements"), out layoutMaxElements) || layoutMaxElements < 0)
                         throw new ArgumentException("--layout-max-elements must be a non-negative integer (0 = no cap).");
@@ -125,6 +153,6 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         return new(uri, headless, screenshot, picture, pdf, report, dom, diagnostics, log, width, help,
             height, layout, chromeLayout, layoutCompare, chromePath, layoutTolerance,
             settleMode, settleTimeoutSeconds, settleMarker, userAgent, nctDumpInput, chromeDumpInput, layoutMaxElements,
-            screenshotMode);
+            screenshotMode, ResolveShell(shell, Environment.GetEnvironmentVariable("NCT_SHELL")));
     }
 }

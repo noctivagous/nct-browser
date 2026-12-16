@@ -45,6 +45,7 @@ internal sealed class Compositor : IDisposable
         public SKRect? PaintedCull;
         public long PaintedCanvasEpoch;
         public int PaintedImageRevision = -1;
+        public int PaintedFindRevision = -1;
     }
 
     private readonly Dictionary<string, Layer> layers = new(StringComparer.Ordinal);
@@ -105,6 +106,7 @@ internal sealed class Compositor : IDisposable
         Func<string, ControlPaintInfo?>? controls,
         PopupPaintInfo? popup,
         Func<Fragment, Rect?>? selectionRect,
+        Func<Fragment, IReadOnlyList<(Rect Rect, bool Active)>?>? findRects,
         IReadOnlySet<string>? shadowNodes,
         IReadOnlyDictionary<string, SKMatrix>? composedTransforms,
         IReadOnlyDictionary<string, Rect>? legendGaps,
@@ -116,7 +118,8 @@ internal sealed class Compositor : IDisposable
         SKCanvas target,
         SKRect? visibleRect,
         long canvasEpoch = 0,
-        int imageRevision = 0)
+        int imageRevision = 0,
+        int findRevision = 0)
     {
         LastRepaintedLayers = 0;
         LastRepaintedFragments = 0;
@@ -207,7 +210,7 @@ internal sealed class Compositor : IDisposable
             // direct paint and gaps keep showing earlier output.
             FragmentPainter.Paint(canvas, layout, styles, fontFamily, images,
                 null, svgRoots, document, controls, popup,
-                selectionRect, liveCull, shadowNodes, composedTransforms, legendGaps,
+                selectionRect, findRects, liveCull, shadowNodes, composedTransforms, legendGaps,
                 bandIndex, effectsPlan ?? LivePlan(),
                 backgroundImages, paintMembers: live.MemberIndices, retainUnderlay: true);
         }
@@ -223,8 +226,8 @@ internal sealed class Compositor : IDisposable
                 retained.FirstIndex = layer.FirstIndex;
             }
             RepaintLayer(retained, layer, document, layout, styles, fontFamily, images, background, svgRoots,
-                controls, popup, selectionRect, shadowNodes, composedTransforms, legendGaps,
-                bandIndex, effectsPlan, backgroundImages, useGpu, visibleRect, LivePlan, canvasEpoch, imageRevision);
+                controls, popup, selectionRect, findRects, shadowNodes, composedTransforms, legendGaps,
+                bandIndex, effectsPlan, backgroundImages, useGpu, visibleRect, LivePlan, canvasEpoch, imageRevision, findRevision);
         }
         Present(target, ordered, span, background, LivePaintLayer);
         LayerCount = layers.Count;
@@ -400,6 +403,7 @@ internal sealed class Compositor : IDisposable
         Func<string, ControlPaintInfo?>? controls,
         PopupPaintInfo? popup,
         Func<Fragment, Rect?>? selectionRect,
+        Func<Fragment, IReadOnlyList<(Rect Rect, bool Active)>?>? findRects,
         IReadOnlySet<string>? shadowNodes,
         IReadOnlyDictionary<string, SKMatrix>? composedTransforms,
         IReadOnlyDictionary<string, Rect>? legendGaps,
@@ -410,7 +414,8 @@ internal sealed class Compositor : IDisposable
         SKRect? visibleRect,
         Func<CssVisualEffects.Plan?> livePlan,
         long canvasEpoch,
-        int imageRevision)
+        int imageRevision,
+        int findRevision)
     {
         var bounds = fresh.TransformedBounds;
         var layerBackground = fresh.PaintsBackground ? background : null;
@@ -470,6 +475,7 @@ internal sealed class Compositor : IDisposable
         var contentChanged = !retained.Painted
             || (fresh.HasCanvas && retained.PaintedCanvasEpoch != canvasEpoch)
             || retained.PaintedImageRevision != imageRevision
+            || retained.PaintedFindRevision != findRevision
             || !SignaturesEqual(retained, fresh)
             || retained.PaintedBackground != layerBackground
             || retained.PaintedCull != cull
@@ -528,7 +534,7 @@ internal sealed class Compositor : IDisposable
             // stripped here to avoid blending it twice.
             FragmentPainter.Paint(canvas, layout, styles, fontFamily, images,
                 layerBackground, svgRoots, document, controls, popup,
-                selectionRect, cull, shadowNodes, composedTransforms, legendGaps,
+                selectionRect, findRects, cull, shadowNodes, composedTransforms, legendGaps,
                 bandIndex, paintPlan,
                 backgroundImages, paintMembers: fresh.MemberIndices);
         }
@@ -544,6 +550,7 @@ internal sealed class Compositor : IDisposable
         retained.PaintedCull = cull;
         retained.PaintedCanvasEpoch = canvasEpoch;
         retained.PaintedImageRevision = imageRevision;
+        retained.PaintedFindRevision = findRevision;
         retained.Painted = true;
         LastRepaintedLayers++;
         LastRepaintedFragments += fresh.Fragments.Count;

@@ -119,14 +119,37 @@ public sealed class WebStorage
     }
 
     public void Clear(string origin, object? source = null)
+        => ClearOrigin(origin, source);
+
+    /// <summary>Clears an origin and reports whether the backing file was updated.</summary>
+    public bool ClearOrigin(string origin, object? source = null)
     {
         bool existed;
+        bool persisted;
         lock (gate)
         {
             existed = areas.Remove(origin);
-            if (existed) Save();
+            // Write even when the in-memory area is absent: an earlier failed
+            // write may have left the old area in the backing file.
+            persisted = Save();
         }
         if (existed) Mutated?.Invoke(new(origin, null, null, null, source));
+        return persisted;
+    }
+
+    /// <summary>Clears every origin and notifies other documents of each cleared area.</summary>
+    public bool ClearAll(object? source = null)
+    {
+        string[] origins;
+        bool persisted;
+        lock (gate)
+        {
+            origins = areas.Keys.ToArray();
+            areas.Clear();
+            persisted = Save();
+        }
+        foreach (var origin in origins) Mutated?.Invoke(new(origin, null, null, null, source));
+        return persisted;
     }
 
     public int Count(string origin)
@@ -148,11 +171,13 @@ public sealed class WebStorage
     /// atomically replace the file. Called with the gate held, after
     /// a mutation. Failures are logged, never thrown — the in-memory
     /// store remains authoritative for the session.</summary>
-    private void Save()
+    private bool Save()
     {
-        if (filePath is null) return;
+        if (filePath is null) return true;
         try
         {
+            var directory = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
             var data = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
             foreach (var (origin, area) in areas)
             {
@@ -163,7 +188,8 @@ public sealed class WebStorage
             var temp = filePath + ".tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(data));
             File.Move(temp, filePath, overwrite: true);
+            return true;
         }
-        catch (Exception ex) { BrowserDebugLog.Log("storage", $"storage write failed: {ex.Message}"); }
+        catch (Exception ex) { BrowserDebugLog.Log("storage", $"storage write failed: {ex.Message}"); return false; }
     }
 }
