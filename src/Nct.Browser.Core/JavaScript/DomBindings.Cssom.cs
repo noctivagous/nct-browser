@@ -17,25 +17,29 @@ internal sealed partial class DomBindings
     private static CssomSheetState? CssomSheetOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as CssomSheetHolder)?.State;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return (GCHandle.FromIntPtr(priv).Target as CssomSheetHolder)?.State;
     }
 
     private static CssomRuleHolder? CssomRuleHolderOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as CssomRuleHolder;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as CssomRuleHolder;
     }
 
     private static CssomRuleListHolder? CssomRuleListHolderOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as CssomRuleListHolder;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as CssomRuleListHolder;
     }
 
     private static CssomMediaListHolder? CssomMediaListHolderOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as CssomMediaListHolder;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as CssomMediaListHolder;
     }
 
     // The structural rule-list parse behind replace()/replaceSync (ED 6.1.2

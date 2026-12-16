@@ -1381,7 +1381,8 @@ internal sealed partial class DomBindings
     private static LiveCollectionTarget? LiveTargetOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as LiveCollectionTarget;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as LiveCollectionTarget;
     }
 
     private static IntPtr CallGetElementsByTagName(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -1604,7 +1605,8 @@ internal sealed partial class DomBindings
     private static NamedNodeMapTarget? NamedNodeMapTargetOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as NamedNodeMapTarget;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as NamedNodeMapTarget;
     }
 
     private static IntPtr GetAttributes(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

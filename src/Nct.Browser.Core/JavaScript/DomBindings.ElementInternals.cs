@@ -51,7 +51,8 @@ internal sealed partial class DomBindings
     private static ElementInternalsState? InternalsTargetOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as ElementInternalsState;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as ElementInternalsState;
     }
 
     private void InstallElementInternalsInterface()

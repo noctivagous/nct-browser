@@ -1933,7 +1933,8 @@ internal sealed partial class DomBindings
     private static ClassListTarget? ClassListTargetOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : (ClassListTarget)GCHandle.FromIntPtr(priv).Target!;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return (ClassListTarget)GCHandle.FromIntPtr(priv).Target!;
     }
 
     private static IntPtr GetClassList(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)

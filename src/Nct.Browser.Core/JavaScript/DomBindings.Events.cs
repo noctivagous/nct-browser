@@ -263,19 +263,22 @@ internal sealed partial class DomBindings
     private static AttrState? AttrStateOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as AttrHolder)?.State;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return (GCHandle.FromIntPtr(priv).Target as AttrHolder)?.State;
     }
 
     private static MqlState? MqlOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as MqlHolder)?.State;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return (GCHandle.FromIntPtr(priv).Target as MqlHolder)?.State;
     }
 
     private static EventState? EventStateOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : (EventState)GCHandle.FromIntPtr(priv).Target!;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return (EventState)GCHandle.FromIntPtr(priv).Target!;
     }
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] EventValues() =>

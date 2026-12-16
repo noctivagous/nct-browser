@@ -152,7 +152,8 @@ internal sealed partial class DomBindings
         {
             if (!JSValueIsObject(ctx, obj)) return null;
             var priv = JSObjectGetPrivate(obj);
-            return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as IdbTarget;
+            if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+            return GCHandle.FromIntPtr(priv).Target as IdbTarget;
         }
         catch (InvalidCastException) { return null; }
     }

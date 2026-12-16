@@ -4856,7 +4856,8 @@ internal sealed partial class DomBindings
     private static SvgAnimatedStringState? SvgAnimatedStringStateOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : (GCHandle.FromIntPtr(priv).Target as SvgAnimatedStringHolder)?.State;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return (GCHandle.FromIntPtr(priv).Target as SvgAnimatedStringHolder)?.State;
     }
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] SvgAnimatedStringValues() =>
@@ -5152,7 +5153,8 @@ internal sealed partial class DomBindings
     private static NodeListTarget? NodeListTargetOf(IntPtr obj)
     {
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as NodeListTarget;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as NodeListTarget;
     }
 
     private IntPtr CreateNodeListClass()

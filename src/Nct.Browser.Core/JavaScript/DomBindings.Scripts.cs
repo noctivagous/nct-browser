@@ -1711,7 +1711,7 @@ internal sealed partial class DomBindings
         {
             var priv = JSObjectGetPrivate(obj);
             object? waState = null;
-            try { waState = priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target; }
+            try { waState = priv == IntPtr.Zero || !IsLivePrivateData(obj, priv) ? null : GCHandle.FromIntPtr(priv).Target; }
             catch (InvalidCastException) { }
             return JSValueMakeBoolean(ctx, waState switch
             {

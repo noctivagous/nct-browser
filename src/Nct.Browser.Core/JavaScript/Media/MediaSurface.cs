@@ -193,8 +193,13 @@ internal sealed partial class DomBindings
 
     private static IMediaObjectState? MediaStateOf(IntPtr obj)
     {
+        // B9a: a peer-less prototype receiver (e.g. Attr.prototype)
+        // carries an unowned non-zero private slot; dereferencing it
+        // as a handle kills the process. Validate the allocation
+        // record first (T2 SafeTargetOf discipline).
         var priv = JSObjectGetPrivate(obj);
-        return priv == IntPtr.Zero ? null : GCHandle.FromIntPtr(priv).Target as IMediaObjectState;
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as IMediaObjectState;
     }
 
     // ---- installation ----------------------------------------------------
