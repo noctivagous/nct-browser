@@ -18,6 +18,22 @@
          headless Chrome by the chrome-layout / layout-compare
          flags so both browsers report layout in the same format. -->
     <EmbeddedResource Include="LayoutCapture.js" LogicalName="Nct.Browser.App.LayoutCapture.js" />
+    <EmbeddedResource Include="Shell\iana-tlds.txt" LogicalName="Nct.Browser.App.iana-tlds.txt" />
+    <!-- Bundled house typefaces: official SIL OFL variable distributions
+         from the google/fonts repository. MAUI controls resolve
+         them by alias (MauiProgram.ConfigureFonts, skin shell only);
+         Skia-drawn text loads them as embedded resources
+         (Shell/NctFonts.cs), because SKTypeface.FromFamilyName only
+         sees installed machine fonts. Loaded only under the skin
+         host; the default shell never initializes them. -->
+    <MauiFont Include="Resources\Fonts\SpaceGrotesk-Variable.ttf" Alias="SpaceGrotesk" />
+    <MauiFont Include="Resources\Fonts\Inter-Variable.ttf" Alias="Inter" />
+    <MauiFont Include="Resources\Fonts\JetBrainsMono-Variable.ttf" Alias="JetBrainsMono" />
+    <MauiFont Include="Resources\Fonts\JetBrainsMono-Italic-Variable.ttf" Alias="JetBrainsMonoItalic" />
+    <EmbeddedResource Include="Resources\Fonts\SpaceGrotesk-Variable.ttf" LogicalName="Nct.Browser.App.Fonts.SpaceGrotesk.ttf" />
+    <EmbeddedResource Include="Resources\Fonts\Inter-Variable.ttf" LogicalName="Nct.Browser.App.Fonts.Inter.ttf" />
+    <EmbeddedResource Include="Resources\Fonts\JetBrainsMono-Variable.ttf" LogicalName="Nct.Browser.App.Fonts.JetBrainsMono.ttf" />
+    <EmbeddedResource Include="Resources\Fonts\JetBrainsMono-Italic-Variable.ttf" LogicalName="Nct.Browser.App.Fonts.JetBrainsMonoItalic.ttf" />
     <None Remove="LayoutCapture.js" />
     <Content Remove="LayoutCapture.js" />
   </ItemGroup>

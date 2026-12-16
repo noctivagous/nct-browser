@@ -1,0 +1,172 @@
+﻿<?xml version="1.0" encoding="utf-8" ?>
+<!-- NCT house tokens as a MAUI ResourceDictionary. Light values are the
+     artifact's inverted analogue of the ladder; dark values are the house
+     style itself (nct-desktop.css), with background/surface layers lifted
+     one step so controls stand apart from the surfaces around them.
+     The app menu bar keeps its darkest gradient in both orientations.
+     Font faces are the bundled house typefaces (Resources/Fonts, MAUI
+     aliases); a fallback stack remains for genuinely missing glyphs
+     only (Segoe UI Symbol, referenced by code). -->
+<ResourceDictionary xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml">
+    <!-- Family names (bundled faces; MAUI font aliases). -->
+    <x:String x:Key="NctFontDisplay">SpaceGrotesk</x:String>
+    <x:String x:Key="NctFontUi">Inter</x:String>
+    <x:String x:Key="NctFontMono">JetBrainsMono</x:String>
+
+    <!-- Light ladder. -->
+    <Color x:Key="NctBgLight">#D9D9D9</Color>
+    <Color x:Key="NctChromeLight">#ECECEC</Color>
+    <Color x:Key="NctChrome2Light">#DCDCDC</Color>
+    <Color x:Key="NctInkLight">#1C1C1C</Color>
+    <Color x:Key="NctMutedLight">#5F5F5F</Color>
+    <Color x:Key="NctLineLight">#8F8F8F</Color>
+    <Color x:Key="NctLineStrongLight">#3D3D3D</Color>
+    <Color x:Key="NctPageLight">#F4F4F4</Color>
+    <Color x:Key="NctHoverLight">#E8E8E8</Color>
+    <Color x:Key="NctActiveLight">#FFFFFF</Color>
+    <Color x:Key="NctGreenLight">#5CB85C</Color>
+    <Color x:Key="NctGreenTLight">#2F7D2F</Color>
+    <Color x:Key="NctBlueLight">#1D7FA8</Color>
+    <Color x:Key="NctAmberLight">#9A7200</Color>
+    <Color x:Key="NctRedLight">#C23A2E</Color>
+    <Color x:Key="NctHairTLight">#24000000</Color>
+    <Color x:Key="NctHairBLight">#B3FFFFFF</Color>
+    <Color x:Key="NctTextShadowLight">#4D808080</Color>
+
+    <!-- Dark ladder (the house style itself). -->
+    <Color x:Key="NctBgDark">#1E1E1E</Color>
+    <Color x:Key="NctChromeDark">#242424</Color>
+    <Color x:Key="NctChrome2Dark">#323232</Color>
+    <Color x:Key="NctInkDark">#C8C8C8</Color>
+    <Color x:Key="NctMutedDark">#8A8A8A</Color>
+    <Color x:Key="NctLineDark">#000000</Color>
+    <Color x:Key="NctLineStrongDark">#000000</Color>
+    <Color x:Key="NctPageDark">#1A1A1A</Color>
+    <Color x:Key="NctHoverDark">#343434</Color>
+    <Color x:Key="NctActiveDark">#333333</Color>
+    <Color x:Key="NctGreenDark">#5CB85C</Color>
+    <Color x:Key="NctGreenTDark">#66FF66</Color>
+    <Color x:Key="NctBlueDark">#4FC3F7</Color>
+    <Color x:Key="NctAmberDark">#E8B13C</Color>
+    <Color x:Key="NctRedDark">#E05A4E</Color>
+    <Color x:Key="NctHairTDark">#0FFFFFFF</Color>
+    <Color x:Key="NctHairBDark">#99000000</Color>
+    <Color x:Key="NctTextShadowDark">#CC000000</Color>
+
+    <!-- Effective colors and brushes resolve in code (NctSkin.C/B pick the
+         Light/Dark side matching the effective theme); see the note at the
+         end of this file for why no AppThemeBinding aliases live here. -->
+
+    <!-- Gradient brushes: 145deg = diagonal (0,0)-(1,1); 180/200deg = vertical. -->
+    <LinearGradientBrush x:Key="NctBtnBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#FDFDFD" Offset="0.0" /><GradientStop Color="#DCDCDC" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBtnBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#1F1F1F" Offset="0.0" /><GradientStop Color="#121212" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBtnHoverBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#FFFFFF" Offset="0.0" /><GradientStop Color="#E8E8E8" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBtnHoverBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#404040" Offset="0.0" /><GradientStop Color="#303030" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBtnActiveBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#D8D8D8" Offset="0.0" /><GradientStop Color="#BCBCBC" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBtnActiveBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#151515" Offset="0.0" /><GradientStop Color="#0A0A0A" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctFieldBrushLight" StartPoint="0.5,1" EndPoint="0.5,0">
+        <GradientStop Color="#FFFFFF" Offset="0.0" /><GradientStop Color="#E4E4E4" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctFieldBrushDark" StartPoint="0.5,1" EndPoint="0.5,0">
+        <GradientStop Color="#282828" Offset="0.0" /><GradientStop Color="#151515" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctGroupBrushLight" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#FDFDFD" Offset="0.0" /><GradientStop Color="#E9E9E9" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctGroupBrushDark" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#363636" Offset="0.0" /><GradientStop Color="#282828" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctPrimaryBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#CFE6CF" Offset="0.0" /><GradientStop Color="#A9CFA9" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctPrimaryBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#2A4A2A" Offset="0.0" /><GradientStop Color="#1A2A1A" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctPopBrushLight" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#FDFDFD" Offset="0.0" /><GradientStop Color="#ECECEC" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctPopBrushDark" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#2C2C2C" Offset="0.0" /><GradientStop Color="#1A1A1A" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctContentBrushLight" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#F7F7F7" Offset="0.0" /><GradientStop Color="#E9E9E9" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctContentBrushDark" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#2E2E2E" Offset="0.0" /><GradientStop Color="#161616" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBarBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#F6F6F6" Offset="0.0" /><GradientStop Color="#E2E2E2" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBarBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#1F1F1F" Offset="0.0" /><GradientStop Color="#121212" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBmbarBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#D4D4D4" Offset="0.0" /><GradientStop Color="#BFBFBF" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctBmbarBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#3D3D3D" Offset="0.0" /><GradientStop Color="#2E2E2E" Offset="1.0" />
+    </LinearGradientBrush>
+    <!-- App menu bar band: a full step apart from the omnibox row in both
+         themes — the bookmarks gradient in light, the darkest topbar
+         gradient in dark (kept darkest in both orientations). -->
+    <LinearGradientBrush x:Key="NctMenubarBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#D4D4D4" Offset="0.0" /><GradientStop Color="#BFBFBF" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctMenubarBrushDark" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#181818" Offset="0.0" /><GradientStop Color="#0A0A0A" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctRailBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#E9E9E9" Offset="0.0" /><GradientStop Color="#D2D2D2" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctRailBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#2B2B2B" Offset="0.0" /><GradientStop Color="#1E1E1E" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctStripBrushLight" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#C9C9C9" Offset="0.0" /><GradientStop Color="#BCBCBC" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctStripBrushDark" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#161616" Offset="0.0" /><GradientStop Color="#0D0D0D" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctTabBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#FDFDFD" Offset="0.0" /><GradientStop Color="#DCDCDC" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctTabBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#1F1F1F" Offset="0.0" /><GradientStop Color="#121212" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctTabActiveBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#FFFFFF" Offset="0.0" /><GradientStop Color="#ECECEC" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctTabActiveBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#151515" Offset="0.0" /><GradientStop Color="#0A0A0A" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctWindowBrushLight" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#F4F4F4" Offset="0.0" /><GradientStop Color="#D8D8D8" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctWindowBrushDark" StartPoint="0,0" EndPoint="1,1">
+        <GradientStop Color="#404040" Offset="0.0" /><GradientStop Color="#2B2B2B" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctTitlebarBrushLight" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#FAFAFA" Offset="0.0" /><GradientStop Color="#E4E4E4" Offset="1.0" />
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="NctTitlebarBrushDark" StartPoint="0.5,0" EndPoint="0.5,1">
+        <GradientStop Color="#181818" Offset="0.0" /><GradientStop Color="#0A0A0A" Offset="1.0" />
+    </LinearGradientBrush>
+
+    <!-- NOTE: no theme-bound aliases live here: XamlC cannot compile
+         AppThemeBinding values that reference other resources. Code reads
+         the Light/Dark variants through NctSkin.C/B, which pick the side
+         matching the effective theme, and re-applies on theme change. -->
+</ResourceDictionary>

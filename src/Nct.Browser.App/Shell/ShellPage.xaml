@@ -1,0 +1,166 @@
+﻿<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:skia="clr-namespace:SkiaSharp.Views.Maui.Controls;assembly=SkiaSharp.Views.Maui.Controls"
+             xmlns:shell="clr-namespace:Nct.Browser.App.Shell"
+             x:Class="Nct.Browser.App.Shell.ShellPage"
+             Title="NCT Browser">
+    <!-- The skin token dictionary merges here, on the skin host
+         only: App.xaml keeps its empty dictionary so the default
+         shell never sees skin resources. -->
+    <ContentPage.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <ResourceDictionary Source="NctSkin.xaml" />
+            </ResourceDictionary.MergedDictionaries>
+        </ResourceDictionary>
+    </ContentPage.Resources>
+    <Grid x:Name="Root" RowDefinitions="Auto,Auto,Auto,*,Auto">
+        <!-- Window title bar: NCT mark, page title, three raised controls. -->
+        <Grid x:Name="WinBar" Grid.Row="0" ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="4">
+            <Border x:Name="WinMark" WidthRequest="9" HeightRequest="9" VerticalOptions="Center" Margin="12,0,6,0" />
+            <Label x:Name="WinTitle" Grid.Column="1" VerticalOptions="Center" LineBreakMode="TailTruncation" />
+            <Button x:Name="MinButton" Grid.Column="2" Text="&#8213;" Clicked="OnMinimize" />
+            <Button x:Name="MaxButton" Grid.Column="3" Text="&#9744;" Clicked="OnMaximizeRestore" />
+            <Button x:Name="CloseButton" Grid.Column="4" Text="&#10005;" Clicked="OnCloseWindow" />
+        </Grid>
+        <!-- Horizontal app menu bar. -->
+        <Grid x:Name="MenuTop" Grid.Row="1">
+            <HorizontalStackLayout x:Name="MenuTopRow" Spacing="4" />
+        </Grid>
+        <!-- Horizontal tab strip. -->
+        <Grid x:Name="TabsTopWrap" Grid.Row="2" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4">
+            <ScrollView Orientation="Horizontal" HorizontalScrollBarVisibility="Never">
+                <HorizontalStackLayout x:Name="TabStrip" Spacing="4" />
+            </ScrollView>
+            <Button x:Name="NewTabButton" Grid.Column="1" Text="+" Clicked="OnNewTab" />
+            <Button x:Name="TabListButton" Grid.Column="2" Text="&#9662;" Clicked="OnTabList" />
+        </Grid>
+        <!-- Body: vertical menu rail, vertical tabs rail, main column. -->
+        <Grid Grid.Row="3" ColumnDefinitions="Auto,Auto,*">
+            <ScrollView x:Name="MenuSideScroll" Grid.Column="0" Orientation="Vertical" VerticalScrollBarVisibility="Never">
+                <VerticalStackLayout x:Name="MenuSideRail" Spacing="2" />
+            </ScrollView>
+            <ScrollView x:Name="TabsSideScroll" Grid.Column="1" Orientation="Vertical">
+                <VerticalStackLayout x:Name="VerticalTabs" Spacing="5" />
+            </ScrollView>
+            <Grid Grid.Column="2" RowDefinitions="Auto,Auto,Auto,*,Auto">
+                <Grid x:Name="Toolbar" Grid.Row="0" ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto" ColumnSpacing="6">
+                    <shell:NctSplitButton x:Name="BackSplit" Grid.Column="0" />
+                    <shell:NctSplitButton x:Name="FwdSplit" Grid.Column="1" />
+                    <Button x:Name="ReloadButton" Grid.Column="2" Text="&#8635;" Clicked="OnReload" />
+                    <Border x:Name="OmniFrame" Grid.Column="3">
+                        <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto,Auto" ColumnSpacing="4">
+                            <Button x:Name="SiteIndicator" Grid.Column="0" Text="&#9432;" Clicked="OnSiteInfo" IsEnabled="False" />
+                            <Entry x:Name="UrlEntry" Grid.Column="1" Placeholder="Search or enter address"
+                                   Text="https://example.com" Completed="OnGo" TextChanged="OnOmniboxTextChanged"
+                                   Focused="OnUrlFocused" Unfocused="OnUrlUnfocused" IsVisible="False" />
+                            <Label x:Name="UrlDisplay" Grid.Column="1" VerticalOptions="Center" LineBreakMode="TailTruncation">
+                                <Label.GestureRecognizers>
+                                    <TapGestureRecognizer Tapped="OnUrlDisplayTapped" />
+                                </Label.GestureRecognizers>
+                            </Label>
+                            <Label x:Name="PendingActionLabel" Grid.Column="2" VerticalOptions="Center" IsVisible="False" />
+                            <Label x:Name="OmniChip" Grid.Column="2" VerticalOptions="Center" IsVisible="False" />
+                            <Button x:Name="ZoomIndicator" Grid.Column="3" Text="100%" Clicked="OnZoomMenu" />
+                            <Button x:Name="BookmarkStar" Grid.Column="4" Text="&#9734;" Clicked="OnBookmark" IsVisible="False" />
+                        </Grid>
+                    </Border>
+                    <shell:NctSplitButton x:Name="BmSplit" Grid.Column="4" />
+                    <Button x:Name="AvatarButton" Grid.Column="5" Text="N" Clicked="OnAvatar" />
+                </Grid>
+                <ScrollView x:Name="BookmarksBar" Grid.Row="1" Orientation="Horizontal" HorizontalScrollBarVisibility="Never" IsVisible="False">
+                    <HorizontalStackLayout x:Name="BookmarksBarItems" Spacing="4" />
+                </ScrollView>
+                <!-- Navigation progress, directly below the address bar. -->
+                <Grid Grid.Row="2" RowDefinitions="Auto,Auto,Auto">
+                  <Grid x:Name="InfoBar" Grid.Row="0" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8" IsVisible="False">
+                    <Label x:Name="InfoBarText" VerticalOptions="Center" />
+                    <Button Grid.Column="1" Text="Downloads" Clicked="OnDownloads" />
+                    <Button Grid.Column="2" Text="&#215;" Clicked="OnDismissInfo" />
+                  </Grid>
+                  <Grid x:Name="FindBar" Grid.Row="2" ColumnDefinitions="*,Auto,Auto,Auto,Auto" ColumnSpacing="8" IsVisible="False">
+                    <Entry x:Name="FindEntry" Placeholder="Find in page" TextChanged="OnFindTextChanged" Completed="OnFindNext" />
+                    <Label x:Name="FindCount" Grid.Column="1" VerticalOptions="Center" />
+                    <Button Grid.Column="2" Text="&#8593;" Clicked="OnFindPrev" />
+                    <Button Grid.Column="3" Text="&#8595;" Clicked="OnFindNext" />
+                    <Button Grid.Column="4" Text="&#215;" Clicked="OnFindClose" />
+                  </Grid>
+                  <Grid Grid.Row="1" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" IsVisible="False" x:Name="ProgressRow">
+                    <ActivityIndicator x:Name="ProgressSpinner" Grid.Column="0" IsRunning="False" HeightRequest="16" WidthRequest="16" VerticalOptions="Center" />
+                    <Label x:Name="ProgressLabel" Grid.Column="1" VerticalOptions="Center" Text="Loading…" />
+                    <Button x:Name="StopButton" Grid.Column="2" Text="Stop" Clicked="OnStop" />
+                  </Grid>
+                </Grid>
+                <Grid Grid.Row="3" ColumnDefinitions="*,Auto">
+                  <Grid Grid.Column="0">
+                    <ScrollView x:Name="Scroller" Orientation="Both">
+                        <Grid x:Name="SurfaceHost" VerticalOptions="Start" HeightRequest="600">
+                            <skia:SKCanvasView x:Name="Surface" PaintSurface="OnPaintSurface" HeightRequest="600" VerticalOptions="Start" />
+                        </Grid>
+                    </ScrollView>
+                    <Entry x:Name="ImeEntry" AutomationId="ImeHostEntry" IsVisible="False" Opacity="0.02"
+                           HorizontalOptions="Start" VerticalOptions="Start" />
+                    <Editor x:Name="ImeEditor" AutomationId="ImeHostEditor" IsVisible="False" Opacity="0.02"
+                            HorizontalOptions="Start" VerticalOptions="Start" AutoSize="Disabled" />
+                    <Grid x:Name="NewTabSurface" IsVisible="False" ZIndex="2">
+                        <ScrollView>
+                            <VerticalStackLayout x:Name="NewTabStack" Spacing="12" MaximumWidthRequest="820" HorizontalOptions="Fill">
+                                <Label x:Name="NewTabHeading" Text="NCT Browser" />
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                    <Entry x:Name="NewTabSearch" Placeholder="Search or enter address" Completed="OnNewTabSearch" TextChanged="OnNewTabSearchChanged" />
+                                    <Button Grid.Column="1" Text="Go" Clicked="OnNewTabSearch" />
+                                </Grid>
+                                <Label Text="Top sites" />
+                                <VerticalStackLayout x:Name="NewTabTopSites" Spacing="4" />
+                                <Label Text="Recent history" />
+                                <VerticalStackLayout x:Name="NewTabRecent" Spacing="4" />
+                            </VerticalStackLayout>
+                        </ScrollView>
+                    </Grid>
+                    <Border x:Name="SuggestionPopup" ZIndex="10" Margin="130,0,150,0" VerticalOptions="Start" IsVisible="False">
+                        <VerticalStackLayout x:Name="SuggestionRows" />
+                    </Border>
+                  </Grid>
+                  <Grid x:Name="ActivityDrawer" Grid.Column="1" IsVisible="False" WidthRequest="380" RowDefinitions="Auto,Auto,*,Auto" RowSpacing="8">
+                      <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                          <Label Text="Page activity" VerticalOptions="Center" />
+                          <Button Grid.Column="1" Text="Copy" Clicked="OnCopyActivity" />
+                          <Button Grid.Column="2" Text="Close" Clicked="OnActivity" />
+                      </Grid>
+                      <Label Grid.Row="1" Text="Latest navigation trace. Details may contain URLs and page information." />
+                      <ScrollView Grid.Row="2"><VerticalStackLayout x:Name="ActivityTree" Spacing="4" /></ScrollView>
+                      <Label x:Name="ActivityStatus" Grid.Row="3" Text="Live · latest navigation" />
+                  </Grid>
+                  <Grid x:Name="AboutPanel" Grid.Column="1" IsVisible="False" WidthRequest="380" RowDefinitions="Auto,*" RowSpacing="8">
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                          <Label Text="About this build" VerticalOptions="Center" />
+                          <Button Grid.Column="1" Text="Close" Clicked="OnAbout" />
+                      </Grid>
+                      <Label x:Name="AboutText" Grid.Row="1" />
+                  </Grid>
+                </Grid>
+                <Grid x:Name="DrawerRow" Grid.Row="4" IsVisible="False" RowDefinitions="Auto" MaximumHeightRequest="172">
+                    <Grid Grid.Row="0" RowDefinitions="Auto,*" RowSpacing="4">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                            <Label x:Name="DrawerTitle" VerticalOptions="Center" />
+                            <Button Grid.Column="1" Text="Close" Clicked="OnCloseDrawer" />
+                        </Grid>
+                        <ScrollView Grid.Row="1"><VerticalStackLayout x:Name="DrawerBody" Spacing="4" /></ScrollView>
+                    </Grid>
+                </Grid>
+            </Grid>
+        </Grid>
+        <Grid x:Name="StatusBar" Grid.Row="4" ColumnDefinitions="*,Auto,Auto,Auto">
+            <Label x:Name="StatusText" Grid.Column="0" VerticalOptions="Center" LineBreakMode="TailTruncation" />
+            <Label x:Name="PostureText" Grid.Column="1" VerticalOptions="Center" Text="POSTURE: STANDARD" />
+            <Button x:Name="ZoomStatus" Grid.Column="2" Text="ZOOM 100%" Clicked="OnZoomMenu" />
+            <Label x:Name="TabCountText" Grid.Column="3" VerticalOptions="Center" Text="TAB 1 / 1" />
+        </Grid>
+        <!-- Secondary Layer host (§2.6): overlay container above the page.
+             Viewport-Bound elements (Settings) render here, inset 10pt on
+             every side, over the live page. -->
+        <Grid x:Name="SecondaryLayerContainer" Grid.RowSpan="5" ZIndex="20"
+              Padding="10" IsVisible="False" />
+    </Grid>
+</ContentPage>

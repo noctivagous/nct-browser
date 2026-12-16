@@ -34,6 +34,15 @@
     <Compile Include="..\Nct.Browser.App\Shell\PageSerializer.cs" Link="Shell\PageSerializer.cs" />
     <Compile Include="..\Nct.Browser.App\Shell\FileRendererStore.cs" Link="Shell\FileRendererStore.cs" />
     <Compile Include="..\Nct.Browser.App\Shell\FindInPage.cs" Link="Shell\FindInPage.cs" />
+    <!-- A7b: UI-free chrome services (no MAUI references): the address
+         bar engine, page saver, settings catalog, and the secondary
+         layer registry. Their MAUI hosts (SecondaryLayerHost,
+         SettingsOverlay, pages) stay App-only. -->
+    <Compile Include="..\Nct.Browser.App\Shell\Omnibox.cs" Link="Shell\Omnibox.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\PageSaver.cs" Link="Shell\PageSaver.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\SettingsCatalog.cs" Link="Shell\SettingsCatalog.cs" />
+    <Compile Include="..\Nct.Browser.App\Shell\SecondaryLayer.cs" Link="Shell\SecondaryLayer.cs" />
+    <EmbeddedResource Include="..\Nct.Browser.App\Shell\iana-tlds.txt" LogicalName="Nct.Browser.App.iana-tlds.txt" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite.Core" Version="10.0.0" />
