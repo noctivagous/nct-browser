@@ -633,6 +633,7 @@ internal sealed partial class DomBindings
         // Event-handler IDL attributes run at target and on bubble
         // at their own node, after the node's listeners; never on
         // capture. A node with no listeners still runs its handler.
+        if (capture != true) EnsureContentHandler(node, key, state.Type);
         if (capture != true && eventHandlers.ContainsKey(HandlerKey(key, state.Type)))
             RunEventHandler(key, state.Type, WrapNode(node), args, state);
     }
@@ -666,6 +667,117 @@ internal sealed partial class DomBindings
     private IntPtr GetEventHandler(string bucket, string type)
         => eventHandlers.TryGetValue(HandlerKey(bucket, type), out var fn) && fn != IntPtr.Zero ? fn : JSValueMakeNull(context);
 
+    // ---- Event-handler content attributes (A1) -----------------------------
+    // Compile-on-write plus lazy ensure. Parse/import, setAttribute and
+    // removeAttribute all funnel through the attribute store with no hook,
+    // so the IDL getter and node dispatch recompile from the stored body
+    // when the slot is empty and the attribute changed since the slot was
+    // last settled: a direct IDL set records the current body as consumed
+    // so a removed handler is not resurrected by the next lazy pass. The
+    // compiled function closes over the spec scope chain (element, form
+    // owner when present, document) with nested with() layers over live
+    // wrappers, and runs through the T6 dispatch path unchanged with
+    // thisArg = the element and the event object as `event`.
+    private static readonly Dictionary<string, string> HandlerAttrNames = new(StringComparer.Ordinal)
+    {
+        ["click"] = "onclick",
+    };
+
+    private readonly Dictionary<string, string> consumedHandlerSources = new(StringComparer.Ordinal);
+
+    private static string JsonEscape(string value)
+    {
+        var sb = new StringBuilder(value.Length + 2);
+        sb.Append('"');
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '"': sb.Append("\\\""); break;
+                case '\\': sb.Append("\\\\"); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                case '\b': sb.Append("\\b"); break;
+                case '\f': sb.Append("\\f"); break;
+                default:
+                    if (c < ' ' || c == (char)0x2028 || c == (char)0x2029) { sb.Append("\\u"); sb.Append(((int)c).ToString("x4")); }
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    private IntPtr CompileContentHandler(string body)
+    {
+        var wrapped = "with(this){with(this.form||{}){with(document){" + body + "}}}";
+        var src = "new Function(\"event\"," + JsonEscape(wrapped) + ")";
+        var js = JSStringCreateWithUTF8CString(src);
+        try
+        {
+            var fn = JSEvaluateScript(context, js, IntPtr.Zero, IntPtr.Zero, 1, out var ex);
+            if (ex != IntPtr.Zero || fn == IntPtr.Zero)
+            {
+                if (ex != IntPtr.Zero) BrowserDebugLog.Log("event-handler", "content-attribute compile failed: " + ToManagedString(context, ex));
+                return IntPtr.Zero;
+            }
+            JSValueProtect(context, fn);
+            return fn;
+        }
+        finally { JSStringRelease(js); }
+    }
+
+    internal void EnsureContentHandler(BrowserDocument.Node node, string bucket, string type)
+    {
+        var hkey = HandlerKey(bucket, type);
+        if (eventHandlers.TryGetValue(hkey, out var cur) && cur != IntPtr.Zero) return;
+        if (!HandlerAttrNames.TryGetValue(type, out var attr)) return;
+        var body = node.GetAttribute(attr);
+        consumedHandlerSources.TryGetValue(hkey, out var last);
+        if (body == last) return;
+        if (string.IsNullOrEmpty(body))
+        {
+            consumedHandlerSources[hkey] = body ?? "";
+            return;
+        }
+        var fn = CompileContentHandler(body);
+        consumedHandlerSources[hkey] = body;
+        if (fn == IntPtr.Zero) return;
+        if (eventHandlers.TryGetValue(hkey, out var old) && old != IntPtr.Zero) JSValueUnprotect(context, old);
+        eventHandlers[hkey] = fn;
+    }
+
+    internal void NoteDirectHandlerSet(BrowserDocument.Node node, string bucket, string type)
+    {
+        if (!HandlerAttrNames.TryGetValue(type, out var attr)) return;
+        consumedHandlerSources[HandlerKey(bucket, type)] = node.GetAttribute(attr) ?? "";
+    }
+
+    internal void NoteContentAttributeSet(BrowserDocument.Node node, string name, string? value)
+    {
+        if (node.Kind != BrowserNodeKind.Element) return;
+        if (!ElementHandlerTypes.TryGetValue(name.ToLowerInvariant(), out var type)) return;
+        var bucket = ListenerKeyOf(node);
+        var hkey = HandlerKey(bucket, type);
+        if (string.IsNullOrEmpty(value))
+        {
+            if (eventHandlers.TryGetValue(hkey, out var old) && old != IntPtr.Zero) { JSValueUnprotect(context, old); eventHandlers.Remove(hkey); }
+            consumedHandlerSources[hkey] = "";
+            return;
+        }
+        var fn = CompileContentHandler(value);
+        if (eventHandlers.TryGetValue(hkey, out var prev) && prev != IntPtr.Zero) JSValueUnprotect(context, prev);
+        if (fn != IntPtr.Zero) eventHandlers[hkey] = fn; else eventHandlers.Remove(hkey);
+        consumedHandlerSources[hkey] = value;
+    }
+
+    internal void NoteContentAttributeRemoved(BrowserDocument.Node node, string name)
+    {
+        NoteContentAttributeSet(node, name, "");
+    }
+
     private static readonly Dictionary<string, string> ElementHandlerTypes = new(StringComparer.Ordinal)
     {
         ["onclick"] = "click",
@@ -677,7 +789,9 @@ internal sealed partial class DomBindings
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeUndefined(ctx);
         if (!ElementHandlerTypes.TryGetValue(Utf8FromJsString(propertyName), out var type)) return JSValueMakeUndefined(ctx);
-        return target.Bindings.GetEventHandler(target.Bindings.ListenerKeyOf(target.Node), type);
+        var bucket = target.Bindings.ListenerKeyOf(target.Node);
+        target.Bindings.EnsureContentHandler(target.Node, bucket, type);
+        return target.Bindings.GetEventHandler(bucket, type);
     }
 
     private static bool SetElementHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -686,7 +800,9 @@ internal sealed partial class DomBindings
         var target = TargetOf(obj);
         if (target is null) return false;
         if (!ElementHandlerTypes.TryGetValue(Utf8FromJsString(propertyName), out var type)) return false;
-        target.Bindings.SetEventHandler(target.Bindings.ListenerKeyOf(target.Node), type, value);
+        var bucket = target.Bindings.ListenerKeyOf(target.Node);
+        target.Bindings.SetEventHandler(bucket, type, value);
+        target.Bindings.NoteDirectHandlerSet(target.Node, bucket, type);
         return true;
     }
 

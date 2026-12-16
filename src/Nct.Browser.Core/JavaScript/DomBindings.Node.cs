@@ -845,6 +845,7 @@ internal sealed partial class DomBindings
             var oldValue = target.Node.GetAttribute(name);
             Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, name, value));
             if (exception == IntPtr.Zero && oldValue != value) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, value);
+            if (exception == IntPtr.Zero && name is not null) target.Bindings.NoteContentAttributeSet(target.Node, name, value);
             // WHATWG 4.8.11 attribute-change steps: setting src (non-null)
             // on a media element invokes the load algorithm.
             if (exception == IntPtr.Zero && value is not null &&
@@ -869,6 +870,7 @@ internal sealed partial class DomBindings
             {
                 if (foundBefore is { } f) target.Bindings.DetachAttr(target.Node, f.Namespace, f.LocalName, f.Value);
                 target.Bindings.FireAttributeChanged(target.Node, name, oldValue, null);
+                if (name is not null) target.Bindings.NoteContentAttributeRemoved(target.Node, name);
             }
         }
         return JSValueMakeUndefined(ctx);
