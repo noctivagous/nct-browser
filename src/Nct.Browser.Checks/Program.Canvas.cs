@@ -281,6 +281,23 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         $"273: drawing a zero-size canvas throws InvalidStateError (width {s273View.Evaluate("window.__zeroCanvasW")}, result {s273View.Evaluate("window.__drawZeroCanvas")})");
     Check((bool?)s273View.Evaluate("window.__noCrashOk === true && window.__errors.length === 0") == true,
         $"273: the no-crash sweep paints clean (errors: {s273View.Evaluate("window.__errors.join(';')")})");
+    // A9 (yt1 remainder): toBlob delivers the PNG store as a Blob via
+    // task, and isContextLost is false on the 2D context.
+    s273View.Evaluate("window.__blob273 = 'pending'; document.getElementById('cv2').toBlob(function (b) { window.__blob273 = b ? (b.type + '/' + (b.size > 0)) : 'none'; });");
+    string? blob273 = null;
+    for (int i = 0; i < 200 && blob273 is null; i++)
+    {
+        s273View.PumpScriptTasks();
+        if (s273View.Evaluate("window.__blob273") is string s && s != "pending") blob273 = s;
+        await Task.Delay(25);
+    }
+    Check(blob273 == "image/png/true",
+        "273: toBlob delivers a non-empty PNG Blob to its callback (saw: " + (blob273 ?? "none") + ")");
+    Check((string?)s273View.Evaluate("try { document.getElementById('cv2').toBlob(7); 'no-throw'; } catch (e) { e.name; }") == "TypeError"
+        && (bool?)s273View.Evaluate("typeof document.getElementById('cv2').toBlob === 'function'") == true,
+        "273: toBlob without a function callback throws TypeError");
+    Check((bool?)s273View.Evaluate("var x273 = document.getElementById('cv2').getContext('2d'); typeof x273.isContextLost === 'function' && x273.isContextLost() === false") == true,
+        "273: isContextLost is exposed and false on the 2d context");
     s273View.Relayout(800, 600);
     using var s273Surface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 600));
     s273View.Paint(s273Surface.Canvas, 800);

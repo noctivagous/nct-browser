@@ -245,6 +245,7 @@ internal sealed partial class DomBindings
                 "fetch" => bindings.StartFetch(ctx, args),
             "fetchAbort" => bindings.FetchAbort(ctx, host),
             "canvasFillRect" => bindings.CanvasRect(ctx, host, args, stroke: false),
+            "canvasIsContextLost" => bindings.CanvasIsContextLost(ctx, host),
             "webglGetContextAttributes" => bindings.WebGlGetContextAttributes(ctx, host, args),
             "webglIsContextLost" => WebGlIsContextLost(ctx, host, args),
             "webglGetSupportedExtensions" => bindings.WebGlGetSupportedExtensions(ctx, host, args),
@@ -2684,7 +2685,8 @@ internal sealed partial class DomBindings
         // The per-interface function homes.
         DefineRegisteredMethods(tagInterfacePrototypes["HTMLCanvasElement"], ReceiverBrand.HtmlCanvasElement,
             ("getContext", CallCanvasGetContext, 1),
-            ("toDataURL", CallCanvasToDataUrl, 0));
+            ("toDataURL", CallCanvasToDataUrl, 0),
+            ("toBlob", CallCanvasToBlob, 1));
         DefineRegisteredMethods(tagInterfacePrototypes["HTMLSlotElement"], ReceiverBrand.HtmlSlotElement,
             ("assignedNodes", CallSlotAssignedNodes, 0),
             ("assignedElements", CallSlotAssignedElements, 0));

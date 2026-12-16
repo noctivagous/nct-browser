@@ -58,6 +58,58 @@ internal sealed partial class DomBindings
             : JSValueMakeUndefined(ctx);
     }
 
+    // toBlob (A9 port of the yt1 canvas remainder): the store encoded
+    // as PNG — the bridge's only encoding — wrapped as a Blob and
+    // delivered to the callback as a task, never synchronously. A
+    // non-function callback throws TypeError. When the store cannot
+    // be created at all this answers undefined (the toDataURL
+    // contract); a created-but-unreadable store still calls back,
+    // with an empty Blob. The type/quality arguments are accepted
+    // and ignored (PNG is the only encoding).
+    private static IntPtr CallCanvasToBlob(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || !string.Equals(target.Node.Name, "canvas", StringComparison.OrdinalIgnoreCase)) return JSValueMakeUndefined(ctx);
+        var bindings = target.Bindings;
+        var callback = count >= 1 ? ReadArg(arguments, 0) : IntPtr.Zero;
+        if (!IsFunctionValue(ctx, callback))
+        {
+            exception = bindings.MakeNamedError("TypeError", "toBlob requires a function callback as its first argument.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var state = bindings.GetOrCreateCanvasState(target.Node);
+        if (state is null || bindings.canvas is not { } bridge) return JSValueMakeUndefined(ctx);
+        var blob = bindings.MakeBlobJsObject(bridge.ToPng(target.Node.Id) ?? [], "image/png");
+        JSValueProtect(ctx, callback);
+        bindings.scheduler.Post(() =>
+        {
+            try
+            {
+                if (bindings.disposed) return;
+                var argv = Marshal.AllocHGlobal(IntPtr.Size);
+                try
+                {
+                    Marshal.WriteIntPtr(argv, blob);
+                    JSObjectCallAsFunction(bindings.context, callback, JSValueMakeUndefined(bindings.context), 1, argv, out var ex);
+                    if (ex != IntPtr.Zero) bindings.scheduler.Errors.Add($"canvas toBlob: {ToManagedString(bindings.context, ex)}");
+                }
+                finally { Marshal.FreeHGlobal(argv); JSValueUnprotect(bindings.context, callback); }
+            }
+            catch { JSValueUnprotect(bindings.context, callback); }
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
+    // isContextLost (A9 port of the yt1 canvas remainder): the 2D
+    // context is never lost — there is no GPU backing to lose — so
+    // this always answers false.
+    private IntPtr CanvasIsContextLost(IntPtr ctx, HostFunction host)
+    {
+        if (host.State is not CanvasState) return JSValueMakeUndefined(ctx);
+        return JSValueMakeBoolean(ctx, false);
+    }
+
     private IntPtr BuildCanvasContext(CanvasState state)
     {
         var obj = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
@@ -102,6 +154,7 @@ internal sealed partial class DomBindings
         SetProp(obj, "getImageData", MakeHostFunction("canvasGetImageData", state));
         SetProp(obj, "putImageData", MakeHostFunction("canvasPutImageData", state));
         SetProp(obj, "getContextAttributes", MakeHostFunction("canvasGetContextAttributes", state));
+        SetProp(obj, "isContextLost", MakeHostFunction("canvasIsContextLost", state));
         SetProp(obj, "drawImage", MakeHostFunction("canvasDrawImage", state));
         SetProp(obj, "fillText", MakeHostFunction("canvasFillText", state));
         SetProp(obj, "strokeText", MakeHostFunction("canvasStrokeText", state));
