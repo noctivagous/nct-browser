@@ -3138,21 +3138,21 @@ internal sealed partial class DomBindings
             listenerList = found;
         if (listenerList is null && !eventHandlers.ContainsKey(HandlerKey(WindowListenerKey, "message"))) return;
         var list = listenerList ?? [];
-        var state = new EventState { Type = "message", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
-        var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        var state = new EventState { Type = "message", Kind = "MessageEvent", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
         if (envelope is not null && TransportDecode(envelope, out var value, out var ports, out _))
         {
-            SetProp(eventObject, "data", value);
-            SetProp(eventObject, "ports", ports);
+            state.MessageDataValue = value;
+            state.MessageHasData = true;
+            state.MessagePortsValue = ports;
         }
         else
         {
             if (envelope is not null) DispatchWindowMessageError(origin);
-            SetProp(eventObject, "data", JSValueMakeUndefined(context));
-            SetProp(eventObject, "ports", MakeArray([]));
+            state.MessagePortsValue = MakeArray([]);
         }
-        SetProp(eventObject, "origin", MakeString(context, origin));
-        SetProp(eventObject, "source", JSContextGetGlobalObject(context));
+        state.MessageOrigin = origin;
+        state.MessageSourceValue = JSContextGetGlobalObject(context);
+        var eventObject = JSObjectMake(context, messageEventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
         DeliverToWindowListeners(state, eventObject, list);
     }
 

@@ -955,14 +955,13 @@ internal sealed partial class DomBindings
         ("pseudoElement", getPseudoElement, null, 2)
     ];
 
-    // ---- MessageEvent (T6) ----------------------------------------------------
-    // The message payload surface for CONSTRUCTED events: data/
-    // origin/lastEventId/source/ports read the construction
-    // state. Dispatched postMessage events keep their SetProp
-    // own-props (the base event table carries none of these
-    // names, so nothing shadows them). Instances are built by
-    // __nctConstructEvent with the MessageEvent kind, on the
-    // dedicated class so the interface reads back genuinely.
+    // ---- MessageEvent (T6, dispatch typed in A2) -------------------------------
+    // The message payload surface reads the per-event state, for
+    // CONSTRUCTED and (since A2) postMessage-dispatched events alike:
+    // data/origin/lastEventId/source/ports. Dispatched message events
+    // are built on the dedicated class with constructor-shaped state,
+    // so the interface reads back genuinely. messageerror dispatch
+    // keeps its own-prop surface (unchanged in A2).
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MessageEventValues() =>
     [
         .. EventValues(),
