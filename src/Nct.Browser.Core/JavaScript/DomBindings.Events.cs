@@ -783,6 +783,63 @@ internal sealed partial class DomBindings
         ["onclick"] = "click",
     };
 
+    // ---- Wider on* name registration (A3) -----------------------------------
+    // The remaining spec handler names from the pinned WPT IDL snapshot
+    // (wpt-master.zip, interfaces/html.idl: GlobalEventHandlers x76,
+    // WindowEventHandlers x18): the T6 mechanism is name-generic (one
+    // slot per (bucket, type); dispatch runs any type), so registration
+    // is table extension. ElementHandlerTypes keys are the on* names
+    // for element AND document IDL routing (the getter/setter read the
+    // property name); HandlerAttrNames maps type->attribute for the A1
+    // content-attribute path. Document adds onreadystatechange; window
+    // names install through the generic __nctGet/SetWindowHandler pair
+    // (see InstallWindowEventHandlerProperties). Body/frameset
+    // WindowEventHandlers forwarding is out (no forwarding path).
+    private static readonly string[] A3GlobalHandlerTypes =
+    [
+        "abort", "auxclick", "beforeinput", "beforematch", "beforetoggle",
+        "blur", "cancel", "canplay", "canplaythrough", "change", "close",
+        "command", "contextlost", "contextmenu", "contextrestored", "copy",
+        "cuechange", "cut", "dblclick", "drag", "dragend", "dragenter",
+        "dragleave", "dragover", "dragstart", "drop", "durationchange",
+        "emptied", "ended", "error", "focus", "formdata", "input",
+        "invalid", "keydown", "keypress", "keyup", "load", "loadeddata",
+        "loadedmetadata", "loadstart", "mousedown", "mouseenter",
+        "mouseleave", "mousemove", "mouseout", "mouseover", "mouseup",
+        "paste", "pause", "play", "playing", "progress", "ratechange",
+        "reset", "resize", "scroll", "scrollend", "securitypolicyviolation",
+        "seeked", "seeking", "select", "slotchange", "stalled", "submit",
+        "suspend", "timeupdate", "toggle", "volumechange", "waiting",
+        "webkitanimationend", "webkitanimationiteration",
+        "webkitanimationstart", "webkittransitionend", "wheel",
+    ];
+
+    private static readonly string[] A3WindowOnlyHandlerTypes =
+    [
+        "afterprint", "beforeprint", "beforeunload", "hashchange",
+        "languagechange", "offline", "online", "pagehide", "pagereveal",
+        "pageshow", "pageswap", "popstate", "storage", "unload",
+    ];
+
+    static DomBindings()
+    {
+        foreach (var type in A3GlobalHandlerTypes)
+        {
+            ElementHandlerTypes["on" + type] = type;
+            HandlerAttrNames[type] = "on" + type;
+        }
+        ElementHandlerTypes["onreadystatechange"] = "readystatechange";
+    }
+
+    private static (string, GetPropertyCallback?, SetPropertyCallback?)[]
+        HandlerAccessorEntries(string[] types, bool includeClick)
+    {
+        var entries = new List<(string, GetPropertyCallback?, SetPropertyCallback?)>();
+        if (includeClick) entries.Add(("onclick", GetElementHandler, SetElementHandler));
+        foreach (var type in types) entries.Add(("on" + type, GetElementHandler, SetElementHandler));
+        return entries.ToArray();
+    }
+
     private static IntPtr GetElementHandler(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;

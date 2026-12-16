@@ -905,6 +905,29 @@ internal sealed partial class DomBindings
         InstallGlobalAccessor("onmessageerror", "windowOnMessageErrorGet", "windowOnMessageErrorSet");
     }
 
+    // ---- Wider on* name registration (A3) -----------------------------------
+    // Window includes GlobalEventHandlers AND WindowEventHandlers
+    // (pinned IDL): the 76 GlobalEventHandlers names and the 14
+    // WindowEventHandlers names not already installed (message and
+    // messageerror keep their T6 native accessors; the rejection
+    // pair keeps its InstallPromiseRejectionReporting install to
+    // avoid a double defineProperty). All 90 ride the generic
+    // __nctGet/SetWindowHandler pair: one listener-list slot per
+    // type, running where the window listeners run.
+    private void InstallWindowEventHandlerProperties()
+    {
+        var types = new List<string>(A3GlobalHandlerTypes) { "click" };
+        types.AddRange(A3WindowOnlyHandlerTypes);
+        foreach (var type in types)
+        {
+            var prop = "on" + type;
+            var source = JSStringCreateWithUTF8CString(
+                $"Object.defineProperty(globalThis, '{prop}', {{ get: function () {{ return __nctGetWindowHandler('{type}'); }}, set: function (f) {{ __nctSetWindowHandler('{type}', f); }}, configurable: true, enumerable: true }})");
+            try { JSEvaluateScript(context, source, IntPtr.Zero, IntPtr.Zero, 1, out _); }
+            finally { JSStringRelease(source); }
+        }
+    }
+
     private void InstallGlobalAccessor(string name, string getter, string setter)
     {
         var descriptor = JSObjectMake(context, IntPtr.Zero, IntPtr.Zero);
@@ -1644,6 +1667,7 @@ internal sealed partial class DomBindings
         InstallScreenInterface();
         InstallWindowInterface(eventTargetPrototype);
         InstallWindowEventHandlers();
+        InstallWindowEventHandlerProperties();
         InstallMigratedMembers();
     }
 
@@ -1736,6 +1760,14 @@ internal sealed partial class DomBindings
             ("childElementCount", GetChildElementCount, null),
             ("activeElement", GetActiveElement, null),
             ("defaultView", GetDefaultView, null));
+        // A3: Document includes GlobalEventHandlers (pinned IDL) plus
+        // onreadystatechange: the full GlobalEventHandlers name set
+        // (click included) on the same generic getter/setter the
+        // elements use (routed by property name; document targets
+        // carry a node, so the bucket math is unchanged).
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            [.. HandlerAccessorEntries(A3GlobalHandlerTypes, includeClick: true),
+                ("onreadystatechange", GetElementHandler, SetElementHandler)]);
         DefineRegisteredMethods(documentPrototype, ReceiverBrand.Document,
             ("importNode", CallImportNode, 1),
             ("getElementById", CallGetElementById, 1),
@@ -1955,8 +1987,10 @@ internal sealed partial class DomBindings
         // Event-handler IDL attribute (T6): node-level handler for
         // the only internally dispatched mouse event; page-
         // dispatched events of any type reach the same slot.
+        // A3: the remaining GlobalEventHandlers names (same
+        // generic getter/setter, routed by property name).
         DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
-            ("onclick", GetElementHandler, SetElementHandler));
+            HandlerAccessorEntries(A3GlobalHandlerTypes, includeClick: true));
         DefineRegisteredAccessors(textPrototype, ReceiverBrand.Text,
             ("assignedSlot", GetAssignedSlot, null));
         DefineRegisteredAccessors(htmlElementPrototype, ReceiverBrand.Element,
