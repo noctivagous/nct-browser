@@ -216,12 +216,12 @@ internal sealed partial class DomBindings
         return JSValueMakeNumber(ctx, result);
     }
 
-    /// <summary>The namespace lookup walk shared by the three
-    /// Node namespace utilities: xmlns / xmlns:prefix declarations
-    /// on the node and its element ancestors. The facade stores
-    /// no per-node prefix, so an element's own prefix cannot be
-    /// answered -- declarations are the source, which is the
-    /// case page content exercises.</summary>
+    /// <summary>The namespace lookup walk shared by the XPath
+    /// engine's internal prefix resolution: xmlns / xmlns:prefix
+    /// declarations on the node and its element ancestors, plus
+    /// the element's own prefix binding. This is the XPath
+    /// mechanism only -- the DOM Node namespace utilities below
+    /// follow the HTML-document rule instead (A5).</summary>
     // T2d: an element's own prefix binding (DOM locate-a-namespace
     // step 1). Script-created elements consult the creation record:
     // the facade strips the prefix at creation, so the stored name
@@ -235,6 +235,15 @@ internal sealed partial class DomBindings
         var colon = ownName.IndexOf(':');
         return colon >= 0 ? ownName[..colon] : null;
     }
+
+    /// <summary>A5: the creation record alone (nsPrefixByNode).
+    /// A recorded prefix is a real binding from createElementNS;
+    /// a colon in a stored name is not -- parsed HTML elements
+    /// carry the colon as part of the local name with a null
+    /// prefix (Chrome: P:FOO tag, null prefix, all lookups null),
+    /// so the fallback must never answer the DOM lookups.</summary>
+    private string? RecordedPrefix(BrowserDocument.Node node) =>
+        nsPrefixByNode.TryGetValue(node, out var recorded) && recorded.Length > 0 ? recorded : null;
 
     private string? LookupNamespaceUri(BrowserDocument.Node node, string? prefix)
     {
@@ -255,6 +264,39 @@ internal sealed partial class DomBindings
         return null;
     }
 
+    /// <summary>A5: the DOM Node namespace lookup (locate-a-namespace),
+    /// measured against Chrome 158. The predefined xml/xmlns
+    /// namespaces answer directly; otherwise the element's own
+    /// creation-record binding answers (a recorded prefix equal to
+    /// the queried one resolves to the element's namespace), then
+    /// the default xmlns declaration by name up the ancestor chain.
+    /// Prefixed xmlns declarations are NOT consulted: in an HTML
+    /// document they carry no attribute namespace (parsed and
+    /// script-set alike), and neither lookup honors them -- every
+    /// such probe reads null. The name-based prefixed walk above
+    /// stays for the XPath engine only.</summary>
+    private string? LookupNamespaceUriDom(BrowserDocument.Node node, string? prefix)
+    {
+        // The own binding answers real prefixes only; a null or
+        // empty prefix falls through to the default declaration
+        // (a recorded prefix never matches it).
+        if (!string.IsNullOrEmpty(prefix)
+            && node.Kind == BrowserNodeKind.Element && node.Namespace is not null
+            && string.Equals(RecordedPrefix(node), prefix, StringComparison.Ordinal))
+            return node.Namespace;
+        if (!string.IsNullOrEmpty(prefix)) return null;
+        BrowserDocument.Node? start = node.Kind == BrowserNodeKind.Document
+            ? node.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element)
+            : node;
+        for (var current = start; current is not null; current = current.Parent)
+        {
+            if (current.Kind != BrowserNodeKind.Element) continue;
+            var declared = current.GetAttribute("xmlns");
+            if (declared is not null) return declared.Length == 0 ? null : declared;
+        }
+        return null;
+    }
+
     private static IntPtr CallLookupNamespaceURI(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -264,10 +306,19 @@ internal sealed partial class DomBindings
             ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
         if (prefix == "xml") return MakeString(ctx, "http://www.w3.org/XML/1998/namespace");
         if (prefix == "xmlns") return MakeString(ctx, "http://www.w3.org/2000/xmlns/");
-        var found = target.Bindings.LookupNamespaceUri(target.Node, prefix);
+        var found = target.Bindings.LookupNamespaceUriDom(target.Node, prefix);
         return found is null ? JSValueMakeNull(ctx) : MakeString(ctx, found);
     }
 
+    /// <summary>A5: the DOM prefix lookup (locate-a-namespace-prefix),
+    /// measured against Chrome 158. A null namespace answers null;
+    /// otherwise the context element's own creation-record binding
+    /// answers when its namespace matches (the T3 follow-up arm --
+    /// detached and undeclared script elements resolve their own
+    /// prefix). No declaration walk follows: prefixed xmlns
+    /// declarations in an HTML document are invisible to this
+    /// lookup (parsed and script-set alike read null), and the
+    /// default xmlns declaration never yields a prefix.</summary>
     private static IntPtr CallLookupPrefix(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -279,14 +330,10 @@ internal sealed partial class DomBindings
         BrowserDocument.Node? start = target.Node.Kind == BrowserNodeKind.Document
             ? target.Node.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element)
             : target.Node;
-        for (var current = start; current is not null; current = current.Parent)
-        {
-            if (current.Kind != BrowserNodeKind.Element) continue;
-            foreach (var pair in current.Attributes)
-                if (pair.Key.StartsWith("xmlns:", StringComparison.Ordinal)
-                    && string.Equals(pair.Value, ns, StringComparison.Ordinal))
-                    return MakeString(ctx, pair.Key.Substring(6));
-        }
+        if (start?.Kind == BrowserNodeKind.Element && start.Namespace is not null
+            && string.Equals(start.Namespace, ns, StringComparison.Ordinal)
+            && target.Bindings.RecordedPrefix(start) is { } own)
+            return MakeString(ctx, own);
         return JSValueMakeNull(ctx);
     }
 
@@ -297,7 +344,7 @@ internal sealed partial class DomBindings
         if (target is null) return JSValueMakeBoolean(ctx, false);
         var ns = count >= 1 && !JSValueIsNull(ctx, ReadArg(arguments, 0)) && !JSValueIsUndefined(ctx, ReadArg(arguments, 0))
             ? ToManagedString(ctx, ReadArg(arguments, 0)) : null;
-        var found = target.Bindings.LookupNamespaceUri(target.Node, null);
+        var found = target.Bindings.LookupNamespaceUriDom(target.Node, null);
         return JSValueMakeBoolean(ctx, string.Equals(found ?? "", ns ?? "", StringComparison.Ordinal));
     }
 

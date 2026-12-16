@@ -2238,12 +2238,18 @@ internal sealed partial class DomBindings : IDisposable
     /// <summary>The document base URL for a target: the child
     /// record's URI for iframe-reached wrappers (relative URLs in
     /// child content resolve against the child, never the parent),
-    /// the navigation's current URL for page nodes.</summary>
+    /// about:blank for detached-document nodes (createHTMLDocument
+    /// and DOMParser documents have the about:blank URL, against
+    /// which relative references do not resolve -- the A5 no-base
+    /// item), the navigation's current URL for page nodes.</summary>
     private string? BaseUrlString(Target target)
     {
         if (target.Scope is not null && childScopeIds.TryGetValue(target.Scope, out var id)
             && browsingContexts.TryGetChildUri(id, out var uri) && uri is not null)
             return uri.AbsoluteUri;
+        var key = DocumentKeyOf(target.Node);
+        if (key.Length > 0 && !key.StartsWith("child:", StringComparison.Ordinal))
+            return "about:blank";
         return navigation?.CurrentUrl;
     }
 

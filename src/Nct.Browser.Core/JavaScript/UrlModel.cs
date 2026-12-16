@@ -319,6 +319,17 @@ internal sealed class UrlState
         var forSpecial = own is not null
             ? IsSpecialScheme(own)
             : baseHref is not null && IsSpecialScheme(SchemeGuess(baseHref));
+        // A5: a relative reference cannot resolve against a
+        // cannot-be-a-base URL (about:, data:, mailto: -- a
+        // non-special scheme with no "//"): only a fragment-only
+        // input inherits such a base (.NET would otherwise join
+        // them into an "about:rel/path" shape the URL Standard
+        // rejects). Detached about:blank documents reach this
+        // path, so their relative hrefs read back verbatim.
+        if (own is null && !input.StartsWith('#') && baseHref is not null
+            && OwnScheme(baseHref) is { } baseScheme && !IsSpecialScheme(baseScheme)
+            && !baseHref[(baseScheme.Length + 1)..].StartsWith("//"))
+            return null;
         if (forSpecial) input = input.Replace('\\', '/');
         Uri? uri;
         if (Uri.TryCreate(input, UriKind.Absolute, out var absolute)) uri = absolute;

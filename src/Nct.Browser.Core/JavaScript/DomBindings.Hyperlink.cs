@@ -41,7 +41,14 @@ partial class DomBindings
             return MakeString(ctx, AnchorUrl(target)?.Href ?? attribute);
         }
         var url = AnchorUrl(target);
-        if (url is null) return MakeString(ctx, name == "origin" ? "null" : name == "protocol" ? ":" : "");
+        // A5: the failure shape, measured against Chrome 158 (no
+        // href, or an href unresolvable against the base): every
+        // part getter reads "", except protocol, which reads ":".
+        // (T3's origin-"null" shape holds only for a successfully
+        // parsed opaque origin such as mailto:, never for failure.)
+        // The href getter above already passes the attribute
+        // through verbatim on failure.
+        if (url is null) return MakeString(ctx, name == "protocol" ? ":" : "");
         return MakeString(ctx, url.GetPart(name) ?? "");
     }
 
