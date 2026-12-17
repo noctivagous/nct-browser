@@ -541,10 +541,10 @@ internal sealed partial class DomBindings
                 return MakeString(ctx, TextContentOf(target.Bindings.DocOf(target), target.Node));
         }
         if (!IsFormControl(target.Node)) return JSValueMakeUndefined(ctx);
-        // The host's control state is the live value; without a bridge
-        // (bare bindings), the value attribute is all there is.
-        var value = target.Bindings.controls?.GetControlValue(target.Bindings.ControlKeyOf(target)) ?? target.Node.GetAttribute("value") ?? "";
-        return MakeString(ctx, value);
+        // The host's control state is the live value; the engine
+        // aside map covers untracked nodes; without either, the
+        // value attribute is the default.
+        return MakeString(ctx, target.Bindings.GetLiveValue(target.Node));
     }
 
     private static bool SetValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -585,8 +585,27 @@ internal sealed partial class DomBindings
         }
         if (!IsFormControl(target.Node)) return false;
         var text = ToManagedString(ctx, value);
-        if (target.Bindings.controls is { } bridge) bridge.SetControlValue(target.Bindings.ControlKeyOf(target), text);
-        else target.Bindings.DocOf(target).SetAttribute(target.Node, "value", text);
+        // F3: value modes -- submit/image/reset/button and
+        // checkbox/radio reflect the content attribute (default
+        // and default/on modes); text-like inputs strip newlines
+        // into live state; file inputs show the fakepath.
+        if (target.Node.Name is { } valueTag && valueTag.Equals("input", StringComparison.OrdinalIgnoreCase))
+        {
+            var type = (target.Node.GetAttribute("type") ?? "text").ToLowerInvariant();
+            if (type is "submit" or "image" or "reset" or "button" or "checkbox" or "radio")
+            {
+                target.Bindings.DocOf(target).SetAttribute(target.Node, "value", text);
+                return true;
+            }
+            if (type == "file")
+            {
+                if (text.Length > 0) text = DomBindings.FakePathOf(text);
+                target.Bindings.SetLiveValue(target.Node, text);
+                return true;
+            }
+        }
+        if (DomBindings.IsNewlineStrippingInput(target.Node)) text = text.Replace("\r", "").Replace("\n", "");
+        target.Bindings.SetLiveValue(target.Node, text);
         return true;
     }
 
@@ -1956,18 +1975,32 @@ internal sealed partial class DomBindings
                 if (bindings.controls?.GetControlChecked(key) is not null) bindings.controls.SetControlChecked(key, on);
                 else bindings.liveChecked.Remove(key);
             }
-            else if (!type.Equals("file", StringComparison.OrdinalIgnoreCase))
+            else if (type.Equals("file", StringComparison.OrdinalIgnoreCase))
             {
+                // Reset empties the file selection (value and
+                // files); the bridge clears its picked name on an
+                // empty set.
+                bindings.inputFiles.Remove(key);
+                bindings.liveValues.Remove(key);
+                if (bindings.controls is { } fileBridge) fileBridge.SetControlValue(key, "");
+            }
+            else
+            {
+                // F3: restore the default; untracked nodes drop
+                // their aside live value so the default shows
+                // through again (the old bridgeless attribute
+                // write was a no-op -- it wrote back the default
+                // it had just read).
                 var def = node.GetAttribute("value") ?? "";
-                if (bindings.controls is { } valueBridge) valueBridge.SetControlValue(key, def);
-                else document.SetAttribute(node, "value", def);
+                if (bindings.controls?.GetControlValue(key) is not null) bindings.controls.SetControlValue(key, def);
+                else bindings.liveValues.Remove(key);
             }
         }
         else if (tag.Equals("textarea", StringComparison.OrdinalIgnoreCase))
         {
             var def = TextContentOf(document, node);
-            if (bindings.controls is { } textBridge) textBridge.SetControlValue(key, def);
-            else document.SetAttribute(node, "value", def);
+            if (bindings.controls?.GetControlValue(key) is not null) bindings.controls.SetControlValue(key, def);
+            else bindings.liveValues.Remove(key);
         }
         else if (tag.Equals("select", StringComparison.OrdinalIgnoreCase))
         {

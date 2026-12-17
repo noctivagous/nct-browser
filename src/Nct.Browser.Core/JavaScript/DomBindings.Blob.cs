@@ -48,6 +48,8 @@ internal sealed partial class DomBindings
             [("text", callBlobText, 0), ("arrayBuffer", callBlobArrayBuffer, 0), ("slice", callBlobSlice, 0)]);
         SetGlobal("__nctMakeBlob", MakeHostFunction("makeBlob"));
         SetGlobal("__nctMakeFile", MakeHostFunction("makeFile"));
+        InstallFileReader();
+        InstallDataTransfer();
         var blobFunc = EvaluateFunction("(function Blob(...args){"
             + " if (!new.target) throw new TypeError(\"Constructor Blob requires 'new' operator.\");"
             + " var o = __nctMakeBlob(args[0], args[1]);"
@@ -299,10 +301,29 @@ internal sealed partial class DomBindings
         return System.Text.Encoding.UTF8.GetBytes(ApplyEndings(text, endingsNative));
     }
 
-    private static string ApplyEndings(string text, bool native) =>
-        native && OperatingSystem.IsWindows()
-            ? text.Replace("\r\n", "\n").Replace("\n", "\r\n")
-            : text;
+    /// <summary>F3: endings:"native" rewrites every line break --
+    /// CR, LF, and CRLF each become one native break (CRLF on
+    /// Windows, LF elsewhere). The old two-Replace chain missed
+    /// lone CRs.</summary>
+    private static string ApplyEndings(string text, bool native)
+    {
+        if (!native) return text;
+        var breaks = OperatingSystem.IsWindows() ? "\r\n" : "\n";
+        if (text.IndexOfAny(['\r', '\n']) < 0) return text;
+        var out_ = new StringBuilder(text.Length + 8);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == '\r')
+            {
+                out_.Append(breaks);
+                if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+            }
+            else if (c == '\n') out_.Append(breaks);
+            else out_.Append(c);
+        }
+        return out_.ToString();
+    }
 
     private static string BlobTypeOption(IntPtr ctx, IntPtr options, out IntPtr exception)
     {

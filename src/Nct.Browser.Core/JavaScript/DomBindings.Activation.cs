@@ -163,6 +163,89 @@ internal partial class DomBindings
         if (liveChecked.TryGetValue(key, out var live) && live.Seq < seq) liveChecked.Remove(key);
     }
 
+    /// <summary>Engine-side live values for controls with no
+    /// materialized bridge state yet (F3: detached inputs -- the
+    /// view's StateForWriting only finds in-document nodes, so a
+    /// script-set value on a detached input would silently drop).
+    /// Mirrors liveChecked: the bridge facet wins, then the aside
+    /// value, then the value attribute (the default).</summary>
+    private readonly Dictionary<string, string> liveValues = new(StringComparer.Ordinal);
+
+    private string GetLiveValue(BrowserDocument.Node node)
+    {
+        var key = ControlKeyOfNode(node);
+        if (IsFileInput(node))
+        {
+            // The view derives the file display from its own
+            // picked filename (script values never land there),
+            // so a non-empty bridge facet -- a real pick -- wins;
+            // otherwise the engine-side selection or set value.
+            if (controls?.GetControlValue(key) is { } picked && picked.Length > 0) return picked;
+            if (inputFiles.TryGetValue(key, out var chosen) && chosen.Count > 0
+                && !string.IsNullOrEmpty(chosen[0].Name)) return FakePathOf(chosen[0].Name);
+            if (liveValues.TryGetValue(key, out var set)) return set;
+            return node.GetAttribute("value") ?? "";
+        }
+        if (controls?.GetControlValue(key) is { } facet) return facet;
+        if (liveValues.TryGetValue(key, out var live)) return live;
+        return node.GetAttribute("value") ?? "";
+    }
+
+    private void SetLiveValue(BrowserDocument.Node node, string text)
+    {
+        var key = ControlKeyOfNode(node);
+        if (IsFileInput(node)) { liveValues[key] = text; return; }
+        if (controls is null) { liveValues[key] = text; return; }
+        controls.SetControlValue(key, text);
+        if (controls.GetControlValue(key) is null) liveValues[key] = text;
+        else liveValues.Remove(key);
+    }
+
+    /// <summary>Removes and returns an aside value: the view calls
+    /// this once when a text-entry control state materializes, so
+    /// script-set values predating layout survive creation from
+    /// the (default) attribute.</summary>
+    internal string? TakePendingValue(string key)
+    {
+        if (!liveValues.TryGetValue(key, out var live)) return null;
+        liveValues.Remove(key);
+        return live;
+    }
+
+    /// <summary>Whether the input strips newlines from its value
+    /// (F3: the value sanitization algorithm for hidden, text,
+    /// search, telephone, URL, and password -- missing type is
+    /// text).</summary>
+    private static bool IsNewlineStrippingInput(BrowserDocument.Node node)
+    {
+        if (node.Kind != BrowserNodeKind.Element || node.Name is not { } tag
+            || !tag.Equals("input", StringComparison.OrdinalIgnoreCase)) return false;
+        return (node.GetAttribute("type") ?? "text").ToLowerInvariant() switch
+        {
+            "hidden" or "text" or "search" or "tel" or "url" or "password" => true,
+            _ => false,
+        };
+    }
+
+    /// <summary>Last click coordinates per image-button submitter
+    /// (F3: FormData(form, imageButton) appends name.x/name.y --
+    /// zeros for .click() or an unactivated submitter, the
+    /// dispatched clientX/clientY otherwise). Persistent per node
+    /// (overwritten per activation), like the spec's selected
+    /// coordinates.</summary>
+    private readonly Dictionary<string, (int X, int Y)> submitterCoords = new(StringComparer.Ordinal);
+
+    /// <summary>Records the click point when an image button
+    /// activates, for a later FormData construction.</summary>
+    internal void NoteImageClickCoords(BrowserDocument.Node node, double clientX, double clientY)
+    {
+        if (node.Kind != BrowserNodeKind.Element || node.Name is not { } name
+            || !name.Equals("input", StringComparison.OrdinalIgnoreCase)) return;
+        if (node.GetAttribute("type") is not { } type
+            || !type.Equals("image", StringComparison.OrdinalIgnoreCase)) return;
+        submitterCoords[ControlKeyOfNode(node)] = ((int)clientX, (int)clientY);
+    }
+
     /// <summary>Whether the node is a checkbox/radio input: the
     /// view materializes control state for such nodes on script
     /// write (StateForWriting) and layout reuses the state, so a
@@ -189,6 +272,7 @@ internal partial class DomBindings
         {
             controls.SetControlChecked(key, on);
             if (controls.GetControlChecked(key) is null) liveChecked[key] = (on, ++checkedSeq);
+            else liveChecked.Remove(key);
             return;
         }
         liveChecked[key] = (on, ++checkedSeq);

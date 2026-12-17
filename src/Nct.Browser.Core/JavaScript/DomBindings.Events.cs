@@ -647,6 +647,10 @@ internal sealed partial class DomBindings
             // must not see a nested redispatch's re-targeting.
             if (activationTarget is not null)
             {
+                // F3: capture the click point for an image-button
+                // activation before the behavior runs (FormData
+                // reads it as name.x/name.y).
+                if (!state.Prevented) NoteImageClickCoords(activationTarget, state.ClientX, state.ClientY);
                 if (!state.Prevented) RunActivationBehavior(activationTarget, eventTarget);
                 else if (IsCheckable(activationTarget)) RunLegacyCanceledActivation(activationTarget, preChecked, preGroup ?? []);
             }

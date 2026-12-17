@@ -610,8 +610,9 @@ sealed class FakeFetcher : PageFetcher
 /// <summary>A parser for the fake line format: text:X, link:href, img:src —
 /// enough tree to exercise the document, stylesheet and image stages.</summary>
 /// <summary>Records every request and answers with a one-line page,
-/// so submission checks can assert the exact URL, method and body.</summary>
-sealed class RecordingFetcher : PageFetcher
+/// so submission checks can assert the exact URL, method and body.
+/// Unsealed for script-fetching subclasses (F3).</summary>
+class RecordingFetcher : PageFetcher
 {
     public List<(string Url, string Method, string? Body, string? ContentType)> Requests { get; } = [];
 
@@ -636,6 +637,23 @@ sealed class RecordingFetcher : PageFetcher
     {
         Requests.Add((uri.OriginalString, method, body is null ? null : Encoding.UTF8.GetString(body), contentType));
         return Task.FromResult(new FetchedPage(uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
+    }
+}
+
+/// <summary>RecordingFetcher that also answers script-initiated
+/// requests (fetch()/XHR with bodies ride
+/// FetchForScriptRequestAsync; the base stub only serves the
+/// legacy GET entry point, so a FormData POST would fall
+/// through to real DNS). Records into the same Requests list
+/// and answers the same canned page.</summary>
+sealed class RecordingScriptFetcher : RecordingFetcher
+{
+    public override Task<FetchedPage> FetchForScriptRequestAsync(ScriptFetchRequest scriptRequest, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(scriptRequest.Uri);
+        Requests.Add((scriptRequest.Uri.OriginalString, scriptRequest.Method,
+            scriptRequest.Body is null ? null : Encoding.UTF8.GetString(scriptRequest.Body), scriptRequest.ContentType));
+        return Task.FromResult(new FetchedPage(scriptRequest.Uri, 200, "text/plain", "utf-8", Encoding.UTF8.GetBytes("text:landed")));
     }
 }
 

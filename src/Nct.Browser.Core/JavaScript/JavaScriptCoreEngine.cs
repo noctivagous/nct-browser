@@ -396,6 +396,20 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         }
     }
 
+    /// <summary>Removes and returns the bindings' aside value for
+    /// a text-entry control: the view calls this once when the
+    /// state materializes, so script-set values predating layout
+    /// survive creation from the (default) attribute.</summary>
+    public string? TakePendingValue(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.TakePendingValue(key);
+        }
+    }
+
     /// <summary>Drops the bindings' aside checked entry only when
     /// it is older than the given sequence: a materializing radio
     /// supersedes older same-group pendings, while a newer one
@@ -1449,12 +1463,14 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         if (copy == IntPtr.Zero) return "";
         try
         {
-            // Sized from the maximum UTF-8 size up front:
-            // JSStringGetUTF8CString truncates into a small buffer
-            // without reporting the needed size (see DomBindings).
-            var buffer = new byte[JSStringGetMaximumUTF8CStringSize(copy)];
-            var length = JSStringGetUTF8CString(copy, buffer, (nuint)buffer.Length);
-            return length == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
+            // UTF-16 units, read directly: the UTF-8 read drops
+            // lone surrogates (see DomBindings), which IDL strings
+            // must round-trip (F3).
+            var length = (int)JSStringGetLength(copy);
+            if (length == 0) return "";
+            var chars = new char[length];
+            System.Runtime.InteropServices.Marshal.Copy(JSStringGetCharactersPtr(copy), chars, 0, length);
+            return new string(chars);
         }
         finally { JSStringRelease(copy); }
     }
@@ -1489,6 +1505,8 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetMaximumUTF8CStringSize(IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetLength(IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringGetCharactersPtr(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSEvaluateScript(IntPtr ctx, IntPtr script, IntPtr thisObject, IntPtr sourceURL, int startingLineNumber, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern uint JSValueGetType(IntPtr ctx, IntPtr value);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueToBoolean(IntPtr ctx, IntPtr value);

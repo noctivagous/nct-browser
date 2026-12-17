@@ -1721,14 +1721,21 @@ internal sealed partial class DomBindings
             ("get", callFormDataGet, 0),
             ("getAll", callFormDataGetAll, 0),
             ("has", callFormDataHas, 0),
-            ("delete", callFormDataDelete, 0)
+            ("delete", callFormDataDelete, 0),
+            ("entries", callFormDataEntries, 0),
+            ("keys", callFormDataKeys, 0),
+            ("values", callFormDataValues, 0)
         ]);
         SetGlobal("__nctMakeXhr", MakeHostFunction("makeXhr"));
         SetGlobal("__nctMakeFormData", MakeHostFunction("makeFormData"));
         var xhrCtor = EvaluateFunction("(function XMLHttpRequest() { return __nctMakeXhr(); })");
         SetXhrConstants(xhrCtor);
         SetGlobal("XMLHttpRequest", xhrCtor);
-        SetGlobal("FormData", EvaluateFunction("(function FormData() { return __nctMakeFormData(); })"));
+        var formDataCtor = EvaluateFunction("(function FormData(form, submitter) { var o = __nctMakeFormData(form, submitter); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        var formDataProto = ClassProtoOf(formDataClass);
+        SetProp(formDataCtor, "prototype", formDataProto);
+        SetProp(formDataProto, "constructor", formDataCtor);
+        SetGlobal("FormData", formDataCtor);
     }
 
     private void SetXhrConstants(IntPtr target)
@@ -1750,12 +1757,7 @@ internal sealed partial class DomBindings
         return obj;
     }
 
-    private IntPtr MakeFormDataObject(IntPtr ctx)
-    {
-        var obj = JSObjectMake(ctx, formDataClass, GCHandle.ToIntPtr(GCHandle.Alloc(new FormDataHolder(new FormDataState(), this))));
-        JSValueProtect(ctx, obj);
-        return obj;
-    }
+    private IntPtr MakeFormDataObject(IntPtr ctx) => MakeFormDataObject(new FormDataState());
 
     /// <summary>Wraps a decoded form state (Response/Request
     /// formData()): the holder keeps the entries alive for the
@@ -2329,7 +2331,10 @@ internal sealed partial class DomBindings
         if (BlobOf(ctx, valueValue) is { } blob)
         {
             entry.Blob = blob;
-            entry.FileName = fileNameValue != IntPtr.Zero && !JSValueIsUndefined(ctx, fileNameValue) ? ToManagedString(ctx, fileNameValue) : "blob";
+            // An omitted filename defaults to the File's own name,
+            // else "blob" (F3: the punctuation file's quoted/CR
+            // filenames must survive append into multipart).
+            entry.FileName = fileNameValue != IntPtr.Zero && !JSValueIsUndefined(ctx, fileNameValue) ? ToManagedString(ctx, fileNameValue) : blob.Name ?? "blob";
         }
         else entry.Text = ToManagedString(ctx, valueValue);
         state.Entries.Add(entry);
@@ -2358,7 +2363,7 @@ internal sealed partial class DomBindings
         var name = ToManagedString(ctx, ReadArg(arguments, 0));
         var entry = holder.State.Entries.FirstOrDefault(e => e.Name == name);
         if (entry is null) return JSValueMakeNull(ctx);
-        return entry.Blob is { } blob ? holder.Bindings.MakeBlobJsObject(blob.Data, blob.Type) : MakeString(ctx, entry.Text ?? "");
+        return holder.Bindings.EntryValueToJs(ctx, entry);
     }
 
     private static IntPtr CallFormDataGetAll(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -2367,7 +2372,7 @@ internal sealed partial class DomBindings
         if (FormDataHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeUndefined(ctx);
         var name = ToManagedString(ctx, ReadArg(arguments, 0));
         var values = holder.State.Entries.Where(e => e.Name == name)
-            .Select(e => e.Blob is { } blob ? holder.Bindings.MakeBlobJsObject(blob.Data, blob.Type) : MakeString(ctx, e.Text ?? ""))
+            .Select(e => holder.Bindings.EntryValueToJs(ctx, e))
             .ToList();
         return holder.Bindings.MakeArray(values.ToArray());
     }
@@ -2389,9 +2394,26 @@ internal sealed partial class DomBindings
     }
 
     /// <summary>Multipart encoding for fetch/XHR sends: string
-    /// parts as form fields, Blob parts as file fields. Names are
-    /// written raw in this subset (no percent-escaping of quotes
-    /// or newlines in names).</summary>
+    /// parts as form fields, Blob parts as file fields (F3: names
+    /// and filenames escape CR, LF, and DQUOTE per the multipart
+    /// rules; text values normalize line breaks to CRLF).</summary>
+    private static string EscapeMultipartName(string value) =>
+        value.Replace("\r", "%0D").Replace("\n", "%0A").Replace("\"", "%22");
+
+    private static string NormalizeMultipartValue(string value)
+    {
+        if (value.AsSpan().IndexOfAny(['\r', '\n']) < 0) return value;
+        var out_ = new System.Text.StringBuilder(value.Length + 8);
+        for (var i = 0; i < value.Length; i++)
+        {
+            var c = value[i];
+            if (c == '\r') { out_.Append("\r\n"); if (i + 1 < value.Length && value[i + 1] == '\n') i++; }
+            else if (c == '\n') out_.Append("\r\n");
+            else out_.Append(c);
+        }
+        return out_.ToString();
+    }
+
     private static (byte[] Body, string ContentType) EncodeMultipart(FormDataState state)
     {
         var boundary = "----NctBrowserFormBoundary" + Guid.NewGuid().ToString("N")[..16];
@@ -2402,14 +2424,14 @@ internal sealed partial class DomBindings
             Write($"--{boundary}\r\n");
             if (entry.Blob is { } blob)
             {
-                Write($"Content-Disposition: form-data; name=\"{entry.Name}\"; filename=\"{entry.FileName ?? "blob"}\"\r\n");
+                Write($"Content-Disposition: form-data; name=\"{EscapeMultipartName(entry.Name)}\"; filename=\"{EscapeMultipartName(entry.FileName ?? "blob")}\"\r\n");
                 Write($"Content-Type: {(blob.Type.Length > 0 ? blob.Type : "application/octet-stream")}\r\n\r\n");
                 ms.Write(blob.Data, 0, blob.Data.Length);
                 Write("\r\n");
             }
             else
             {
-                Write($"Content-Disposition: form-data; name=\"{entry.Name}\"\r\n\r\n{entry.Text ?? ""}\r\n");
+                Write($"Content-Disposition: form-data; name=\"{EscapeMultipartName(entry.Name)}\"\r\n\r\n{NormalizeMultipartValue(entry.Text ?? "")}\r\n");
             }
         }
         Write($"--{boundary}--\r\n");

@@ -3176,6 +3176,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             // normal group path and supersedes older same-group
             // pendings, so pre-layout script order settles
             // deterministically in document order.
+            // F3: a boundary script may have set a text-entry value
+            // before any layout materialized the state -- apply it
+            // over the attribute default, consuming it exactly once.
+            if (state.Kind is ControlKind.TextInput or ControlKind.TextArea or ControlKind.Hidden
+                && context.JsEngine?.TakePendingValue(key) is { } pendingValue)
+                state.Value = pendingValue;
             if (state.Kind is ControlKind.Checkbox or ControlKind.Radio
                 && context.JsEngine?.TakePendingChecked(key) is { } pending)
             {

@@ -929,6 +929,9 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callFormDataGetAll = CallFormDataGetAll;
     private static readonly CallAsFunctionCallback callFormDataHas = CallFormDataHas;
     private static readonly CallAsFunctionCallback callFormDataDelete = CallFormDataDelete;
+    private static readonly CallAsFunctionCallback callFormDataEntries = CallFormDataEntries;
+    private static readonly CallAsFunctionCallback callFormDataKeys = CallFormDataKeys;
+    private static readonly CallAsFunctionCallback callFormDataValues = CallFormDataValues;
     private static readonly CallAsFunctionCallback callGetBoundingClientRect = CallGetBoundingClientRect;
     private static readonly CallAsFunctionCallback callGetClientRects = CallGetClientRects;
     private static readonly CallAsFunctionCallback callIoObserve = CallIoObserve;
@@ -1139,7 +1142,7 @@ internal sealed partial class DomBindings : IDisposable
 
     private sealed class XhrHolder(XhrState state) { public XhrState State = state; }
 
-    private sealed class FormDataEntry { public required string Name; public string? Text; public BlobState? Blob; public string? FileName; }
+    private sealed class FormDataEntry { public required string Name; public string? Text; public BlobState? Blob; public string? FileName; public IntPtr JsFile; }
     private sealed class FormDataState { public List<FormDataEntry> Entries = []; }
     private sealed class FormDataHolder(FormDataState state, DomBindings bindings) { public FormDataState State = state; public DomBindings Bindings = bindings; }
 
@@ -7342,8 +7345,10 @@ internal sealed partial class DomBindings : IDisposable
     {
         // JSStringCreateWithUTF8CString stops at the first NUL, so
         // decoded text containing U+0000 (routine for UTF-16) takes
-        // the length-aware path instead of being truncated.
-        if (value.IndexOf('\0') < 0)
+        // the length-aware path instead of being truncated. The UTF-8
+        // marshal also cannot carry lone surrogates (F3: IDL strings
+        // round-trip them), so those take the same UTF-16 path.
+        if (value.IndexOf('\0') < 0 && value.AsSpan().IndexOfAnyInRange('\ud800', '\udfff') < 0)
         {
             var jsString = JSStringCreateWithUTF8CString(value);
             var result = JSValueMakeString(ctx, jsString);
@@ -7389,19 +7394,20 @@ internal sealed partial class DomBindings : IDisposable
     }
 
     /// <summary>Converts a JSString to a managed string at its full
-    /// length. The buffer is sized from JSStringGetMaximumUTF8CStringSize:
-    /// JSStringGetUTF8CString silently truncates into a too-small
-    /// buffer and reports only the bytes written, so a grow-on-demand
-    /// loop over its return value never grows (every string past
-    /// 8191 chars arrived truncated until this was sized up front —
-    /// found by the section-59 storage quota checks).</summary>
+    /// length, reading UTF-16 units directly. The earlier UTF-8
+    /// read (JSStringGetUTF8CString) silently dropped lone
+    /// surrogates, so IDL strings could not round-trip them (F3:
+    /// input.name must retain unpaired surrogates while byte
+    /// encodings replace them with U+FFFD downstream). The
+    /// characters pointer is only valid while the string lives,
+    /// so the units are copied out immediately.</summary>
     private static string Utf8FromJsString(IntPtr jsString)
     {
-        var size = JSStringGetMaximumUTF8CStringSize(jsString);
-        if (size == 0) return "";
-        var buffer = new byte[size];
-        var length = JSStringGetUTF8CString(jsString, buffer, (nuint)buffer.Length);
-        return length == 0 ? "" : Encoding.UTF8.GetString(buffer, 0, (int)length - 1);
+        var length = (int)JSStringGetLength(jsString);
+        if (length == 0) return "";
+        var chars = new char[length];
+        Marshal.Copy(JSStringGetCharactersPtr(jsString), chars, 0, length);
+        return new string(chars);
     }
 
     public void Dispose()
@@ -7707,6 +7713,8 @@ internal sealed partial class DomBindings : IDisposable
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern void JSStringRelease(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetUTF8CString(IntPtr str, byte[] buffer, nuint size);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetMaximumUTF8CStringSize(IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern nuint JSStringGetLength(IntPtr str);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSStringGetCharactersPtr(IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueToStringCopy(IntPtr ctx, IntPtr value, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeString(IntPtr ctx, IntPtr str);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSValueMakeBoolean(IntPtr ctx, [MarshalAs(UnmanagedType.I1)] bool value);
