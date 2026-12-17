@@ -64,7 +64,7 @@ public partial class DebugPage : ContentPage
         RenderScroll.IsVisible = isRender;
         NctHeader.IsVisible = split;
         ChromeHeader.IsVisible = split;
-        ChromeScroll.IsVisible = split;
+        ChromeContent.IsVisible = split;
         TextGrid.RowDefinitions[0] = new RowDefinition(split ? GridLength.Auto : new GridLength(0));
         TextGrid.RowDefinitions[2] = new RowDefinition(split ? GridLength.Auto : new GridLength(0));
         TextGrid.RowDefinitions[3] = new RowDefinition(split ? GridLength.Star : new GridLength(0));

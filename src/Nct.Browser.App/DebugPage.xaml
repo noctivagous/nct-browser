@@ -16,13 +16,11 @@
         </HorizontalStackLayout>
         <Grid x:Name="TextGrid" Grid.Row="1" RowDefinitions="0,*,0,0">
             <Label x:Name="NctHeader" Grid.Row="0" Text="NCT Browser" FontSize="11" FontAttributes="Bold" IsVisible="False" />
-            <ScrollView x:Name="TextScroll" Grid.Row="1">
-                <Label x:Name="Content" FontFamily="Consolas" FontSize="12" />
-            </ScrollView>
+            <Editor x:Name="Content" Grid.Row="1" FontFamily="Consolas" FontSize="12"
+                    IsReadOnly="True" BackgroundColor="Transparent" />
             <Label x:Name="ChromeHeader" Grid.Row="2" Text="Chrome for Testing (reference)" FontSize="11" FontAttributes="Bold" IsVisible="False" />
-            <ScrollView x:Name="ChromeScroll" Grid.Row="3" IsVisible="False">
-                <Label x:Name="ChromeContent" FontFamily="Consolas" FontSize="12" />
-            </ScrollView>
+            <Editor x:Name="ChromeContent" Grid.Row="3" FontFamily="Consolas" FontSize="12"
+                    IsReadOnly="True" BackgroundColor="Transparent" IsVisible="False" />
         </Grid>
         <ScrollView x:Name="RenderScroll" Grid.Row="1" IsVisible="False">
             <VerticalStackLayout Spacing="6">
