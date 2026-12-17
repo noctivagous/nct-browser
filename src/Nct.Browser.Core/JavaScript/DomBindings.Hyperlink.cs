@@ -1,3 +1,5 @@
+using System.Text;
+using Nct.Browser.Core;
 using Nct.Layout.Browser;
 
 namespace Nct.Browser.Core.JavaScript;
@@ -23,7 +25,112 @@ partial class DomBindings
     {
         var attribute = target.Node.GetAttribute("href");
         if (attribute is null) return null;
-        return UrlState.TryParse(attribute, target.Bindings.DocumentBaseUrl(target));
+        var parsed = UrlState.TryParse(attribute, target.Bindings.DocumentBaseUrl(target));
+        if (parsed is not null && LegacyDocumentEncoding(target) is { } encoding)
+            ApplyLegacyQuery(parsed, attribute, encoding);
+        return parsed;
+    }
+
+    // F5: the document encoding for URL purposes (the <meta
+    // charset> sniff; the WPT legacy-encoder files drive <a>
+    // query encoding through it). Detached trees keep UTF-8
+    // (createHTMLDocument/DOMParser documents); a shadow-tree
+    // anchor climbs to its host's page. Only big5 and
+    // iso-2022-jp take the legacy path -- every other label
+    // (including windows-1252 and friends) keeps the UTF-8
+    // query the parser already produced.
+    private static string? LegacyDocumentEncoding(Target target)
+    {
+        var bindings = target.Bindings;
+        // The node document governs (a page-created anchor still
+        // reads the page encoding while detached -- the WPT
+        // shape); detached and child documents stay UTF-8.
+        if (bindings.DocumentKeyOf(target.Node) != "") return null;
+        var document = bindings.DocOfNode(target.Node);
+        foreach (var node in document.Descendants(document.DocumentNode))
+        {
+            if (node.Kind != BrowserNodeKind.Element
+                || !string.Equals(node.Name, "meta", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var charset = node.GetAttribute("charset");
+            if (string.IsNullOrEmpty(charset)) continue;
+            if (!TextEncodings.TryResolveLabel(charset, out var info)) return null;
+            return info.CanonicalName is "big5" or "iso-2022-jp" ? info.CanonicalName : null;
+        }
+        return null;
+    }
+
+    // F5: re-encodes the query with the document encoding. The
+    // raw query substring comes from the href attribute (never
+    // from Uri's UTF-8 query: decoding then re-encoding would
+    // corrupt valid triplets). Each code point: ASCII through
+    // the query percent-encode set (C0/space/DQUOTE/#/</>/DEL
+    // -> %XX uppercase, '%' and every other ASCII byte raw);
+    // non-ASCII through the legacy encoder (error -> NCR of the
+    // reported code point, NCR chars through the strict set).
+    // The pair list keeps the standard parse (searchParams.get
+    // stays Unicode); only the serialized RawQuery carries the
+    // legacy bytes.
+    private static void ApplyLegacyQuery(UrlState parsed, string attribute, string encoding)
+    {
+        var qi = attribute.IndexOf('?');
+        var hi = attribute.IndexOf('#');
+        if (qi < 0 || (hi >= 0 && qi > hi)) return;
+        var raw = hi < 0 ? attribute[(qi + 1)..] : attribute[(qi + 1)..hi];
+        var sb = new StringBuilder(raw.Length + 16);
+        if (encoding == "big5")
+            EncodeBig5Query(raw, sb);
+        else
+            EncodeIso2022JpQuery(raw, sb);
+        parsed.Params.RawQuery = sb.ToString();
+    }
+
+    private static int QueryCodePointAt(string raw, int i, out int units)
+    {
+        var c = raw[i];
+        if (char.IsHighSurrogate(c) && i + 1 < raw.Length && char.IsLowSurrogate(raw[i + 1]))
+        {
+            units = 2;
+            return char.ConvertToUtf32(raw, i);
+        }
+        units = 1;
+        return c;
+    }
+
+    private static void EncodeBig5Query(string raw, StringBuilder sb)
+    {
+        var bytes = new List<byte>();
+        for (var i = 0; i < raw.Length;)
+        {
+            var cp = QueryCodePointAt(raw, i, out var units);
+            bytes.Clear();
+            if (LegacyQueryEncoders.TryEncodeBig5(cp, bytes))
+                LegacyQueryEncoders.AppendQueryBytes(sb, bytes);
+            else
+                LegacyQueryEncoders.AppendNcr(sb, cp);
+            i += units;
+        }
+    }
+
+    private static void EncodeIso2022JpQuery(string raw, StringBuilder sb)
+    {
+        var encoder = new LegacyQueryEncoders.Iso2022JpEncoder();
+        var bytes = new List<byte>();
+        for (var i = 0; i < raw.Length;)
+        {
+            var cp = QueryCodePointAt(raw, i, out var units);
+            bytes.Clear();
+            var ok = encoder.EncodeCodePoint(cp, bytes, out var error);
+            // Error bytes carry the jis0208-exit transition;
+            // the NCR follows it.
+            LegacyQueryEncoders.AppendQueryBytes(sb, bytes);
+            if (!ok)
+                LegacyQueryEncoders.AppendNcr(sb, error);
+            i += units;
+        }
+        bytes.Clear();
+        encoder.Flush(bytes);
+        LegacyQueryEncoders.AppendQueryBytes(sb, bytes);
     }
 
     private static IntPtr GetAnchorPart(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
