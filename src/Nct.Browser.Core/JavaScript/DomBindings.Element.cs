@@ -421,6 +421,11 @@ internal sealed partial class DomBindings
         if (target is null || !IsHrefElement(target.Node)) return JSValueMakeUndefined(ctx);
         var attribute = target.Node.GetAttribute("href");
         if (attribute is null) return MakeString(ctx, "");
+        // F1: anchors and areas resolve through the WHATWG parser
+        // against the document base element (shared with the
+        // hyperlink utils); link/base keep the .NET shape.
+        if (target.Node.Name is "a" or "area")
+            return MakeString(ctx, AnchorUrl(target)?.Href ?? attribute);
         if (target.Bindings.BaseUrlString(target) is { } baseUrl
             && Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri)
             && Uri.TryCreate(baseUri, attribute, out var resolved))

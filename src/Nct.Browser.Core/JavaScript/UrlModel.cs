@@ -55,9 +55,22 @@ internal sealed class UrlSearchParamsState
         return sb.ToString();
     }
 
-    private void Touch() { if (Owner is not null) Owner.QueryPresent = true; }
+    private void Touch()
+    {
+        if (Owner is not null) Owner.QueryPresent = true;
+        RawQuery = Serialize();
+    }
 
     public void Append(string name, string value) { Pairs.Add((name, value)); Touch(); }
+
+    // F1: the owning URL's raw query text (without '?'). The URL
+    // Standard stores the query as a string: "?query" stays
+    // "?query" on the URL even though the shared pair list holds
+    // ("query", "") and the urlencoded serializer would write
+    // "query=" (urltestdata opaque/bare-query entries; the
+    // failure.html href class). Pair-list mutations write back
+    // through Touch, so the two views cannot drift.
+    public string RawQuery = "";
 
     public void Set(string name, string value)
     {
@@ -186,7 +199,7 @@ internal sealed class UrlState
         "hostname" => Host ?? "",
         "port" => Port is { } p && p != DefaultPort(Scheme) ? p.ToString(CultureInfo.InvariantCulture) : "",
         "pathname" => Host is not null && Path.Length == 0 ? "/" : Path,
-        "search" => Params.Serialize() is { Length: > 0 } s ? "?" + s : "",
+        "search" => Params.RawQuery.Length > 0 ? "?" + Params.RawQuery : "",
         "hash" => Fragment is { Length: > 0 } f ? "#" + f : "",
         "origin" => Origin,
         _ => null,
@@ -223,9 +236,12 @@ internal sealed class UrlState
                 if (Host is not null) Path = text.StartsWith('/') ? text : "/" + text;
                 return true;
             case "search":
-                var query = text.StartsWith('?') ? text[1..] : text;
-                if (query.Length == 0) { Params.ReplaceWith(""); QueryPresent = false; }
-                else { Params.ReplaceWith(query); QueryPresent = true; }
+                // F1: an empty setter clears the query (QueryPresent
+                // false drops the '?'); any other text, including a
+                // bare '?', leaves it present with the serialized
+                // pairs as the raw text.
+                if (text.Length == 0) { Params.ReplaceWith(""); Params.RawQuery = ""; QueryPresent = false; }
+                else { Params.ReplaceWith(text.StartsWith('?') ? text[1..] : text); QueryPresent = true; Params.RawQuery = Params.Serialize(); }
                 return true;
             case "hash":
                 Fragment = text.Length == 0 ? null : text.StartsWith('#') ? text[1..] : text;
@@ -254,7 +270,7 @@ internal sealed class UrlState
                 sb.Append(Path.Length == 0 ? "/" : Path);
             }
             else sb.Append(Path);
-            if (QueryPresent || Params.Pairs.Count > 0) sb.Append('?').Append(Params.Serialize());
+            if (QueryPresent || Params.Pairs.Count > 0) sb.Append('?').Append(Params.RawQuery);
             if (Fragment is not null) sb.Append('#').Append(Fragment);
             return sb.ToString();
         }
@@ -310,6 +326,14 @@ internal sealed class UrlState
         while (stop > start && input[stop - 1] <= ' ') stop--;
         input = input[start..stop].Replace("\t", "").Replace("\n", "").Replace("\r", "");
         var own = OwnScheme(input);
+        // F1: the base is itself a URL that must parse (the
+        // failure.html base-argument class: new URL("about:blank",
+        // invalid) throws even though the input is absolute). This
+        // runs before every parse path, including the opaque
+        // fast path below. A relative-only default still applies
+        // when no base is passed at all.
+        if (baseHref is not null && TryParse(baseHref, null) is null)
+            return null;
         // T3: a non-special scheme without "//" is an opaque path
         // (mailto:addr must round-trip verbatim); .NET Uri accepts
         // some of these and reshapes them into hierarchical form,
@@ -319,6 +343,10 @@ internal sealed class UrlState
         var forSpecial = own is not null
             ? IsSpecialScheme(own)
             : baseHref is not null && IsSpecialScheme(SchemeGuess(baseHref));
+        // F1: a bare special scheme ("http:") never parses (the
+        // a-element "Parsing: <http:>" class).
+        if (own is not null && IsSpecialScheme(own) && input.Length == own.Length + 1)
+            return null;
         // A5: a relative reference cannot resolve against a
         // cannot-be-a-base URL (about:, data:, mailto: -- a
         // non-special scheme with no "//"): only a fragment-only
@@ -331,6 +359,29 @@ internal sealed class UrlState
             && !baseHref[(baseScheme.Length + 1)..].StartsWith("//"))
             return null;
         if (forSpecial) input = input.Replace('\\', '/');
+        // F1: a special scheme with one slash resolves like a
+        // relative reference when the base shares the scheme
+        // (urltestdata "http:/example.com/" against an http base),
+        // and as an authority otherwise ("ftp:/example.com/"
+        // against an http base, or any single-slash form with no
+        // base).
+        if (own is not null && IsSpecialScheme(own))
+        {
+            var rest = input[(own.Length + 1)..];
+            if (rest.StartsWith('/') && !rest.StartsWith("//"))
+            {
+                var baseSchemeName = baseHref is null ? null : OwnScheme(baseHref) ?? SchemeGuess(baseHref);
+                input = baseSchemeName is not null && string.Equals(baseSchemeName, own, StringComparison.OrdinalIgnoreCase)
+                    ? rest
+                    : own + "://" + rest[1..];
+            }
+        }
+        // F1: WHATWG authority pre-validation on the raw text.
+        // System.Uri accepts authorities the URL Standard rejects,
+        // so the failure.html/auth-anchor classes are gated here,
+        // before Uri ever sees the input.
+        if (!AuthorityValid(own, input, baseHref))
+            return null;
         Uri? uri;
         if (Uri.TryCreate(input, UriKind.Absolute, out var absolute)) uri = absolute;
         else if (baseHref is not null && Uri.TryCreate(baseHref, UriKind.Absolute, out var baseUri)
@@ -338,6 +389,112 @@ internal sealed class UrlState
         else if (own is not null && !IsSpecialScheme(own)) return OpaqueFallback(input, own);
         else return null;
         return FromUri(uri, input);
+    }
+
+    /// <summary>WHATWG authority pre-validation on the raw input
+    /// text (F1). System.Uri accepts authorities the URL Standard
+    /// rejects, so the failure.html and failure-anchor classes are
+    /// gated here before Uri sees the input: forbidden host code
+    /// points, unclosed or zoned IPv6, non-hex '%' in opaque hosts
+    /// and any '%' in special hosts, non-numeric or out-of-range
+    /// ports, empty hosts with an explicit port or userinfo (any
+    /// scheme) or with a special scheme, and any port or
+    /// credentials on file:. IDN hosts map through the shared
+    /// ASCII step and the mapped form must be a clean domain.
+    /// Returns true when there is no "//" authority to gate.
+    /// </summary>
+    private static bool AuthorityValid(string? own, string input, string? baseHref)
+    {
+        string rest;
+        string? scheme;
+        if (own is not null && input.StartsWith(own + ":", StringComparison.OrdinalIgnoreCase))
+        {
+            rest = input[(own.Length + 1)..];
+            scheme = own;
+        }
+        else if (own is null)
+        {
+            // Protocol-relative (or schemeless) input: the base, if
+            // any, lends the scheme for the special/file rules.
+            rest = input;
+            scheme = baseHref is null ? null : OwnScheme(baseHref) ?? SchemeGuess(baseHref);
+        }
+        else return true; // Single-slash rewrite: a relative reference now.
+        if (!rest.StartsWith("//", StringComparison.Ordinal)) return true;
+        var afterSlashes = rest[2..];
+        var end = afterSlashes.IndexOfAny(['/', '?', '#']);
+        var authority = end < 0 ? afterSlashes : afterSlashes[..end];
+        var at = authority.LastIndexOf('@');
+        var hostPort = at < 0 ? authority : authority[(at + 1)..];
+        var special = scheme is not null && IsSpecialScheme(scheme);
+        var isFile = string.Equals(scheme, "file", StringComparison.OrdinalIgnoreCase);
+        string host;
+        string port;
+        if (hostPort.StartsWith('['))
+        {
+            // Bracketed IPv6: must close, and carries no zone (the
+            // URL Standard omits zone IDs entirely).
+            var close = hostPort.IndexOf(']');
+            if (close < 0) return false;
+            host = hostPort[..(close + 1)];
+            if (host.Contains('%')) return false;
+            var after = hostPort[(close + 1)..];
+            if (after.Length == 0) port = "";
+            else if (!after.StartsWith(':')) return false;
+            else port = after[1..];
+        }
+        else
+        {
+            var colon = hostPort.IndexOf(':');
+            host = colon < 0 ? hostPort : hostPort[..colon];
+            port = colon < 0 ? "" : hostPort[(colon + 1)..];
+            // A second colon outside brackets is an unbracketed
+            // IPv6 form, which never parses.
+            if (colon >= 0 && hostPort.IndexOf(':', colon + 1) >= 0) return false;
+            foreach (var c in host)
+            {
+                if (c <= ' ' || c == 0x7F || c is '<' or '>' or '[' or '\\' or ']' or '^' or '|') return false;
+                if (c == '%' && special) return false;
+            }
+            if (!special)
+            {
+                // Opaque hosts allow '%' only as a valid escape.
+                for (var i = 0; i < host.Length; i++)
+                    if (host[i] == '%' && (i + 2 >= host.Length || !Uri.IsHexDigit(host[i + 1]) || !Uri.IsHexDigit(host[i + 2])))
+                        return false;
+            }
+        }
+        if (host.Length == 0)
+        {
+            // file:/// is the only empty host with slashes that
+            // stays valid: any userinfo or port text fails every
+            // scheme, and a special scheme never has an empty host.
+            if (at >= 0 || hostPort.Contains(':')) return false;
+            if (special && !isFile) return false;
+        }
+        else if (special && !host.StartsWith('[') && !TryToAsciiClean(host)) return false;
+        if (port.Length > 0)
+        {
+            if (!port.All(char.IsAsciiDigit)) return false;
+            if (!int.TryParse(port, NumberStyles.None, CultureInfo.InvariantCulture, out var n) || n > 65535) return false;
+        }
+        // A URL cannot have a username, password or port when its
+        // scheme is file.
+        if (isFile && (at >= 0 || port.Length > 0)) return false;
+        return true;
+    }
+
+    /// <summary>The shared IDN step plus the mapped-form check:
+    /// UTS46 maps some junk (fullwidth colon/solidus) to ASCII
+    /// punctuation, so a mapped form that is not a clean domain
+    /// still fails.</summary>
+    private static bool TryToAsciiClean(string host)
+    {
+        if (!HostCanonicalization.TryToAscii(host, out var ascii)) return false;
+        foreach (var c in ascii)
+            if (!(c is >= 'a' and <= 'z' or >= '0' and <= '9' or '.' or '-' or '_'))
+                return false;
+        return true;
     }
 
     /// <summary>Absolute non-special URLs Uri rejects outright (a
@@ -358,11 +515,13 @@ internal sealed class UrlState
         if (query >= 0)
         {
             state.QueryPresent = true;
-            state.Params.ReplaceWith(EncodeOpaque(rest[(query + 1)..]));
+            var raw = EncodeOpaque(rest[(query + 1)..]);
+            state.Params.RawQuery = raw;
+            state.Params.ReplaceWith(raw);
             rest = rest[..query];
         }
         else if (input.Contains('#') && fragment is null) state.Fragment = "";
-        state.Path = EncodeOpaque(rest);
+        state.Path = EncodeOpaquePath(rest);
         return state;
     }
 
@@ -372,6 +531,28 @@ internal sealed class UrlState
         foreach (var c in text)
         {
             if (c <= ' ' || c == 0x7F) sb.Append('%').Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
+            else if (c < 0x80) sb.Append(c);
+            else foreach (var b in Encoding.UTF8.GetBytes([c])) sb.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>Opaque-path encoding (F1): the WHATWG opaque-path
+    /// state keeps spaces raw except a space immediately before
+    /// '?', '#' or the end (the input-level strip guarantees a
+    /// trailing space here is before a terminator), which encodes
+    /// as %20. C0/DEL and non-ASCII keep the EncodeOpaque
+    /// behaviour (only the space rule is urltestdata-evidenced).
+    /// </summary>
+    private static string EncodeOpaquePath(string text)
+    {
+        var sb = new StringBuilder(text.Length);
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (c == ' ' && i == text.Length - 1) sb.Append("%20");
+            else if (c == ' ') sb.Append(' ');
+            else if (c <= ' ' || c == 0x7F) sb.Append('%').Append(((int)c).ToString("X2", CultureInfo.InvariantCulture));
             else if (c < 0x80) sb.Append(c);
             else foreach (var b in Encoding.UTF8.GetBytes([c])) sb.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
         }
@@ -397,14 +578,19 @@ internal sealed class UrlState
             string host;
             if (uri.HostNameType == UriHostNameType.IPv6)
             {
-                // Uri expands the address; the URL Standard keeps the
-                // compressed serialization.
+                // F1: the URL Standard's compressed lowercase
+                // serialization (longest zero run, never the
+                // dotted tail .NET's ToString renders).
                 var inner = uri.Host.Trim('[', ']');
-                host = "[" + (System.Net.IPAddress.TryParse(inner, out var ip) ? ip.ToString() : inner) + "]";
+                host = "[" + (System.Net.IPAddress.TryParse(inner, out var ip) ? SerializeIpv6(ip) : inner) + "]";
             }
             else
             {
                 host = uri.Host;
+                // F1: file://localhost/ is file:/// (the localhost
+                // host empties; urltestdata file entries).
+                if (state.Scheme == "file" && string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
+                    host = "";
                 if (host.Length == 0 && state.Scheme != "file") return null;
                 // The URL Standard's domain-to-ASCII (shared with the
                 // origin audit): Unicode hosts serialize as punycode.
@@ -419,6 +605,10 @@ internal sealed class UrlState
                 }
             }
             state.Host = host;
+            // F1: hierarchical paths serialize slash-led (the URL
+            // Standard's path is a list; .NET strips the leading
+            // slash from file drive paths, producing file://C:/
+            // instead of file:///C:/).
             // Explicit port: Uri reports the scheme default even when
             // the text carried none, so read the authority text.
             var authority = ExtractAuthority(originalInput, uri);
@@ -434,6 +624,8 @@ internal sealed class UrlState
                 state.Password = split < 0 ? "" : at[(split + 1)..];
             }
             state.Path = uri.AbsolutePath;
+            if (state.Path.Length > 0 && !state.Path.StartsWith('/'))
+                state.Path = "/" + state.Path;
         }
         else
         {
@@ -471,6 +663,46 @@ internal sealed class UrlState
         }
     }
 
+    /// <summary>WHATWG IPv6 address serializer (F1): eight
+    /// lowercase hex pieces, the longest zero run (two or more,
+    /// first wins) compressed to "::". Never the dotted-quad tail
+    /// System.Net renders for a zero high prefix.</summary>
+    private static string SerializeIpv6(System.Net.IPAddress ip)
+    {
+        var bytes = ip.GetAddressBytes();
+        if (bytes.Length != 16) return ip.ToString();
+        var pieces = new int[8];
+        for (var i = 0; i < 8; i++) pieces[i] = (bytes[2 * i] << 8) | bytes[2 * i + 1];
+        var bestStart = -1;
+        var bestLen = 0;
+        for (var i = 0; i < 8;)
+        {
+            if (pieces[i] != 0) { i++; continue; }
+            var j = i;
+            while (j < 8 && pieces[j] == 0) j++;
+            if (j - i > bestLen) { bestLen = j - i; bestStart = i; }
+            i = j;
+        }
+        var sb = new StringBuilder();
+        var k = 0;
+        var first = true;
+        while (k < 8)
+        {
+            if (k == bestStart && bestLen >= 2)
+            {
+                sb.Append("::");
+                k += bestLen;
+                first = true;
+                continue;
+            }
+            if (!first) sb.Append(':');
+            sb.Append(pieces[k].ToString("x", CultureInfo.InvariantCulture));
+            first = false;
+            k++;
+        }
+        return sb.ToString();
+    }
+
     private static string? DecodePercent(string text)
     {
         var sb = new StringBuilder(text.Length);
@@ -496,6 +728,7 @@ internal sealed class UrlState
         if (query.Length > 0)
         {
             state.QueryPresent = true;
+            state.Params.RawQuery = query[1..];
             state.Params.ReplaceWith(query[1..]);
         }
         if (uri.Fragment.Length > 0) state.Fragment = uri.Fragment[1..];
@@ -526,6 +759,7 @@ internal sealed class UrlState
         QueryPresent = parsed.QueryPresent;
         Params.Pairs.Clear();
         Params.Pairs.AddRange(parsed.Params.Pairs);
+        Params.RawQuery = parsed.Params.RawQuery;
         Fragment = parsed.Fragment;
         return true;
     }

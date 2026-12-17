@@ -1947,7 +1947,18 @@ internal sealed partial class DomBindings
             return JSValueMakeUndefined(ctx);
         }
         state.Method = method;
-        state.Url = ToManagedString(ctx, ReadArg(arguments, 1));
+        var url = ToManagedString(ctx, ReadArg(arguments, 1));
+        // F1: open() parses the URL against the document URL and
+        // throws SyntaxError when it fails (the failure.html XHR
+        // class), matching the Fetch Request constructor's gate.
+        if (UrlState.TryParse(url, state.Bindings.navigation?.CurrentUrl) is null)
+        {
+            // A DOMException, not the JS SyntaxError constructor:
+            // assert_throws_dom requires the code (SYNTAX_ERR).
+            exception = MakeCssomDOMException(ctx, "SyntaxError", $"XHR open requires a valid URL: {url}.");
+            return JSValueMakeUndefined(ctx);
+        }
+        state.Url = url;
         state.Opened = true;
         state.Sent = false;
         state.Done = false;

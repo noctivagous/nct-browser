@@ -2253,6 +2253,27 @@ internal sealed partial class DomBindings : IDisposable
         return navigation?.CurrentUrl;
     }
 
+    /// <summary>F1: the document base URL for relative hyperlink
+    /// resolution: the first base element's href resolved against
+    /// the document URL, or the document URL when no usable base
+    /// element exists (url/a-element.html sets the base element
+    /// per case and resolves anchors against it, never against the
+    /// document URL). document.URL itself keeps BaseUrlString.
+    /// </summary>
+    private string? DocumentBaseUrl(Target target)
+    {
+        var fallback = BaseUrlString(target);
+        var doc = DocOf(target);
+        foreach (var node in doc.Descendants(doc.DocumentNode))
+        {
+            if (!string.Equals(node.Name, "base", StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.IsNullOrEmpty(node.GetAttribute("href"))) continue;
+            if (UrlState.TryParse(node.GetAttribute("href")!, fallback)?.Href is { } resolved) return resolved;
+            return fallback;
+        }
+        return fallback;
+    }
+
     /// <summary>The control-state key for a target: control state is
     /// per page keyed by node id, and child node ids collide with
     /// page ids (sequential per store), so a scoped node keys under

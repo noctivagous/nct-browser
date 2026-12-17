@@ -23,7 +23,7 @@ partial class DomBindings
     {
         var attribute = target.Node.GetAttribute("href");
         if (attribute is null) return null;
-        return UrlState.TryParse(attribute, target.Bindings.BaseUrlString(target));
+        return UrlState.TryParse(attribute, target.Bindings.DocumentBaseUrl(target));
     }
 
     private static IntPtr GetAnchorPart(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
