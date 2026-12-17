@@ -1142,6 +1142,60 @@ internal sealed partial class DomBindings
         return JSValueMakeUndefined(ctx);
     }
 
+    /// <summary>Element.insertAdjacentText: the insertAdjacentHTML
+    /// positions with a single Text node (no parse, no scripts).
+    /// The cssom lane's reporter needs it: testharness renders its
+    /// "No asserts ran" fallback through summary.insertAdjacentText,
+    /// and without the method the completion-callback throw aborts
+    /// delivery of every file result (the 24-file bootstrap stall).</summary>
+    private static IntPtr CallInsertAdjacentText(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 2) return JSValueMakeUndefined(ctx);
+        // Spec-order validation before the mutation guard, with the
+        // F4 named-error shape so the names are exact (SyntaxError,
+        // HierarchyRequestError) instead of the Guard mapping.
+        var position = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
+        if (position != "beforebegin" && position != "afterbegin" && position != "beforeend" && position != "afterend")
+        {
+            exception = target.Bindings.MakeNamedError("SyntaxError", $"insertAdjacentText: '{position}' is not a valid position.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var text = ToManagedString(ctx, ReadArg(arguments, 1));
+        var node = target.Node;
+        if ((position == "beforebegin" || position == "afterend") && node.Parent is { } besideParent && besideParent.Kind == BrowserNodeKind.Document)
+        {
+            exception = target.Bindings.MakeNamedError("HierarchyRequestError", "insertAdjacentText: the parent is a document.");
+            return JSValueMakeUndefined(ctx);
+        }
+        Guard(ctx, ref exception, () =>
+        {
+            var document = target.Bindings.DocOf(target);
+            BrowserDocument.Node parent;
+            int index;
+            switch (position)
+            {
+                case "beforebegin":
+                case "afterend":
+                    if (node.Parent is not { } beside) return;
+                    parent = beside;
+                    index = IndexOfChild(beside, node) + (position == "afterend" ? 1 : 0);
+                    break;
+                case "afterbegin":
+                    parent = node; index = 0;
+                    break;
+                default:
+                    parent = node; index = node.Children.Count;
+                    break;
+            }
+            var created = document.CreateText(text);
+            target.Bindings.RecordCreationScope(target.Scope, created);
+            InsertChild(document, parent, created, index, target.Bindings);
+        });
+        return JSValueMakeUndefined(ctx);
+    }
+
     /// <summary>Parses an HTML fragment in the context node's context,
     /// imports it into the document and inserts the roots at the index.
     /// Shared by insertAdjacentHTML and the innerHTML setter.</summary>

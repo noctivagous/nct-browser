@@ -2682,6 +2682,7 @@ internal sealed partial class DomBindings
             ("getClientRects", CallGetClientRects, 0),
             ("attachShadow", CallAttachShadow, 1),
             ("insertAdjacentHTML", CallInsertAdjacentHTML, 2),
+            ("insertAdjacentText", CallInsertAdjacentText, 2),
             ("animate", CallAnimate, 2),
             ("getAnimations", CallGetAnimations, 0));
         // Document: the creation family (createComment included
