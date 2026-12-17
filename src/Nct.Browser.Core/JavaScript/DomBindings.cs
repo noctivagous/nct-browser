@@ -113,6 +113,9 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr implementationClass;
     private IntPtr detachedDocumentClass;
     private IntPtr documentTypePrototype;
+    // F4: the adopted Attr class prototype (Attr.prototype) for
+    // the peer-less prototype instanceof answer.
+    private IntPtr attrPrototype;
     private IntPtr mainImplementationObject;
     private readonly record struct ListenerEntry(IntPtr Function, bool Capture, bool Once, bool IsHandlerProp = false);
     private readonly Dictionary<string, Dictionary<string, List<ListenerEntry>>> listeners = new(StringComparer.Ordinal);
@@ -661,6 +664,7 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callRemove = CallRemove;
     private static readonly GetPropertyCallback getDocumentElement = GetDocumentElement;
     private static readonly GetPropertyCallback getBody = GetBody;
+    private static readonly SetPropertyCallback setBody = SetBody;
     private static readonly GetPropertyCallback getHead = GetHead;
     private static readonly GetPropertyCallback getTitle = GetTitle;
     private static readonly SetPropertyCallback setTitle = SetTitle;
@@ -700,6 +704,11 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callDetachedImportNode = CallDetachedImportNode;
     private static readonly CallAsFunctionCallback callDetachedAdoptNode = CallDetachedAdoptNode;
     private static readonly CallAsFunctionCallback callDetachedGetElementById = CallDetachedGetElementById;
+    private static readonly CallAsFunctionCallback callDetachedAppendChild = CallDetachedAppendChild;
+    private static readonly CallAsFunctionCallback callDetachedRemoveChild = CallDetachedRemoveChild;
+    private static readonly CallAsFunctionCallback callDetachedInsertBefore = CallDetachedInsertBefore;
+    private static readonly CallAsFunctionCallback callDetachedReplaceChild = CallDetachedReplaceChild;
+    private static readonly SetPropertyCallback setDetachedBody = SetDetachedBody;
     private static readonly GetPropertyCallback getDocumentScripts = GetDocumentScripts;
     private static readonly GetPropertyCallback getDocumentReadyState = GetDocumentReadyState;
     private static readonly GetPropertyCallback getDocumentVisibilityState = GetDocumentVisibilityState;
@@ -3324,6 +3333,15 @@ internal sealed partial class DomBindings : IDisposable
         public readonly BrowserDocument.Node Html = html;
         public readonly BrowserDocument.Node Head = head;
         public readonly BrowserDocument.Node Body = body;
+        // F4: the detached document's top-level child list (the
+        // virtual document node's children). The engine store has
+        // no node for the detached document itself, so document
+        // appendChild/insertBefore/replaceChild/removeChild and
+        // the documentElement getter read this list: it starts as
+        // [html] (or the DOMParser root) and the mutation methods
+        // below keep it exact. Nodes stay parentless in the shared
+        // store, keyed by Key for adoption.
+        public readonly List<BrowserDocument.Node> Roots = new();
         public IntPtr Object;
         public IntPtr ImplementationObject;
     }

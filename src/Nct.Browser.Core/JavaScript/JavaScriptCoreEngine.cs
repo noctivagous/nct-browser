@@ -1123,6 +1123,13 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
+            // F4: parser imports record no document mutations, so
+            // a script can otherwise read a bare id-global before
+            // any install ran (the recorded aria deaths). The
+            // pre-evaluation sweep installs the globals for
+            // everything parsed so far; script-side additions are
+            // installed synchronously by the mutation handler.
+            dom?.SyncNamedAccess();
             var waited = waitWatch?.ElapsedMilliseconds ?? 0;
             var holdWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
             var result = EvaluateCore(script, sourceUrl);

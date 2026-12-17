@@ -1874,6 +1874,19 @@ internal sealed partial class DomBindings
             try { return JSValueMakeBoolean(ctx, CssomMediaListHolderOf(obj) is not null); }
             catch (InvalidCastException) { return JSValueMakeBoolean(ctx, false); }
         }
+        // F4: Attr.prototype carries no private data (the class
+        // prototype is a plain object), so no brand arm above
+        // resolves it and the fallthrough below reads false --
+        // but the adopted chain runs Attr.prototype through
+        // Node.prototype, and the recorded attributes-are-nodes
+        // subtest asserts Attr.prototype instanceof Node. The
+        // answer is by identity against the adopted prototype
+        // (a general walk would also flip Document.prototype and
+        // other peer-less prototypes -- out of scope): Node and
+        // EventTarget read true, Attr reads false, every other
+        // name keeps the fallthrough.
+        if (attrPrototype != IntPtr.Zero && obj == attrPrototype && name is "Attr" or "Node" or "EventTarget")
+            return JSValueMakeBoolean(ctx, name is "Node" or "EventTarget");
         // T2c: ElementInternals wrappers carry an
         // ElementInternalsState (not a node Target), so the
         // generic Target arm misses them; resolve by the holder

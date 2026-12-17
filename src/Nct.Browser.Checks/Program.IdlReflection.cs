@@ -942,8 +942,16 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "169: X5 -- a detached document answers Document/Node/EventTarget membership true (the hasInstance marker arm)");
     Check(B169("(function(){ var d = document.implementation.createHTMLDocument('t'); var el = d.createElement('div'); el.id = 'det169'; d.body.appendChild(el); return d.getElementById('det169') === el && d.getElementById('plain169') === null && d.documentElement.tagName === 'HTML' && el.parentNode === d.body && el.ownerDocument === d ? 'yes' : 'no'; })()"),
         "169: X5 -- the island's own surface serves its own tree (createElement, getElementById scoped to the detached tree, documentElement, ownerDocument)");
-    Check(B169("(function(){ var d = document.implementation.createHTMLDocument('t'); return typeof d.querySelector === 'undefined' && typeof d.querySelectorAll === 'undefined' && typeof d.children === 'undefined' && typeof d.appendChild === 'undefined' && typeof d.currentScript === 'undefined' && typeof d.activeElement === 'undefined' ? 'yes' : 'no'; })()"),
-        "169: X5 -- the registered Document/Node surfaces are absent on a detached document (the island's class carries its own curated table)");
+    // F4 contract change (round 3, deliberate): the WPT
+    // Document.body.html fixture prologue (createHTMLDocument +
+    // removeChild(documentElement) + appendChild(html)) requires
+    // document-level mutation on detached documents, so the four
+    // Node mutation methods join the island's curated table --
+    // the absence pin below now asserts them PRESENT (their
+    // behaviour is pinned in section 365), while the genuinely
+    // page-bound surfaces stay absent.
+    Check(B169("(function(){ var d = document.implementation.createHTMLDocument('t'); return typeof d.querySelector === 'undefined' && typeof d.querySelectorAll === 'undefined' && typeof d.children === 'undefined' && typeof d.appendChild === 'function' && typeof d.removeChild === 'function' && typeof d.insertBefore === 'function' && typeof d.replaceChild === 'function' && typeof d.currentScript === 'undefined' && typeof d.activeElement === 'undefined' ? 'yes' : 'no'; })()"),
+        "169: X5 -- the island keeps its curated table: page-bound surfaces absent, the four F4 mutation methods present");
     Check(B169("(function(){ function tt(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } } var d = document.implementation.createHTMLDocument('t'); return tt(function () { Document.prototype.querySelector.call(d, 'div'); }) && tt(function () { Node.prototype.appendChild.call(d, document.createElement('div')); }) ? 'yes' : 'no'; })()"),
         "169: X5 -- the registered Document/Node operations borrowed onto a detached document reject with TypeError (the Document brand requires a facade document node; the recorded boundary)");
 

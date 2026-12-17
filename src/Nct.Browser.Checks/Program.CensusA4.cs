@@ -17,6 +17,12 @@ internal partial class Program
     // transcribed, never vendored): the B9a bisect pages
     // (probe-pages/b9a-bisect*.html) - s3b `Attr.prototype instanceof
     // Node` hung then killed the process while s1/s2/s3a survived.
+    // F4 contract change (round 3, deliberate): the WPT
+    // attributes-are-nodes file asserts `Attr.prototype instanceof
+    // Node` TRUE, so the behaviour the first pin below recorded
+    // (false, no crash) is superseded -- the pin now asserts true
+    // (still no crash). Only the Attr prototype's answer moves;
+    // every other peer-less prototype keeps its recorded value.
     internal static async Task Section339()
     {
         var fetch = new A4Fetcher();
@@ -24,7 +30,7 @@ internal partial class Program
         await view.NavigateAsync(new Uri("https://a4.test/"));
         await view.RunScriptsAsync();
         view.Relayout(400, 300);
-        Check(view.Evaluate("(function(){try{return (Attr.prototype instanceof Node)?'true':'false';}catch(e){return 'threw';}})()") as string == "false", "339: Attr.prototype instanceof Node is false, no crash");
+        Check(view.Evaluate("(function(){try{return (Attr.prototype instanceof Node)?'true':'false';}catch(e){return 'threw';}})()") as string == "true", "339: Attr.prototype instanceof Node is true (F4), no crash");
         Check(view.Evaluate("(function(){try{return (Attr.prototype instanceof Attr)?'true':'false';}catch(e){return 'threw';}})()") as string == "false", "339: Attr.prototype instanceof Attr is false, no crash");
         Check(view.Evaluate("(function(){try{return (Attr.prototype instanceof EventTarget)?'true':'false';}catch(e){return 'threw';}})()") as string == "true", "339: Attr.prototype instanceof EventTarget is true (chain), no crash");
         Check(view.Evaluate("(function(){try{return (Node.prototype instanceof EventTarget)?'true':'false';}catch(e){return 'threw';}})()") as string == "true", "339: Node.prototype instanceof EventTarget is true (chain), no crash");

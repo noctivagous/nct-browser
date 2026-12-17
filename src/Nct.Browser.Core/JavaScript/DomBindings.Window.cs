@@ -173,6 +173,8 @@ internal sealed partial class DomBindings
             "performanceNow" => JSValueMakeNumber(ctx, bindings.clock.Elapsed.TotalMilliseconds),
             "locationAccessorGet" => bindings.LocationAccessorGet(),
             "locationAccessorSet" => bindings.LocationAccessorSet(ctx, args),
+            "namedAccessGetter" => bindings.NamedAccessGetter(ctx, host),
+            "namedAccessSetter" => bindings.NamedAccessSetter(ctx, host, args),
             "mutationDeliver" => bindings.DeliverMutations(ctx, host),
             "interfaceHasInstance" => bindings.InterfaceHasInstance(ctx, thisObject, args),
             "constructEventHost" => bindings.ConstructEventFromHost(ctx, args),
@@ -1549,7 +1551,7 @@ internal sealed partial class DomBindings
         // class is named Attr so the inherited @@toStringTag
         // reads "[object Attr]".
         MakeInterface("Attr", nodePrototype, InterfaceKind.Illegal);
-        AdoptClassPrototype(attrClass, "Attr", nodePrototype);
+        attrPrototype = AdoptClassPrototype(attrClass, "Attr", nodePrototype);
         templateElementPrototype = MakeInterface("HTMLTemplateElement", htmlElementPrototype, InterfaceKind.Illegal);
         documentFragmentPrototype = MakeInterface("DocumentFragment", nodePrototype, InterfaceKind.Illegal);
         // S3: the fragment class's class prototype is ADOPTED as
@@ -1678,6 +1680,7 @@ internal sealed partial class DomBindings
         InstallWindowInterface(eventTargetPrototype);
         InstallWindowEventHandlers();
         InstallWindowEventHandlerProperties();
+        InstallNamedAccess();
         InstallMigratedMembers();
     }
 
@@ -1994,6 +1997,19 @@ internal sealed partial class DomBindings
             ("ariaValueMin", GetAriaString, SetAriaString),
             ("ariaValueNow", GetAriaString, SetAriaString),
             ("ariaValueText", GetAriaString, SetAriaString));
+        // Element-reference ARIA reflection (F4): the singular
+        // plus the seven FrozenArray members. ariaErrorMessageElement
+        // (singular) is deliberately absent -- the file asserts
+        // `'ariaErrorMessageElement' in el` is false.
+        DefineRegisteredAccessors(elementPrototype, ReceiverBrand.Element,
+            ("ariaActiveDescendantElement", GetAriaElement, SetAriaElement),
+            ("ariaErrorMessageElements", GetAriaElements, SetAriaElements),
+            ("ariaDetailsElements", GetAriaElements, SetAriaElements),
+            ("ariaControlsElements", GetAriaElements, SetAriaElements),
+            ("ariaDescribedByElements", GetAriaElements, SetAriaElements),
+            ("ariaFlowToElements", GetAriaElements, SetAriaElements),
+            ("ariaLabelledByElements", GetAriaElements, SetAriaElements),
+            ("ariaOwnsElements", GetAriaElements, SetAriaElements));
         // Event-handler IDL attribute (T6): node-level handler for
         // the only internally dispatched mouse event; page-
         // dispatched events of any type reach the same slot.

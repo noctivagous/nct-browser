@@ -1024,12 +1024,23 @@ internal sealed partial class DomBindings
             bindings.SetSubtreeDocumentKey(child, parentKey);
     }
 
+    // F4: an Attr node is never a valid child -- the blind
+    // TargetOf cast below faults on AttrHolder private data with
+    // an InvalidCastException the callback marshals as a string
+    // (the recorded attributes-are-nodes failure), so the Attr
+    // check runs first and raises the genuine HierarchyRequestError
+    // DOMException the subtests assert (name, code, instanceof).
     private static IntPtr CallAppendChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
         var childObject = ReadArg(arguments, 0);
+        if (JSValueIsObject(ctx, childObject) && AttrStateOf(childObject) is not null)
+        {
+            exception = target.Bindings.MakeNamedError("HierarchyRequestError", "appendChild: an attribute node cannot be inserted as a child.");
+            return JSValueMakeNull(ctx);
+        }
         var child = TargetOf(childObject);
         if (child is null) return JSValueMakeNull(ctx);
         Guard(ctx, ref exception, () => InsertChild(target.Bindings.DocOf(target), target.Node, child.Node, null, target.Bindings));
@@ -1042,6 +1053,11 @@ internal sealed partial class DomBindings
         var target = TargetOf(thisObject);
         if (target is null || count < 1) return JSValueMakeNull(ctx);
         var childObject = ReadArg(arguments, 0);
+        if (JSValueIsObject(ctx, childObject) && AttrStateOf(childObject) is not null)
+        {
+            exception = target.Bindings.MakeNamedError("HierarchyRequestError", "insertBefore: an attribute node cannot be inserted as a child.");
+            return JSValueMakeNull(ctx);
+        }
         var child = TargetOf(childObject);
         if (child is null) return JSValueMakeNull(ctx);
         BrowserDocument.Node? reference = null;
@@ -1110,6 +1126,11 @@ internal sealed partial class DomBindings
         // null immediate faults inside JSObjectGetPrivate -- the
         // hazard CallContains' note records).
         if (JSValueIsNull(ctx, newObject) || JSValueIsUndefined(ctx, newObject) || JSValueIsNull(ctx, oldObject) || JSValueIsUndefined(ctx, oldObject)) return JSValueMakeNull(ctx);
+        if (JSValueIsObject(ctx, newObject) && AttrStateOf(newObject) is not null)
+        {
+            exception = target.Bindings.MakeNamedError("HierarchyRequestError", "replaceChild: an attribute node cannot be inserted as a child.");
+            return JSValueMakeNull(ctx);
+        }
         var newChild = TargetOf(newObject);
         var oldChild = TargetOf(oldObject);
         if (newChild is null || oldChild is null) return JSValueMakeNull(ctx);

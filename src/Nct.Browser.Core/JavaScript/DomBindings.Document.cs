@@ -398,6 +398,7 @@ internal sealed partial class DomBindings
             }
             var key = Guid.NewGuid().ToString("N");
             var detached = new DetachedDocumentState(bindings, key, html, head, body);
+            detached.Roots.Add(html);
             bindings.detachedDocuments[key] = detached;
             bindings.detachedRoots[html.Id] = detached;
             bindings.SetSubtreeDocumentKey(html, key);
@@ -516,7 +517,7 @@ internal sealed partial class DomBindings
         ("doctype", getDetachedDoctype, null, 2),
         ("documentElement", getDetachedDocumentElement, null, 2),
         ("head", getDetachedHead, null, 2),
-        ("body", getDetachedBody, null, 2),
+        ("body", getDetachedBody, setDetachedBody, 0),
         ("title", getDetachedTitle, setDetachedTitle, 0),
         ("implementation", getDetachedImplementation, null, 2),
         ("scripts", getDetachedScripts, null, 2),
@@ -537,7 +538,16 @@ internal sealed partial class DomBindings
         ("getElementById", callDetachedGetElementById, 0),
         ("evaluate", CallDetachedEvaluate, 5),
         ("createExpression", CallDetachedCreateExpression, 2),
-        ("createNSResolver", CallDetachedCreateNSResolver, 1)
+        ("createNSResolver", CallDetachedCreateNSResolver, 1),
+        // F4: the Document.body cluster drives document-level
+        // mutation on detached documents (createDocument +
+        // removeChild(documentElement) + appendChild(html) is the
+        // shared fixture prologue), so the island grows the four
+        // Node mutation methods over the Roots child list.
+        ("appendChild", callDetachedAppendChild, 1),
+        ("removeChild", callDetachedRemoveChild, 1),
+        ("insertBefore", callDetachedInsertBefore, 2),
+        ("replaceChild", callDetachedReplaceChild, 2)
     ];
 
     private static IntPtr GetDetachedMarker(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -567,9 +577,13 @@ internal sealed partial class DomBindings
 
     private static IntPtr GetDetachedDocumentElement(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
+        // F4: the documentElement is the first element of the
+        // live Roots list, not the creation-time Html snapshot
+        // (the fixture removes and replaces it).
         exception = IntPtr.Zero;
         var state = DetachedStateOf(obj);
-        return state is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(state.Html);
+        var root = state?.Roots.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        return root is null ? JSValueMakeNull(ctx) : state!.Bindings.WrapElement(root);
     }
 
     private static IntPtr GetDetachedHead(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -581,9 +595,14 @@ internal sealed partial class DomBindings
 
     private static IntPtr GetDetachedBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
+        // F4: the spec body element of the live Roots root, not
+        // the creation-time Body snapshot.
         exception = IntPtr.Zero;
         var state = DetachedStateOf(obj);
-        return state is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(state.Body);
+        if (state is null) return JSValueMakeNull(ctx);
+        var docElement = state.Roots.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        var body = SpecBodyElement(docElement);
+        return body is null ? JSValueMakeNull(ctx) : state.Bindings.WrapElement(body);
     }
 
     private static IntPtr GetDetachedImplementation(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -732,10 +751,306 @@ internal sealed partial class DomBindings
         BrowserDocument.Node? found = null;
         Guard(ctx, ref exception, () =>
         {
-            foreach (var node in new[] { state.Html }.Concat(document.Descendants(state.Html)))
-                if (node.Kind == BrowserNodeKind.Element && node.GetAttribute("id") == id) { found = node; break; }
+            // F4: search every live root subtree, not the
+            // creation-time Html snapshot.
+            foreach (var root in state.Roots)
+            {
+                foreach (var node in new[] { root }.Concat(document.Descendants(root)))
+                    if (node.Kind == BrowserNodeKind.Element && node.GetAttribute("id") == id) { found = node; break; }
+                if (found is not null) break;
+            }
         });
         return found is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(found);
+    }
+
+    // ---- F4: document.body getter/setter + detached document mutation ----
+    // WPT html/dom/documents/dom-tree-accessors/Document.body.html: the
+    // getter returns the first HTML-namespace body/frameset child of
+    // the documentElement, and only when that root is itself an
+    // HTML-namespace html element (non-HTML roots, root-level
+    // body/frameset nodes, and nested-only matches all read null);
+    // the setter replaces the first existing body-or-frameset in
+    // place, appends to the documentElement when there is none,
+    // throws HierarchyRequestError with no documentElement, and
+    // throws TypeError for non-element values (string assignment)
+    // before the HierarchyRequestError path runs for divs.
+    private static bool IsHtmlElement(BrowserDocument.Node node, string local) =>
+        node.Kind == BrowserNodeKind.Element
+        && string.Equals(node.Name, local, StringComparison.OrdinalIgnoreCase)
+        && node.Namespace is null or "http://www.w3.org/1999/xhtml";
+
+    private static BrowserDocument.Node? SpecBodyElement(BrowserDocument.Node? docElement) =>
+        docElement is not null && IsHtmlElement(docElement, "html")
+            ? docElement.Children.FirstOrDefault(c => c.Kind == BrowserNodeKind.Element
+                && (IsHtmlElement(c, "body") || IsHtmlElement(c, "frameset")))
+            : null;
+
+    private static IntPtr SetBodyCore(IntPtr ctx, DomBindings bindings, BrowserDocument document, BrowserDocument.Node? docElement, IntPtr value, ref IntPtr exception)
+    {
+        // WebIDL (HTMLElement? value): null/undefined convert to
+        // null and run the algorithm; any other non-element throws
+        // TypeError before the HierarchyRequestError path.
+        BrowserDocument.Node? fresh = null;
+        if (!JSValueIsNull(ctx, value) && !JSValueIsUndefined(ctx, value))
+        {
+            // Primitives never reach the private-data read (the
+            // documented JSObjectGetPrivate AV hazard): they fail
+            // the Element conversion outright.
+            if (!JSValueIsObject(ctx, value))
+            {
+                exception = bindings.MakeNamedError("TypeError", "document.body: the new body must be a body or frameset element.");
+                return JSValueMakeUndefined(ctx);
+            }
+            var freshTarget = SafeTargetOf(value);
+            if (freshTarget is null || freshTarget.Node.Kind != BrowserNodeKind.Element)
+            {
+                exception = bindings.MakeNamedError("TypeError", "document.body: the new body must be a body or frameset element.");
+                return JSValueMakeUndefined(ctx);
+            }
+            fresh = freshTarget.Node;
+        }
+        if (fresh is not null && !IsHtmlElement(fresh, "body") && !IsHtmlElement(fresh, "frameset"))
+        {
+            exception = bindings.MakeNamedError("HierarchyRequestError", "document.body: the new body is neither a body element nor a frameset element.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var current = SpecBodyElement(docElement);
+        if (current is not null && fresh is not null && ReferenceEquals(current, fresh)) return JSValueMakeUndefined(ctx);
+        // Spec failures raise the genuine DOMException directly:
+        // Guard would stringify the InvalidOperationException and
+        // assert_throws_dom (object check) would reject it. Only
+        // the engine mutation calls run under Guard, and an
+        // unexpected engine failure there surfaces as the same
+        // HierarchyRequestError the algorithm demands.
+        if (fresh is null)
+        {
+            exception = bindings.MakeNamedError("HierarchyRequestError", "document.body: the new body is neither a body element nor a frameset element.");
+            return JSValueMakeUndefined(ctx);
+        }
+        if (current is null && docElement is null)
+        {
+            exception = bindings.MakeNamedError("HierarchyRequestError", "document.body: the document has no document element.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var ok = Guard(ctx, ref exception, () =>
+        {
+            if (current is not null)
+            {
+                var parent = current.Parent ?? throw new InvalidOperationException("document.body: the current body has no parent.");
+                var at = IndexOfChild(parent, current);
+                document.Remove(parent, current);
+                InsertChild(document, parent, fresh, at, bindings);
+            }
+            else if (docElement is not null)
+            {
+                InsertChild(document, docElement, fresh, null, bindings);
+            }
+        });
+        if (!ok)
+            exception = bindings.MakeNamedError("HierarchyRequestError", "document.body: the new body is neither a body element nor a frameset element.");
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static bool SetBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var bindings = target.Bindings;
+        var document = bindings.DocOf(target);
+        var docElement = document.DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        var ex = IntPtr.Zero;
+        SetBodyCore(ctx, bindings, document, docElement, value, ref ex);
+        exception = ex;
+        return true;
+    }
+
+    private static bool SetDetachedBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(obj);
+        if (state is null) return false;
+        var bindings = state.Bindings;
+        var docElement = state.Roots.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        var ex = IntPtr.Zero;
+        SetBodyCore(ctx, bindings, bindings.document, docElement, value, ref ex);
+        exception = ex;
+        return true;
+    }
+
+    // F4: the detached document's virtual root children. The
+    // engine store has no node for the detached document, so
+    // appendChild/insertBefore/replaceChild/removeChild read and
+    // write Roots: elements (and comments, both legal document
+    // children) join it, at most one element, first in insertion
+    // order; fragments splice. Anything else is a
+    // HierarchyRequestError, and an unknown reference child is a
+    // NotFoundError. Inserted subtrees take the detached key, the
+    // same adoption InsertChild performs for node parents.
+    private static bool DetachedValidateInsert(DetachedDocumentState state, BrowserDocument.Node node, out string error)
+    {
+        error = "";
+        var count = state.Roots.Count(n => n.Kind == BrowserNodeKind.Element);
+        var incoming = node.Kind == BrowserNodeKind.Element ? 1 : 0;
+        if (state.Bindings.Classify(node).IsFragment || state.Bindings.Classify(node).IsTemplateContent)
+            incoming = node.Children.Count(c => c.Kind == BrowserNodeKind.Element);
+        foreach (var c in state.Bindings.Classify(node).IsFragment || state.Bindings.Classify(node).IsTemplateContent
+            ? node.Children.ToArray() : new[] { node })
+        {
+            if (c.Kind != BrowserNodeKind.Element && c.Kind != BrowserNodeKind.Comment)
+            {
+                error = "Only elements and comments can be children of a document.";
+                return false;
+            }
+        }
+        if (count + incoming > 1)
+        {
+            error = "A document can have only one element child.";
+            return false;
+        }
+        return true;
+    }
+
+    private static void DetachedInsertRoot(DetachedDocumentState state, BrowserDocument.Node node, int? index)
+    {
+        var document = state.Bindings.document;
+        if (node.Parent is { } oldParent) document.Remove(oldParent, node);
+        int at = index ?? state.Roots.Count;
+        if (at > state.Roots.Count) at = state.Roots.Count;
+        state.Roots.Insert(at, node);
+        state.Bindings.SetSubtreeDocumentKey(node, state.Key);
+    }
+
+    private static bool DetachedInsert(DetachedDocumentState state, BrowserDocument.Node node, int? index, ref IntPtr exception, IntPtr ctx, string op)
+    {
+        var bindings = state.Bindings;
+        if (!DetachedValidateInsert(state, node, out var error))
+        {
+            exception = bindings.MakeNamedError("HierarchyRequestError", $"document.{op}: {error}");
+            return false;
+        }
+        var classification = bindings.Classify(node);
+        if (classification.IsFragment || classification.IsTemplateContent)
+        {
+            int at = index ?? state.Roots.Count;
+            foreach (var grand in node.Children.ToArray())
+            {
+                DetachedInsertRoot(state, grand, at);
+                at++;
+            }
+            return true;
+        }
+        DetachedInsertRoot(state, node, index);
+        return true;
+    }
+
+    private static IntPtr CallDetachedAppendChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        var childObject = ReadArg(arguments, 0);
+        if (JSValueIsObject(ctx, childObject) && AttrStateOf(childObject) is not null)
+        {
+            exception = state.Bindings.MakeNamedError("HierarchyRequestError", "document.appendChild: an attribute node cannot be inserted as a child.");
+            return JSValueMakeNull(ctx);
+        }
+        var child = JSValueIsObject(ctx, childObject) ? SafeTargetOf(childObject) : null;
+        if (child is null) return JSValueMakeNull(ctx);
+        var ex = IntPtr.Zero;
+        if (!DetachedInsert(state, child.Node, null, ref ex, ctx, "appendChild")) { exception = ex; return JSValueMakeNull(ctx); }
+        return childObject;
+    }
+
+    private static IntPtr CallDetachedRemoveChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        var childObject = ReadArg(arguments, 0);
+        var child = SafeTargetOf(childObject);
+        if (child is null) return JSValueMakeNull(ctx);
+        var at = state.Roots.FindIndex(n => ReferenceEquals(n, child.Node));
+        if (at < 0)
+        {
+            exception = state.Bindings.MakeNamedError("NotFoundError", "document.removeChild: the node is not a child of this document.");
+            return JSValueMakeNull(ctx);
+        }
+        state.Roots.RemoveAt(at);
+        return childObject;
+    }
+
+    private static IntPtr CallDetachedInsertBefore(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        var childObject = ReadArg(arguments, 0);
+        if (JSValueIsObject(ctx, childObject) && AttrStateOf(childObject) is not null)
+        {
+            exception = state.Bindings.MakeNamedError("HierarchyRequestError", "document.insertBefore: an attribute node cannot be inserted as a child.");
+            return JSValueMakeNull(ctx);
+        }
+        var child = JSValueIsObject(ctx, childObject) ? SafeTargetOf(childObject) : null;
+        if (child is null) return JSValueMakeNull(ctx);
+        int? index = null;
+        if (count >= 2 && !JSValueIsNull(ctx, ReadArg(arguments, 1)) && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)))
+        {
+            var refArg = ReadArg(arguments, 1);
+        var reference = JSValueIsObject(ctx, refArg) ? SafeTargetOf(refArg)?.Node : null;
+        var refAt = reference is null ? -1 : state.Roots.FindIndex(n => ReferenceEquals(n, reference));
+            if (refAt < 0)
+            {
+                exception = state.Bindings.MakeNamedError("NotFoundError", "document.insertBefore: the reference node is not a child of this document.");
+                return JSValueMakeNull(ctx);
+            }
+            index = refAt;
+        }
+        var selfAt = state.Roots.FindIndex(n => ReferenceEquals(n, child.Node));
+        if (selfAt >= 0) state.Roots.RemoveAt(selfAt);
+        if (index is { } ix && selfAt >= 0 && selfAt < ix) index = ix - 1;
+        var ex = IntPtr.Zero;
+        if (!DetachedInsert(state, child.Node, index, ref ex, ctx, "insertBefore")) { exception = ex; return JSValueMakeNull(ctx); }
+        return childObject;
+    }
+
+    private static IntPtr CallDetachedReplaceChild(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 2) return JSValueMakeNull(ctx);
+        var newObject = ReadArg(arguments, 0);
+        var oldObject = ReadArg(arguments, 1);
+        if (JSValueIsNull(ctx, newObject) || JSValueIsUndefined(ctx, newObject) || JSValueIsNull(ctx, oldObject) || JSValueIsUndefined(ctx, oldObject)) return JSValueMakeNull(ctx);
+        if (JSValueIsObject(ctx, newObject) && AttrStateOf(newObject) is not null)
+        {
+            exception = state.Bindings.MakeNamedError("HierarchyRequestError", "document.replaceChild: an attribute node cannot be inserted as a child.");
+            return JSValueMakeNull(ctx);
+        }
+        var newChild = JSValueIsObject(ctx, newObject) ? SafeTargetOf(newObject) : null;
+        var oldChild = JSValueIsObject(ctx, oldObject) ? SafeTargetOf(oldObject) : null;
+        if (newChild is null || oldChild is null) return JSValueMakeNull(ctx);
+        var at = state.Roots.FindIndex(n => ReferenceEquals(n, oldChild.Node));
+        if (at < 0)
+        {
+            exception = state.Bindings.MakeNamedError("NotFoundError", "document.replaceChild: the node to be replaced is not a child of this document.");
+            return JSValueMakeNull(ctx);
+        }
+        if (ReferenceEquals(newChild.Node, oldChild.Node)) return oldObject;
+        var selfAt = state.Roots.FindIndex(n => ReferenceEquals(n, newChild.Node));
+        if (selfAt >= 0) { state.Roots.RemoveAt(selfAt); if (selfAt < at) at--; }
+        // Remove the old child first, then validate and insert
+        // the new one at its position; a validation failure
+        // restores the old child so the tree is unchanged.
+        state.Roots.RemoveAt(at);
+        var ex = IntPtr.Zero;
+        if (!DetachedInsert(state, newChild.Node, at, ref ex, ctx, "replaceChild"))
+        {
+            state.Roots.Insert(at > state.Roots.Count ? state.Roots.Count : at, oldChild.Node);
+            exception = ex;
+            return JSValueMakeNull(ctx);
+        }
+        return oldObject;
     }
 
     // Section 280 note: querySelector / querySelectorAll are
@@ -946,7 +1261,7 @@ internal sealed partial class DomBindings
         ("URL", getDocumentURL, null, 2),
         ("location", getDocumentLocation, setDocumentLocation, 0),
         ("documentElement", getDocumentElement, null, 2),
-        ("body", getBody, null, 2),
+        ("body", getBody, setBody, 0),
         ("head", getHead, null, 2),
         ("title", getTitle, setTitle, 0),
         // A3.3: activeElement left this table -- registered on
@@ -1114,11 +1429,15 @@ internal sealed partial class DomBindings
     private static IntPtr GetBody(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
 
     {
+        // F4: the spec body element (first HTML body/frameset
+        // child of an HTML html root), not the first descendant
+        // named body.
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null) return JSValueMakeNull(ctx);
-        var body = target.Bindings.DocOf(target).Descendants(target.Bindings.DocOf(target).DocumentNode)
-            .FirstOrDefault(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, "body", StringComparison.OrdinalIgnoreCase));
+        var document = target.Bindings.DocOf(target);
+        var docElement = document.DocumentNode.Children.FirstOrDefault(n => n.Kind == BrowserNodeKind.Element);
+        var body = SpecBodyElement(docElement);
         return body is null ? JSValueMakeNull(ctx) : target.Bindings.WrapElement(body);
     }
 
@@ -1647,6 +1966,13 @@ internal sealed partial class DomBindings
 
     private void DetachAttr(BrowserDocument.Node node, string? ns, string localName, string lastValue)
     {
+        // F4: removing an element-reflection content attribute
+        // clears the explicitly set reference (the aria WPT's
+        // link2 removeAttribute case) -- DetachAttr is the choke
+        // every content-removal path (removeAttribute,
+        // toggleAttribute, removeNamedItem, NS variants) funnels
+        // through.
+        ClearAriaExplicit(node, localName);
         var key = AttrCacheKey(node, ns, localName);
         if (!attrWrappers.TryGetValue(key, out var obj)) return;
         attrWrappers.Remove(key);
@@ -1907,6 +2233,7 @@ internal sealed partial class DomBindings
         }
         var key = Guid.NewGuid().ToString("N");
         var detached = new DetachedDocumentState(this, key, html, head, body);
+        detached.Roots.Add(html);
         detachedDocuments[key] = detached;
         detachedRoots[html.Id] = detached;
         SetSubtreeDocumentKey(html, key);
