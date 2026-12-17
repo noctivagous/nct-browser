@@ -44,6 +44,29 @@ function Get-BuildInfo([string]$path) {
     throw "No build provenance found in $path"
 }
 
+# GUARD (2026-12-17): the app probes NCTJSCCreateRealmContext at startup
+# (JavaScriptCoreEngine.realmConstructionAvailable) and cannot create a
+# realm without it — every page load fails. The build copies
+# JavaScriptCore.dll from the untracked drop folder
+# src\Nct.Browser.Core\JavaScript\native\win-x64\, which has twice
+# shipped a stock WebKit bundle lacking the export. Refuse to record a
+# snapshot whose JavaScriptCore.dll lacks the export, and leave the
+# previous snapshot current.
+$JscRealmExport = 'NCTJSCCreateRealmContext'
+function Test-JscRealmExport([string]$dllPath, [string]$expectedExport = 'NCTJSCCreateRealmContext') {
+    if ([string]::IsNullOrEmpty($expectedExport)) { throw 'JavaScriptCore export guard misconfigured: expected export name is empty.' }
+    if (-not (Test-Path -LiteralPath $dllPath)) {
+        throw "JavaScriptCore export guard failed: missing DLL '$dllPath'; expected it to carry the '$expectedExport' export. The recorded current build was not changed."
+    }
+    $size = (Get-Item -LiteralPath $dllPath).Length
+    $bytes = [IO.File]::ReadAllBytes($dllPath)
+    $text = [Text.Encoding]::ASCII.GetString($bytes)
+    if (-not $text.Contains($expectedExport)) {
+        throw "JavaScriptCore export guard failed: '$dllPath' ($size bytes) has no '$expectedExport' export (stock or stale bundle?). The recorded current build was not changed."
+    }
+    return $size
+}
+
 $browserCommit = Get-Revision $repo
 $engineCommit = Get-Revision $engine
 $browserStatus = Get-Status $repo
@@ -74,6 +97,9 @@ if ($info.Groups[1].Value -ne $browserCommit -or $info.Groups[2].Value -ne $engi
     throw 'Debug embedded build provenance does not match; the recorded current build was not changed.'
 }
 Write-Host "Debug verified: $($info.Value)"
+
+$jscSize = Test-JscRealmExport (Join-Path $debug 'JavaScriptCore.dll')
+Write-Host "JavaScriptCore guard passed: '$JscRealmExport' present ($jscSize bytes)."
 
 # Record the verified snapshot as the current Debug build. The desktop
 # icon is not touched: it runs tools\launch-debug.ps1, which reads this
