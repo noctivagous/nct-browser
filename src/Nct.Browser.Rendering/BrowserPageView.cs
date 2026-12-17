@@ -3169,6 +3169,33 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             if (context.Controls.TryGetValue(key, out var state)) return state;
             state = new ControlState { NodeId = key, Kind = kind };
             InitializeState(context, state, document, node);
+            // F2: a boundary script may have set checkedness before
+            // any layout materialized the state -- apply that
+            // liveness over the attribute defaults, consuming it
+            // exactly once. A materializing radio also runs the
+            // normal group path and supersedes older same-group
+            // pendings, so pre-layout script order settles
+            // deterministically in document order.
+            if (state.Kind is ControlKind.Checkbox or ControlKind.Radio
+                && context.JsEngine?.TakePendingChecked(key) is { } pending)
+            {
+                state.Checked = pending.On;
+                if (state.Kind == ControlKind.Radio && pending.On
+                    && node.GetAttribute("name") is { Length: > 0 } name)
+                {
+                    CheckRadio(context, state);
+                    foreach (var sib in document.Descendants(document.DocumentNode))
+                    {
+                        if (sib.Kind != BrowserNodeKind.Element || sib.Id == node.Id) continue;
+                        if (!string.Equals(sib.Name, "input", StringComparison.OrdinalIgnoreCase)) continue;
+                        var sibType = sib.GetAttribute("type") ?? "text";
+                        if (!sibType.Equals("checkbox", StringComparison.OrdinalIgnoreCase)
+                            && !sibType.Equals("radio", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (sib.GetAttribute("name") != name) continue;
+                        context.JsEngine?.ClearPendingCheckedOlderThan(sib.Id, pending.Seq);
+                    }
+                }
+            }
             context.Controls[key] = state;
             return state;
         }
@@ -3178,9 +3205,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// interaction snapshot's :checked answers (render-fixes tranche
     /// 2026-12-13, cluster F): a checkbox/radio counts when its
     /// control state says checked, or -- with no state yet (never
-    /// laid out or touched) -- when it carries the checked
-    /// attribute. That is the bridge-then-attribute rule the script
-    /// getter applies, so :checked and el.checked always agree. The
+    /// laid out or touched) -- when the engine holds script-set
+    /// liveness for it (F2: a boundary script predating layout),
+    /// else when it carries the checked attribute. That is the
+    /// bridge-then-pending-then-attribute rule the script getter
+    /// applies, so :checked and el.checked always agree. The
     /// cached instance is returned while the contents hold, keeping
     /// InteractionState's record equality (which compares the set
     /// by reference) from invalidating the layout on every pass.</summary>
@@ -3191,7 +3220,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (node.Kind != BrowserNodeKind.Element) continue;
             if (BoxGeneration.ClassifyControlNode(node) is not { } kind || kind is not (ControlKind.Checkbox or ControlKind.Radio)) continue;
-            bool live = context.Controls.TryGetValue(node.Id, out var state) ? state.Checked : node.GetAttribute("checked") is not null;
+            bool live = context.Controls.TryGetValue(node.Id, out var state) ? state.Checked
+                : (context.JsEngine?.PeekPendingChecked(node.Id)?.On ?? node.GetAttribute("checked") is not null);
             if (live) set.Add(node.Id);
         }
         if (context.LiveCheckedIdsCache is { } cache && cache.SetEquals(set)) return cache;

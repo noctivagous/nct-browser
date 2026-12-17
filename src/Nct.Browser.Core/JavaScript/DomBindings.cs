@@ -863,6 +863,8 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback styleGetProperty = StyleGetProperty;
     private static readonly SetPropertyCallback styleSetProperty = StyleSetProperty;
     private static readonly GetPropertyCallback getEventType = GetEventType;
+    private static readonly GetPropertyCallback getEventReturnValue = GetEventReturnValue;
+    private static readonly SetPropertyCallback setEventReturnValue = SetEventReturnValue;
     private static readonly GetPropertyCallback getMessageEventData = GetMessageEventData;
     private static readonly GetPropertyCallback getMessageEventOrigin = GetMessageEventOrigin;
     private static readonly GetPropertyCallback getMessageEventLastEventId = GetMessageEventLastEventId;
@@ -2294,8 +2296,45 @@ internal sealed partial class DomBindings : IDisposable
     /// (render-fixes tranche 2026-12-13, cluster F). Null when the
     /// host supplies no snapshot for the document -- matching then
     /// falls back to the checked attribute.</summary>
-    private Nct.Layout.Browser.InteractionState? SelectorInteraction(BrowserDocument document) =>
-        controls?.GetLiveCheckedIds(document) is { } ids ? new Nct.Layout.Browser.InteractionState(CheckedNodeIds: ids) : null;
+    private Nct.Layout.Browser.InteractionState? SelectorInteraction(BrowserDocument document)
+    {
+        var ids = controls?.GetLiveCheckedIds(document);
+        if (liveChecked.Count == 0)
+            return ids is { } set ? new Nct.Layout.Browser.InteractionState(CheckedNodeIds: set) : null;
+        // F2: engine-side live checkedness for bridge-untracked
+        // nodes rides the same snapshot so :checked agrees with
+        // el.checked; bridge-tracked nodes defer to the bridge.
+        // The set is seeded like the view's own construction
+        // (tracked live state, else the checked attribute), so a
+        // non-null snapshot stays complete on its own.
+        var merged = ids is null
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : new HashSet<string>(ids, StringComparer.Ordinal);
+        var prefix = childScopeIds.TryGetValue(document, out var scopeId) ? scopeId + "\0" : null;
+        foreach (var (key, live) in liveChecked)
+        {
+            if (!live.On) continue;
+            string bare;
+            if (prefix is null) { if (key.Contains('\0')) continue; bare = key; }
+            else
+            {
+                if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                bare = key.Substring(prefix.Length);
+            }
+            if (controls?.GetControlChecked(key) is not null) continue;
+            merged.Add(bare);
+        }
+        foreach (var node in document.Descendants(document.DocumentNode))
+        {
+            if (node.Kind != BrowserNodeKind.Element || node.Name is not { } tag
+                || !tag.Equals("input", StringComparison.OrdinalIgnoreCase)) continue;
+            var type = node.GetAttribute("type") ?? "text";
+            if (!type.Equals("checkbox", StringComparison.OrdinalIgnoreCase)
+                && !type.Equals("radio", StringComparison.OrdinalIgnoreCase)) continue;
+            if (node.GetAttribute("checked") is not null) merged.Add(node.Id);
+        }
+        return new Nct.Layout.Browser.InteractionState(CheckedNodeIds: merged);
+    }
 
     /// <summary>The stable per-child scope key: the iframe node id
     /// whose child document this store is.</summary>

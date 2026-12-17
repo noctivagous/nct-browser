@@ -355,7 +355,58 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            return dom?.DispatchEvent(target, type) ?? false;
+            // F2: host-driven control/keyboard events own their
+            // activation; see DispatchClick.
+            if (dom is { } d)
+            {
+                d.HostDispatchDepth++;
+                try { return d.DispatchEvent(target, type); }
+                finally { d.HostDispatchDepth--; }
+            }
+            return false;
+        }
+    }
+
+    /// <summary>Reads the bindings' aside checked entry for a
+    /// control with no materialized bridge state yet (F2: a
+    /// boundary script runs before any layout), without consuming
+    /// it. The view's :checked snapshot peeks here so script-set
+    /// liveness agrees with the cascade before the state exists.</summary>
+    public (bool On, long Seq)? PeekPendingChecked(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.PeekPendingChecked(key);
+        }
+    }
+
+    /// <summary>Removes and returns the bindings' aside checked
+    /// entry for a control: the view calls this once when the
+    /// control state materializes, so script-set liveness
+    /// predating layout survives creation from the attributes.</summary>
+    public (bool On, long Seq)? TakePendingChecked(string key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return dom?.TakePendingChecked(key);
+        }
+    }
+
+    /// <summary>Drops the bindings' aside checked entry only when
+    /// it is older than the given sequence: a materializing radio
+    /// supersedes older same-group pendings, while a newer one
+    /// still wins when it materializes.</summary>
+    public void ClearPendingCheckedOlderThan(string key, long seq)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            dom?.ClearPendingCheckedOlderThan(key, seq);
         }
     }
 
@@ -566,7 +617,18 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            return dom?.DispatchEvent(target, "click") ?? false;
+            // F2: host-driven taps own activation (the view toggles
+            // controls and fires input/change/submit itself), so the
+            // engine-side behavior below stays out of their dynamic
+            // extent; script .click()/dispatchEvent paths are
+            // unaffected (depth zero).
+            if (dom is { } d)
+            {
+                d.HostDispatchDepth++;
+                try { return d.DispatchEvent(target, "click"); }
+                finally { d.HostDispatchDepth--; }
+            }
+            return false;
         }
     }
 

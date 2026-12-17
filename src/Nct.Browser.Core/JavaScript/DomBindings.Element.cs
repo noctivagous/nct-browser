@@ -1393,9 +1393,14 @@ internal sealed partial class DomBindings
         // S2 correction: checked is HTMLInputElement's member
         // only (the pre-S2 gate served it on every form control).
         if (target is null || !IsInputElement(target.Node)) return JSValueMakeUndefined(ctx);
-        // The host's control state is the live checked state; without a
-        // bridge, the checked attribute is all there is.
-        var value = target.Bindings.controls?.GetControlChecked(target.Bindings.ControlKeyOf(target)) ?? target.Node.GetAttribute("checked") is not null;
+        // The host's control state is the live checked state; the
+        // engine-side live map covers untracked nodes; without
+        // either, the checked attribute is all there is.
+        var key = target.Bindings.ControlKeyOf(target);
+        bool value;
+        if (target.Bindings.controls?.GetControlChecked(key) is { } facet) value = facet;
+        else if (target.Bindings.liveChecked.TryGetValue(key, out var live)) value = live.On;
+        else value = target.Node.GetAttribute("checked") is not null;
         return JSValueMakeBoolean(ctx, value);
     }
 
@@ -1845,9 +1850,10 @@ internal sealed partial class DomBindings
         var target = TargetOf(obj);
         if (target is null || !IsInputElement(target.Node)) return false;
         var on = JSValueToBoolean(ctx, value);
-        if (target.Bindings.controls is { } bridge) bridge.SetControlChecked(target.Bindings.ControlKeyOf(target), on);
-        else if (on) target.Bindings.DocOf(target).SetAttribute(target.Node, "checked", "");
-        else target.Bindings.DocOf(target).RemoveAttribute(target.Node, "checked");
+        // F2: one routing for every checked write -- the bridge
+        // (materializing on demand) or the aside map, never the
+        // attribute, which keeps meaning the default.
+        target.Bindings.SetChecked(target.Node, on);
         return true;
     }
 
@@ -1943,10 +1949,12 @@ internal sealed partial class DomBindings
             var type = node.GetAttribute("type") ?? "text";
             if (type.Equals("checkbox", StringComparison.OrdinalIgnoreCase) || type.Equals("radio", StringComparison.OrdinalIgnoreCase))
             {
+                // F2: restore the default (the attribute); untracked
+                // nodes drop their aside live state so the default
+                // shows through again.
                 var on = node.GetAttribute("checked") is not null;
-                if (bindings.controls is { } checkedBridge) checkedBridge.SetControlChecked(key, on);
-                else if (on) document.SetAttribute(node, "checked", "");
-                else document.RemoveAttribute(node, "checked");
+                if (bindings.controls?.GetControlChecked(key) is not null) bindings.controls.SetControlChecked(key, on);
+                else bindings.liveChecked.Remove(key);
             }
             else if (!type.Equals("file", StringComparison.OrdinalIgnoreCase))
             {
@@ -4598,8 +4606,11 @@ internal sealed partial class DomBindings
     {
         exception = IntPtr.Zero;
         var target = TargetOf(thisObject);
+        // HTMLElement.click(): a disabled element returns before any
+        // dispatch (event-dispatch-click disabled cases).
+        if (target is null || IsDisabled(target.Node)) return JSValueMakeUndefined(ctx);
         // UI Events: click is composed (crosses shadow boundaries).
-        if (target is not null) target.Bindings.DispatchEvent(target.Node, "click", composed: true);
+        target.Bindings.DispatchEvent(target.Node, "click", composed: true);
         return JSValueMakeUndefined(ctx);
     }
 

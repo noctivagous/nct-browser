@@ -1570,8 +1570,7 @@ internal sealed partial class DomBindings
     {
         foreach (var node in target.Current())
         {
-            var on = target.Bindings.controls?.GetControlChecked(target.Bindings.ControlKeyOfNode(node))
-                ?? node.GetAttribute("checked") is not null;
+            var on = target.Bindings.GetChecked(node);
             if (on) return MakeString(ctx, node.GetAttribute("value") ?? "on");
         }
         return MakeString(ctx, "");

@@ -865,7 +865,14 @@ internal sealed partial class DomBindings
     /// fragment navigation) where the fragment changed.</summary>
     internal bool DispatchHashChangeEvent(string oldUrl, string newUrl)
     {
-        if (!listeners.TryGetValue(WindowListenerKey, out var byType) || !byType.TryGetValue("hashchange", out var list) || list.Count == 0) return false;
+        // F2: a bare window.onhashchange (no addEventListener)
+        // still receives the event -- the message-event paths
+        // below already guard this way.
+        List<ListenerEntry>? listenerList = null;
+        if (listeners.TryGetValue(WindowListenerKey, out var byType) && byType.TryGetValue("hashchange", out var found) && found.Count > 0)
+            listenerList = found;
+        if (listenerList is null && !eventHandlers.ContainsKey(HandlerKey(WindowListenerKey, "hashchange"))) return false;
+        var list = listenerList ?? [];
         var state = new EventState { Type = "hashchange", TargetNode = document.DocumentNode, CurrentNode = document.DocumentNode, Bindings = this, Phase = 2 };
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
         SetProp(eventObject, "oldURL", MakeString(context, oldUrl));

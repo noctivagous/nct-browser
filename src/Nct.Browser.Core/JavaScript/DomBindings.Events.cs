@@ -291,7 +291,11 @@ internal sealed partial class DomBindings
         ("bubbles", getEventBubbles, null, 2),
         ("cancelable", getEventCancelable, null, 2),
         ("defaultPrevented", getEventDefaultPrevented, null, 2),
-        ("composed", getEventComposed, null, 2)
+        ("composed", getEventComposed, null, 2),
+        // F2: legacy returnValue (read false-when-canceled, write
+        // false prevents) and the srcElement target alias.
+        ("returnValue", getEventReturnValue, setEventReturnValue, 2),
+        ("srcElement", getEventTarget, null, 2)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] EventFunctions() =>
@@ -348,6 +352,19 @@ internal sealed partial class DomBindings
         exception = IntPtr.Zero;
         if (EventStateOf(thisObject) is { } state) state.Prevented = true;
         return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetEventReturnValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        return JSValueMakeBoolean(ctx, !(EventStateOf(obj)?.Prevented ?? false));
+    }
+
+    private static bool SetEventReturnValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (EventStateOf(obj) is { } state && !JSValueToBoolean(ctx, value)) state.Prevented = true;
+        return true;
     }
 
     private static IntPtr CallStopPropagation(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
@@ -566,7 +583,9 @@ internal sealed partial class DomBindings
 
     internal bool DispatchEvent(BrowserDocument.Node target, string type, bool composed = false)
     {
-        var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = true, Composed = composed };
+        // F2: internal click dispatches (.click(), bridge taps) are
+        // PointerEvent clicks per UI Events, so they activate.
+        var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = true, Composed = composed, Kind = type == "click" ? "PointerEvent" : "Event" };
         var handle = GCHandle.Alloc(state);
         var eventObject = JSObjectMake(context, eventClass, GCHandle.ToIntPtr(handle));
         var result = DispatchEventObject(state, eventObject, honorBubbles: false);
@@ -586,6 +605,23 @@ internal sealed partial class DomBindings
         if (target is null) return state.Prevented;
         var path = new List<BrowserDocument.Node>();
         for (var node = target; node is not null; node = node.Parent) path.Add(node);
+        // F2: activation target selection + legacy-pre-activation
+        // run before any listener (whatwg/dom dispatch steps
+        // 5-12). The event target is captured here: a nested
+        // redispatch during post-click handling re-targets the
+        // shared state, and the outer activation must still run
+        // against the original target.
+        var eventTarget = target;
+        var activationTarget = SelectActivationTarget(this, state, path);
+        var preChecked = false;
+        List<(BrowserDocument.Node Mate, bool Was)>? preGroup = null;
+        if (activationTarget is not null && IsCheckable(activationTarget))
+        {
+            preChecked = GetChecked(activationTarget);
+            preGroup = [];
+            foreach (var mate in RadioGroup(activationTarget)) preGroup.Add((mate, GetChecked(mate)));
+            ToggleChecked(activationTarget);
+        }
         var args = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
@@ -605,6 +641,15 @@ internal sealed partial class DomBindings
             if (!state.Stopped && (!honorBubbles || state.Bubbles))
                 for (int i = 1; i < path.Count && !state.Stopped; i++)
                     DeliverTo(path[i], state, args, capture: false);
+            // F2: activation / legacy-canceled-activation run after
+            // listeners (whatwg/dom dispatch step 12). The
+            // captured original target feeds label forwarding: it
+            // must not see a nested redispatch's re-targeting.
+            if (activationTarget is not null)
+            {
+                if (!state.Prevented) RunActivationBehavior(activationTarget, eventTarget);
+                else if (IsCheckable(activationTarget)) RunLegacyCanceledActivation(activationTarget, preChecked, preGroup ?? []);
+            }
         }
         finally { Marshal.FreeHGlobal(args); state.Phase = 0; state.CurrentNode = null; }
         return state.Prevented;
@@ -930,7 +975,11 @@ internal sealed partial class DomBindings
         ("bubbles", getEventBubbles, null, 2),
         ("cancelable", getEventCancelable, null, 2),
         ("defaultPrevented", getEventDefaultPrevented, null, 2),
-        ("composed", getEventComposed, null, 2)
+        ("composed", getEventComposed, null, 2),
+        // F2: Event.prototype members shared down the UIEvent
+        // chain (returnValue; srcElement target alias).
+        ("returnValue", getEventReturnValue, setEventReturnValue, 2),
+        ("srcElement", getEventTarget, null, 2)
     ];
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MouseEventValues() =>
