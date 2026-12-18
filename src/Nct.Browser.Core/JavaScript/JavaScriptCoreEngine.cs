@@ -1484,7 +1484,23 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
 
     public void Dispose()
     {
-        lock (gate)
+        // Teardown must stay bounded: a page task batch can outlive the
+        // owner's bounded stop (one long script evaluation holds the gate
+        // for minutes — Apple home page, front-info T1). Parking teardown
+        // on the gate forever is worse than leaking one context on the way
+        // out, so take the gate with a bound and abandon the release when
+        // a batch refuses to yield. The OS reclaims everything on process
+        // exit; an interactive tab-close with a runaway script leaks its
+        // context instead of hanging (runaway-script termination is tracked
+        // separately). Managed parts are left undisposed on this path too:
+        // the still-running batch may be using them.
+        if (!System.Threading.Monitor.TryEnter(gate, TimeSpan.FromSeconds(10)))
+        {
+            disposed = true;
+            TraceMtE("engine dispose abandoned: gate held past bound; native release skipped");
+            return;
+        }
+        try
         {
             if (disposed) return;
             disposed = true;
@@ -1502,6 +1518,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
             if (group != IntPtr.Zero) JSContextGroupRelease(group);
             context = group = IntPtr.Zero;
         }
+        finally { System.Threading.Monitor.Exit(gate); }
     }
 
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSContextGroupCreate();

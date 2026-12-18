@@ -428,6 +428,52 @@ CheckSwitchIsolation("before section 108");
     else Console.WriteLine("107: skipped (no Lexbor/JSC)");
     }
 
+    // ---- 107l. Bounded engine-gate disposal (front-info T1):
+    internal static async Task Section107l()
+    {
+    if (JavaScriptCoreEngine.IsAvailable && LexborHtmlParser.IsAvailable)
+    {
+    // ---- 107l. A page task batch can outlive the owner's bounded stop
+    // (one long script evaluation holds the engine gate for minutes --
+    // Apple home page: the capture process parked on the gate inside
+    // Dispose past the 120 s budget). Dispose must stay bounded: it
+    // takes the gate with a 10 s bound and abandons the native release
+    // when a batch refuses to yield, instead of parking teardown forever.
+    var eng107l = new JavaScriptCoreEngine();
+    var doc107l = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:engine gate bound"), null).Document;
+    eng107l.BindDocument(doc107l);
+    var retired107l = false;
+    var owner107l = new JsExecutionOwner(eng107l, () => retired107l);
+    owner107l.Start();
+    owner107l.TransferToSettled();
+    for (var i = 0; i < 100 && !eng107l.OwnershipClaimed; i++) await Task.Delay(5);
+    Check(eng107l.OwnershipClaimed, "107l: the owner claims before the held-batch construction");
+    // Hold the gate with a batch that outlives the 10 s disposal bound.
+    var entered107l = new ManualResetEventSlim();
+    var release107l = new ManualResetEventSlim();
+    eng107l.QueueTask(() => { entered107l.Set(); release107l.Wait(TimeSpan.FromSeconds(60)); });
+    Check(entered107l.Wait(TimeSpan.FromSeconds(5)), "107l: the batch holds the gate past any join bound");
+    var disposeWatch107l = System.Diagnostics.Stopwatch.StartNew();
+    eng107l.Dispose();
+    disposeWatch107l.Stop();
+    Check(disposeWatch107l.Elapsed < TimeSpan.FromSeconds(25),
+        $"107l: Dispose abandons past the bound instead of parking ({disposeWatch107l.Elapsed.TotalSeconds:F1}s)");
+    Check(disposeWatch107l.Elapsed > TimeSpan.FromSeconds(3),
+        $"107l: Dispose honors the bound instead of skipping eagerly ({disposeWatch107l.Elapsed.TotalSeconds:F1}s)");
+    release107l.Set();
+    owner107l.Dispose();
+    var redisposeWatch107l = System.Diagnostics.Stopwatch.StartNew();
+    eng107l.Dispose();
+    redisposeWatch107l.Stop();
+    Check(redisposeWatch107l.Elapsed < TimeSpan.FromSeconds(3),
+        $"107l: second Dispose after abandon is a fast no-op ({redisposeWatch107l.Elapsed.TotalSeconds:F1}s)");
+    Console.WriteLine("Engine-gate bound checks passed");
+
+CheckSwitchIsolation("after section 107l");
+    }
+    else Console.WriteLine("107: skipped (no Lexbor/JSC)");
+    }
+
     // ---- 113. Layout ownership (scrolling programme, Report 7, WS1):
     internal static async Task Section113()
     {
