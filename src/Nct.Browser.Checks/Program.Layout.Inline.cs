@@ -762,4 +762,82 @@ else Console.WriteLine("skip: lexbor/JSC unavailable - negative-leading checks n
     }
     else Console.WriteLine("308: skipped (no Lexbor/JSC)");
     }
+// ---------------------------------------------------------------------
+
+    // 368: max-content counts a content-less inline's own width.
+    // A float (or any shrink-wrap context) whose content is only an
+    // empty padded/bordered inline measured min = padding+border via
+    // InlineMinWidth's own-extras floor but max = 0: both max-content
+    // walks dropped InlineInfo.Width whenever Content was false, so
+    // a 5.1875px padded-but-empty inline contributed nothing, min
+    // exceeded max, and the IntrinsicWidths guard threw --
+    // aborting the script pass and the whole layout-compare on
+    // slashdot (front-info tranche T2). The fix counts Width > 0
+    // content-less nodes at both Content-gated accumulation sites
+    // (InlineInfo's child loop and MaxContentOuterCore's inline
+    // branch), mirroring the min walk; joining is unchanged
+    // (Lead/Trail still drive, pend still only carries spacing).
+    // Fixture-pinned (f1: empty padded float; f2: whitespace plus
+    // empty padded; f3/f3b: padded-vs-unpadded text delta;
+    // f4: borders; f5: unpadded empty control). The live page's
+    // nested relative-block shape renders through the same sites
+    // crash-free (re-capture), but its float fills (1280) where a
+    // split inline would shrink-wrap (5): a fill-vs-shrink
+    // divergence for the widths tranches, not this guard.
+    internal static async Task Section368()
+    {
+    if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    {
+    var pad368Fetcher = new Pad368Fetcher();
+    using var pad368View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pad368Fetcher), pad368Fetcher, networkGrant);
+    await pad368View.NavigateAsync(new Uri("http://pad368.test/"));
+    pad368View.Relayout(1280, 800);
+    double Rect368(string id) => double.Parse((string)pad368View.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().width)"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(Rect368("f1") - 5) < 0.01,
+        $"368: an empty padded inline shrink-wraps its float to the padding (f1 width {Rect368("f1")}, want 5)");
+    Check(Math.Abs(Rect368("f2") - 5) < 0.01,
+        $"368: surrounding whitespace does not change the padded-empty measure (f2 width {Rect368("f2")}, want 5)");
+    Check(Math.Abs((Rect368("f3") - Rect368("f3b")) - 8) < 0.01,
+        $"368: padded text still measures content plus padding (delta {Rect368("f3") - Rect368("f3b")}, want 8)");
+    Check(Math.Abs(Rect368("f4") - 4) < 0.01,
+        $"368: borders count like padding on an empty inline (f4 width {Rect368("f4")}, want 4)");
+    Check(Math.Abs(Rect368("f5") - 0) < 0.01,
+        $"368: an unpadded empty inline still measures zero (f5 width {Rect368("f5")}, want 0)");
+    Console.WriteLine("intrinsic padded-empty checks passed");
+    }
+    else Console.WriteLine("368: skipped (no Lexbor/JSC)");
+    }
+}
+
+/// <summary>Serves the section 368 page: floats over empty
+/// padded/bordered inlines (the slashdot T2 throwing shapes),
+/// a padded-vs-unpadded text pair, and an unpadded empty
+/// control.</summary>
+sealed class Pad368Fetcher : PageFetcher
+{
+    private const string Html = "<!DOCTYPE html><html><head><style>" +
+        "body { margin: 0; font-family: Arial; font-size: 16px; } p { margin: 0; }" +
+        "</style></head><body>" +
+        "<p>lead <span id=\"f1\" style=\"float:right\"><span style=\"padding: 0 2.5px;\"></span></span> trail</p>" +
+        "<p>lead <span id=\"f2\" style=\"float:right\"><span> </span><span style=\"padding-left:2.5px;padding-right:2.5px;\"></span><span> </span></span> trail</p>" +
+        "<p>lead <span id=\"f3\" style=\"float:right\"><span style=\"padding: 0 4px;\">ab</span></span> trail</p>" +
+        "<p>lead <span id=\"f3b\" style=\"float:right\"><span>ab</span></span> trail</p>" +
+        "<p>lead <span id=\"f4\" style=\"float:right\"><span style=\"border-left:2px solid black;border-right:2px solid black;\"></span></span> trail</p>" +
+        "<p>lead <span id=\"f5\" style=\"float:right\"><span></span></span> trail</p>" +
+        "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return FetchAsync(uri, cancellationToken);
+    }
 }
