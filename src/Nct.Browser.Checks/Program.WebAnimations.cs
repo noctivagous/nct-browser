@@ -355,4 +355,140 @@ internal partial class Program
     }
     else Console.WriteLine("335: skipped (no Lexbor/JSC - web-animations checks not run)");
     }
+
+    internal static async Task Section335a()
+    {
+    if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+    {
+        // ---- 335a. Animation-clock quantization (T1b-i): a running
+        // paint-only animation must not force a full cascade per
+        // geometry read. loc.gov stalled the capture past the 120 s
+        // budget this way: a DCL measurement sweep read
+        // getBoundingClientRect in a loop, and every read missed the
+        // layout cache — the old code bumped the animation revision
+        // unconditionally while any record lived — so each read paid
+        // a ~700 ms full cascade and the load never finished. A
+        // merely advancing clock over paint-only keyframes leaves
+        // every box identical, so those passes are cache hits; a
+        // geometrically different overlay, or changed records, still
+        // recomputes.
+        using var qView = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+        var qClock = new ManualClock();
+        qView.SetAnimationClock(qClock);
+        await qView.LoadBytesAsync(Encoding.UTF8.GetBytes(
+            "<html><head><style>@keyframes qSlide { to { transform: translateX(50px); } } #q { animation: qSlide 1s linear infinite; width: 100px; height: 50px; } @keyframes qFade { from { opacity: 0; } to { opacity: 1; } } .qf { animation: qFade 1s linear infinite; } #o2[aria-hidden=\"true\"] { display: none; } #g { width: 100px; height: 50px; }</style></head><body><div id=\"q\">slide</div><div id=\"o1\" class=\"qf\">one</div><div id=\"o2\" class=\"qf\">two</div><div id=\"g\">grow</div></body></html>"));
+        await qView.RunScriptsAsync();
+        var qPasses = 0;
+        var qSavedHook = BrowserPageView.RelayoutEnteredHook;
+        BrowserPageView.RelayoutEnteredHook = _ => System.Threading.Interlocked.Increment(ref qPasses);
+        try
+        {
+            qView.Relayout(400, 300);
+            var qFirst = qPasses;
+            Check(qFirst >= 1, "335a: the first pass lays out (passes " + qPasses + ")");
+            double QNum(string script) => (double?)qView.Evaluate(script) ?? double.NaN;
+            string QEv(string script) => qView.Evaluate(script) as string ?? "";
+            var qw0 = QNum("document.getElementById('q').getBoundingClientRect().width");
+            var qh0 = QNum("document.getElementById('q').getBoundingClientRect().height");
+            var qx0 = QNum("document.getElementById('q').getBoundingClientRect().left");
+            // A sweep of repeated reads with the clock advancing, like
+            // a DCL measurement loop, recomputes nothing while only
+            // paint-only keyframes advance. translateX moves the box
+            // without resizing it, so width/height hold while left
+            // tracks the clock (the reads stay fresh, not frozen).
+            for (var qi = 0; qi < 5; qi++)
+            {
+                qClock.Advance(TimeSpan.FromMilliseconds(100));
+                QNum("document.getElementById('q').getBoundingClientRect().width");
+            }
+            Check(qPasses == qFirst, "335a: repeated reads over an advancing paint-only clock recompute nothing (passes " + qFirst + " -> " + qPasses + ")");
+            Check(QNum("document.getElementById('q').getBoundingClientRect().width") == qw0
+                && QNum("document.getElementById('q').getBoundingClientRect().height") == qh0,
+                "335a: the box size is identical across the quantized reads");
+            Check(QNum("document.getElementById('q').getBoundingClientRect().left") == qx0,
+                "335a: quantized reads serve the last laid-out snapshot while it stands");
+            // A geometry-animating record still recomputes: the boxes
+            // move with the clock.
+            Check(QEv("var qg = document.getElementById('g').animate([{width: '100px'}, {width: '200px'}], {duration: 1000}); 'staged'") == "staged",
+                "335a: width-animation fixture stages");
+            qView.Relayout(400, 300);
+            var qGrew = qPasses;
+            Check(qGrew == qFirst + 1, "335a: a new animation record recomputes (passes " + qFirst + " -> " + qGrew + ")");
+            var qg0 = QNum("document.getElementById('g').getBoundingClientRect().width");
+            qClock.Advance(TimeSpan.FromMilliseconds(500));
+            qView.Relayout(400, 300);
+            Check(qPasses == qGrew + 1, "335a: an advancing geometric overlay recomputes (passes " + qGrew + " -> " + qPasses + ")");
+            Check(QNum("document.getElementById('g').getBoundingClientRect().width") != qg0,
+                "335a: the width animation moves the box (no stale snapshot)");
+            // Cancelling a paint-only record still recomputes: the
+            // record set changed even though the overlay delta alone
+            // reads paint-only.
+            Check(QEv("document.getElementById('o1').getAnimations()[0].cancel(); 'staged'") == "staged",
+                "335a: cancel fixture stages");
+            qView.Relayout(400, 300);
+            Check(qPasses == qGrew + 2, "335a: cancelling a record recomputes (passes " + qGrew + " -> " + qPasses + ")");
+            Check(QEv("getComputedStyle(document.getElementById('o1')).opacity") == "1",
+                "335a: the base value shows through after cancel (saw " + QEv("getComputedStyle(document.getElementById('o1')).opacity") + ")");
+            // The width fixture has served its pins; retire it before
+            // the write-side sweep, so a running geometric animation
+            // does not recompute under the passes below (their
+            // contract is the write, not the clock).
+            qClock.Advance(TimeSpan.FromMilliseconds(1000));
+            qView.Relayout(400, 300);
+            // Write side: data-*/aria-* writes a stylesheet never
+            // selects leave boxes identical, so a measurement sweep
+            // interleaving them with reads recomputes nothing; a
+            // selected attribute, or a style-relevant one, still does.
+            var qWrites = qPasses;
+            for (var qi = 0; qi < 3; qi++)
+            {
+                QEv("document.getElementById('q').setAttribute('aria-label', 'slide " + qi + " of 3'); 'staged'");
+                qClock.Advance(TimeSpan.FromMilliseconds(100));
+                QNum("document.getElementById('q').getBoundingClientRect().width");
+            }
+            Check(qPasses == qWrites, "335a: unselected aria writes + reads recompute nothing (passes " + qWrites + " -> " + qPasses + ")");
+            Check(QNum("document.getElementById('q').getBoundingClientRect().width") == qw0,
+                "335a: the boxes are identical across the write/read sweep");
+            QEv("document.getElementById('q').setAttribute('role', 'button'); 'staged'");
+            qView.Relayout(400, 300);
+            Check(qPasses == qWrites, "335a: an unselected role write recomputes nothing (passes " + qWrites + " -> " + qPasses + ")");
+            // Layout boxes never carry paint-only transforms, so the
+            // resample check reads the computed style: a full
+            // recompute must sample the overlay at the current clock
+            // instead of serving the previously published value.
+            var qTxBefore = QEv("getComputedStyle(document.getElementById('q')).transform");
+            QEv("document.getElementById('q').setAttribute('title', 'tip'); 'staged'");
+            qView.Relayout(400, 300);
+            Check(qPasses == qWrites + 1, "335a: a style-relevant attribute write recomputes (passes " + qWrites + " -> " + qPasses + ")");
+            Check(QEv("getComputedStyle(document.getElementById('q')).transform") != qTxBefore,
+                "335a: the recompute resamples the overlay at the current clock (transform " + qTxBefore + " -> " + QEv("getComputedStyle(document.getElementById('q')).transform") + ")");
+            // A style write whose changed declarations are all
+            // paint-only is box-neutral like the overlay case; a
+            // geometric one recomputes.
+            var qStyle = qPasses;
+            Check(QEv("document.getElementById('q').setAttribute('style', 'transform: translateX(30px)'); 'staged'") == "staged",
+                "335a: paint-only style fixture stages");
+            qView.Relayout(400, 300);
+            Check(qPasses == qStyle, "335a: a paint-only style write recomputes nothing (passes " + qStyle + " -> " + qPasses + ")");
+            Check(QNum("document.getElementById('q').getBoundingClientRect().width") == qw0,
+                "335a: the box is stable across the paint-only style write");
+            Check(QEv("document.getElementById('q').setAttribute('style', 'width: 150px'); 'staged'") == "staged",
+                "335a: geometric style fixture stages");
+            qView.Relayout(400, 300);
+            Check(qPasses == qStyle + 1, "335a: a geometric style write recomputes (passes " + qStyle + " -> " + qPasses + ")");
+            Check(QNum("document.getElementById('q').getBoundingClientRect().width") == 150,
+                "335a: the geometric style write takes effect");
+            // A write that changes nothing (idempotent re-walks set
+            // the same value again) is box-neutral too.
+            var qNoop = qPasses;
+            Check(QEv("document.getElementById('q').setAttribute('title', 'tip'); 'staged'") == "staged",
+                "335a: no-op write fixture stages");
+            qView.Relayout(400, 300);
+            Check(qPasses == qNoop, "335a: a no-op write recomputes nothing (passes " + qNoop + " -> " + qPasses + ")");
+        }
+        finally { BrowserPageView.RelayoutEnteredHook = qSavedHook; }
+        Console.WriteLine("Browser animation-quantization checks passed");
+    }
+    else Console.WriteLine("335a: skipped (no Lexbor/JSC - animation-quantization checks not run)");
+    }
 }

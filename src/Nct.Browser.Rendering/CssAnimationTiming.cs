@@ -1161,6 +1161,20 @@ internal static class ValueInterpolator
 
     internal sealed record TransformStep(string Name, double[] Args, string[] Units, bool[] IsAngle);
 
+    /// <summary>The identity transform in the shape of a transform
+    /// value: the same functions with zero arguments (unitless
+    /// zeros adopt the other side's units inside
+    /// InterpolateTransform). Lets a "none" endpoint ramp instead
+    /// of going discrete: a missing 0% or 100% keyframe synthesizes
+    /// from the underlying value, which for transform is "none".
+    /// Returns "none" when the shape does not parse.</summary>
+    internal static string TransformIdentityFor(string other)
+    {
+        if (!TryParseTransform(other, out var steps) || steps.Count == 0) return "none";
+        return string.Join(" ", steps.Select(static s =>
+            $"{s.Name}({string.Join(", ", Enumerable.Repeat("0", s.Args.Length))})"));
+    }
+
     private static string? InterpolateTransform(string from, string to, double progress)
     {
         if (!TryParseTransform(from, out var a) || !TryParseTransform(to, out var b)) return null;

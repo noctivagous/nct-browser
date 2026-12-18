@@ -47,6 +47,16 @@ internal sealed class PageAnimationState
 
     public bool HasRunning => animations.Count > 0 || transitions.Count > 0 || scripts.Count > 0;
 
+    /// <summary>Structural clock for the record tables: advanced
+    /// whenever a record is added, removed, retargeted, or has its
+    /// sampling inputs changed outside a style pass (script API
+    /// calls, retirements). Lets a layout pass tell a genuine
+    /// animation change from the clock merely advancing on
+    /// unchanged records — the T1b-i quantization.</summary>
+    internal long MutationVersion { get; private set; }
+
+    private void Touch() => MutationVersion++;
+
     public void SetKeyframes(IEnumerable<CssKeyframesRule> rules)
     {
         keyframes.Clear();
@@ -96,6 +106,7 @@ internal sealed class PageAnimationState
                     // until the next frame, like a fresh animate()).
                     record = new ActiveCssAnimation(nodeId, index, spec.Name, now) { Generation = ++sequence, PendingTask = true };
                     animations[key] = record;
+                    Touch();
                 }
                 record.Resync(spec, rule, now);
                 if (record.NodeId is null) continue;
@@ -108,6 +119,7 @@ internal sealed class PageAnimationState
                     // Finished and non-filling: no effect and, per the
                     // getAnimations contract, no longer listed.
                     animations.Remove(key);
+                    Touch();
                     continue;
                 }
                 var effectComposite = record.OverrideComposite;
@@ -122,7 +134,10 @@ internal sealed class PageAnimationState
             }
         }
         foreach (var key in animations.Keys.Where(k => !seen.Contains(k)).ToArray())
+        {
             animations.Remove(key);
+            Touch();
+        }
 
         // Transitions: start/retarget on base-style changes, then sample.
         TriggerTransitions(baseStyles, now);
@@ -166,6 +181,7 @@ internal sealed class PageAnimationState
             if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None)
             {
                 animations.Remove((record.NodeId, record.Index));
+                Touch();
                 continue;
             }
             // G5 fast path: no base-style snapshot is available here,
@@ -246,13 +262,18 @@ internal sealed class PageAnimationState
 
     public bool Pause(string id, TimeSpan now)
     {
-        if (Find(id, now) is { } record) return record.Pause(now);
+        if (Find(id, now) is { } record && record.Pause(now)) { Touch(); return true; }
         return false;
     }
 
     public bool Play(string id, TimeSpan now)
     {
-        if (Find(id, now) is { } record) return record.Play(now);
+        if (Find(id, now) is { } record)
+        {
+            var resumed = record.Play(now);
+            if (resumed) Touch();
+            return resumed;
+        }
         return Restart(id, now);
     }
 
@@ -264,12 +285,13 @@ internal sealed class PageAnimationState
                 var record = animations[key];
                 animations.Remove(key);
                 cancelled[id] = (record.NodeId, record.Index, record.Name);
+                Touch();
                 return true;
             }
         foreach (var key in transitions.Keys.ToArray())
-            if (transitions[key].Id == id) { transitions.Remove(key); return true; }
+            if (transitions[key].Id == id) { transitions.Remove(key); Touch(); return true; }
         foreach (var key in scripts.Keys.ToArray())
-            if (key == id) { scripts.Remove(key); return true; }
+            if (key == id) { scripts.Remove(key); Touch(); return true; }
         return false;
     }
 
@@ -293,6 +315,7 @@ internal sealed class PageAnimationState
         record.Keyframes = ScriptKeyframeSampling.Resolve(data.Keyframes.Select(k =>
             new UnresolvedScriptKeyframe(k.Offset, k.Declarations, k.Easing, k.Composite)).ToList());
         scripts[id] = record;
+        Touch();
         return id;
     }
 
@@ -312,8 +335,13 @@ internal sealed class PageAnimationState
         record.IterationComposite = timing.IterationComposite;
     }
 
-    private bool WithScript(string id, Func<ActiveScriptAnimation, bool> op) =>
-        scripts.TryGetValue(id, out var record) && op(record);
+    private bool WithScript(string id, Func<ActiveScriptAnimation, bool> op)
+    {
+        if (!scripts.TryGetValue(id, out var record)) return false;
+        var changed = op(record);
+        if (changed) Touch();
+        return changed;
+    }
 
     private static AnimationDirection ParseDirection(string direction) => direction switch
     {
@@ -497,6 +525,7 @@ internal sealed class PageAnimationState
             error = "Cannot finish Animation with an infinite target effect end.";
             return false;
         }
+        Touch();
         double tl = (now - record.TimelineOrigin).TotalMilliseconds;
         record.PositionMs = record.Rate < 0 ? 0 : record.EndMs();
         record.AnchorTlMs = tl;
@@ -511,9 +540,10 @@ internal sealed class PageAnimationState
     {
         error = null;
         foreach (var key in transitions.Keys.ToArray())
-            if (transitions[key].Id == id) { transitions.Remove(key); return true; }
+            if (transitions[key].Id == id) { transitions.Remove(key); Touch(); return true; }
         var record = animations.Values.FirstOrDefault(a => a.Id == id);
         if (record is null) return false;
+        Touch();
         double active = record.TimingSnapshot().Duration.TotalSeconds * record.TimingSnapshot().Iterations;
         if (double.IsNaN(active)) active = 0;
         if (double.IsPositiveInfinity(active))
@@ -558,6 +588,7 @@ internal sealed class PageAnimationState
         record.TimingOverride = CssSpecFrom(timing, record.Name);
         record.OverrideComposite = timing.Composite == "auto" ? "replace" : timing.Composite;
         record.ApplyEffectiveTiming(record.TimingOverride);
+        Touch();
         return true;
     }
 
@@ -570,6 +601,7 @@ internal sealed class PageAnimationState
         record.RuleOverride = null;
         record.TimingOverride = null;
         record.OverrideComposite = "replace";
+        Touch();
         return true;
     }
 
@@ -581,6 +613,7 @@ internal sealed class PageAnimationState
         var record = animations.Values.FirstOrDefault(a => a.Id == id);
         if (record is null) return false;
         record.NodeId = nodeId;
+        Touch();
         return true;
     }
 
@@ -751,11 +784,16 @@ internal sealed class PageAnimationState
         record.Resync(specs[c.Index], rule, now);
         animations[(c.NodeId, c.Index)] = record;
         cancelled.Remove(id);
+        Touch();
         return true;
     }
 
-    public bool SetCurrentTime(string id, double milliseconds, TimeSpan now) =>
-        Find(id, now) is { } record && record.Seek(TimeSpan.FromMilliseconds(milliseconds), now);
+    public bool SetCurrentTime(string id, double milliseconds, TimeSpan now)
+    {
+        var moved = Find(id, now) is { } record && record.Seek(TimeSpan.FromMilliseconds(milliseconds), now);
+        if (moved) Touch();
+        return moved;
+    }
 
     private IAnimatable? Find(string id, TimeSpan now)
     {
@@ -809,10 +847,36 @@ internal sealed class PageAnimationState
                 if (stop.Offset >= progress && upper is null) upper = (stop.Easing, stop.Offset, raw, composite);
             }
             var under = underlying(property);
+            // A missing 0% keyframe synthesizes from the underlying
+            // value (and a missing 100% blends back to it): a to-only
+            // rule ramps from the base instead of snapping to its
+            // end value, and a from-only rule settles back. The
+            // leading segment has no lower keyframe, so it uses the
+            // animation-level easing; the trailing segment keeps the
+            // lower stop's easing like every other segment.
+            var loBase = under ?? InitialUnderlying(property);
+            // A "none" transform endpoint ramps as the identity in
+            // the other side's shape (unitless zeros adopt units
+            // when interpolating); anything else interpolates
+            // directly.
+            string? RampSide(string? endpoint, string shape) =>
+                endpoint is not null
+                && string.Equals(property, "transform", StringComparison.OrdinalIgnoreCase)
+                && endpoint.Trim().Equals("none", StringComparison.OrdinalIgnoreCase)
+                    ? ValueInterpolator.TransformIdentityFor(shape) : endpoint;
             string? value = (lower, upper) switch
             {
                 (null, null) => null,
+                ({ } lo, null) when lo.Offset >= 1 => CompositeCss(lo.Composite, under, property, lo.Raw),
+                ({ } lo, null) when RampSide(loBase, lo.Raw) is { } loEnd => ValueInterpolator.Interpolate(property,
+                    CompositeCss(lo.Composite, under, property, lo.Raw),
+                    CompositeCss(lo.Composite, under, property, loEnd),
+                    EaseSegment((progress - lo.Offset) / (1 - lo.Offset), lo.Ease, fallbackEasing)),
                 ({ } lo, null) => CompositeCss(lo.Composite, under, property, lo.Raw),
+                (null, { } hi) when RampSide(loBase, hi.Raw) is { } loStart => ValueInterpolator.Interpolate(property,
+                    loStart,
+                    CompositeCss(hi.Composite, under, property, hi.Raw),
+                    EaseSegment(progress / hi.Offset, null, fallbackEasing)),
                 (null, { } hi) => CompositeCss(hi.Composite, under, property, hi.Raw),
                 ({ } lo, { } hi) when lo.Offset == hi.Offset => CompositeCss(hi.Composite, under, property, hi.Raw),
                 ({ } lo, { } hi) => ValueInterpolator.Interpolate(property,
@@ -890,12 +954,14 @@ internal sealed class PageAnimationState
                     var current = SampleTransitionValue(running, now);
                     var duration = ScaleReversal(spec.Duration, running.From, running.To, current, to);
                     transitions[key] = running.Retarget(current, to, now, duration, spec.Timing, spec.Delay, ++transitionSeq, ++sequence);
+                    Touch();
                 }
                 else
                 {
                     transitions[key] = new ActiveTransition(nodeId, property.ToLowerInvariant(),
                         $"tr:{nodeId}:{property.ToLowerInvariant()}:{++transitionSeq}",
                         from, to, now, spec.Duration, spec.Delay, spec.Timing, transitionSeq, ++sequence);
+                    Touch();
                 }
             }
         }
@@ -903,7 +969,10 @@ internal sealed class PageAnimationState
         // cancelled (the base value shows through again).
         foreach (var key in transitions.Keys.ToArray())
             if (!wanted.Contains(key) && transitions[key].Orphaned(baseStyles, now))
+            {
                 transitions.Remove(key);
+                Touch();
+            }
     }
 
     /// <summary>Whether a CSS or script animation is currently
@@ -968,7 +1037,7 @@ internal sealed class PageAnimationState
         foreach (var key in transitions.Keys.ToArray())
         {
             var record = transitions[key];
-            if (record.Finished(now)) { transitions.Remove(key); continue; }
+            if (record.Finished(now)) { transitions.Remove(key); Touch(); continue; }
             if (!next.TryGetValue(record.NodeId, out var props)) next[record.NodeId] = props = new(StringComparer.OrdinalIgnoreCase);
             // CSS animations sampled above win for the same property:
             // only fill when no animation claimed it.
@@ -1081,7 +1150,8 @@ internal sealed class PageAnimationState
     /// adds onto 1; properties without a usable initial fall back
     /// to replace).</summary>
     private static string? InitialUnderlying(string property) =>
-        string.Equals(property, "opacity", StringComparison.OrdinalIgnoreCase) ? "1" : null;
+        string.Equals(property, "opacity", StringComparison.OrdinalIgnoreCase) ? "1"
+        : string.Equals(property, "transform", StringComparison.OrdinalIgnoreCase) ? "none" : null;
 
     private static string SampleTransitionValue(ActiveTransition record, TimeSpan now)
     {

@@ -7932,7 +7932,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     // removed per the advisor's disposition, null result preserved
     // in the programme record.
 
-    public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768)
+    public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768, bool refreshCommittedAnimation = false)
     {
         SetViewport(viewportWidth, viewportHeight);
         // Layout ownership (scrolling programme, Report 7, WS1).
@@ -7969,23 +7969,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 lock (sync)
                 {
                     var waited = waitWatch.ElapsedMilliseconds;
-                    var result = RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: true);
+                    var result = RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: true, refreshCommittedAnimation: refreshCommittedAnimation);
                     WheelTrace.Log($"relayout gateWait={waited}ms total={waitWatch.ElapsedMilliseconds}ms");
                     return result;
                 }
             }
-            lock (sync) return RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: true);
+            lock (sync) return RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: true, refreshCommittedAnimation: refreshCommittedAnimation);
         }
-        return RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: false);
+        return RelayoutLocked(context, viewportWidth, viewportHeight, engineGateHeld: false, refreshCommittedAnimation: refreshCommittedAnimation);
     }
 
     /// <summary>Runs the layout operation under the context's
     /// LayoutGate. The single funnel every blocking layout path uses
     /// (Relayout above; the paint path's TryPaintRelayout performs
     /// the same discipline with TryEnter semantics instead).</summary>
-    private LayoutResult? RelayoutLocked(PageContext context, double viewportWidth, double viewportHeight, bool engineGateHeld)
+    private LayoutResult? RelayoutLocked(PageContext context, double viewportWidth, double viewportHeight, bool engineGateHeld, bool refreshCommittedAnimation = false)
     {
-        lock (context.LayoutGate) return RelayoutCore(context, viewportWidth, viewportHeight, ungated: !engineGateHeld);
+        lock (context.LayoutGate) return RelayoutCore(context, viewportWidth, viewportHeight, ungated: !engineGateHeld, refreshCommittedAnimation: refreshCommittedAnimation);
     }
 
     // This is a proof gate, not a list of features that layout supports.
@@ -8074,7 +8074,369 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// engine gate, so the tail notification must use the
     /// non-blocking post (a caller holding no engine gate must never
     /// block on one while holding the LayoutGate).</summary>
-    private LayoutResult? RelayoutCore(PageContext context, double viewportWidth, double viewportHeight = 768, bool ungated = false, bool prefixOnly = false, bool importing = false, bool storeFrontier = false, bool pulseFrame = true)
+    /// <summary>Properties that never move layout boxes: a resampled
+    /// animation overlay differing from the laid-out one ONLY in
+    /// these leaves every box identical, and so does a style
+    /// attribute whose changed declarations are all in this set --
+    /// so the committed layout stays current without a recompute
+    /// (T1b-i quantization). Deliberately tight: anything that can
+    /// shift boxes, create a containing block, or skip layout
+    /// (filter, perspective, contain, content-visibility, overflow,
+    /// font/text metrics, geometry shorthands) is absent and always
+    /// recomputes. Pinned by Checks section 335a.</summary>
+    private static readonly HashSet<string> PaintOnlyProperties = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "opacity", "transform", "translate", "rotate", "scale",
+        "color", "background-color", "background-position", "background-size", "background-clip",
+        "background-origin", "background-attachment", "background-repeat", "background-blend-mode",
+        "background",
+        "border-top-color", "border-right-color", "border-bottom-color", "border-left-color",
+        "border-block-start-color", "border-block-end-color", "border-inline-start-color", "border-inline-end-color",
+        "outline-color", "outline-style", "outline-width", "outline-offset", "outline",
+        "text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness",
+        "text-underline-offset", "text-decoration",
+        "caret-color", "accent-color",
+        "fill", "stroke", "stop-color", "stop-opacity", "flood-color", "flood-opacity", "lighting-color",
+        "clip-rule", "visibility", "z-index", "cursor", "pointer-events",
+        "mix-blend-mode", "isolation", "will-change", "text-shadow", "box-shadow",
+        "transition", "animation",
+    };
+
+    /// <summary>Whether the animation state genuinely invalidates the
+    /// committed layout: records changed outside the style pipeline
+    /// (script API calls, retirements), or the clock moved AND the
+    /// resampled overlay differs geometrically from the laid-out one.
+    /// A merely advancing clock over paint-only animations answers
+    /// false -- the overlay is resampled (so script readers stay
+    /// fresh) but no cascade runs. Misses are always safe (a full
+    /// pass); only provably box-neutral advances hit.</summary>
+    private bool AnimationInvalidates(PageContext context)
+    {
+        if (context.LaidOutAnimationMutationVersion != context.Animations.MutationVersion) return true;
+        if (context.LaidOutAnimationTime == AnimationNow) return false;
+        var fresh = context.Animations.Resample(AnimationNow);
+        return OverlayGeometryDiffers(context.LaidOutAnimationOverlay, fresh);
+    }
+
+    private static bool OverlayGeometryDiffers(
+        Dictionary<string, Dictionary<string, string>>? laid,
+        Dictionary<string, Dictionary<string, string>> fresh,
+        bool includePaintOnly = false)
+    {
+        if (laid is null) return fresh.Count != 0;
+        foreach (var (nodeId, props) in fresh)
+        {
+            laid.TryGetValue(nodeId, out var oldProps);
+            foreach (var (property, value) in props)
+            {
+                if (!includePaintOnly && PaintOnlyProperties.Contains(property)) continue;
+                if (oldProps is null || !oldProps.TryGetValue(property, out var old) || old != value) return true;
+            }
+        }
+        foreach (var (nodeId, props) in laid)
+        {
+            if (!fresh.TryGetValue(nodeId, out var newProps)) newProps = null;
+            foreach (var (property, value) in props)
+            {
+                if (!includePaintOnly && PaintOnlyProperties.Contains(property)) continue;
+                if (newProps is null || !newProps.TryGetValue(property, out var freshValue) || freshValue != value) return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>Re-derives the paint generation on the cache-hit path
+    /// (Tier B): a paint-only style write re-cascades, a bare clock
+    /// advance re-samples the animation state
+    /// against the laid-out base styles (no boxes, no geometry) and,
+    /// when the overlay differs at all — including paint-only
+    /// properties the layout quantizer skips — rebuilds the
+    /// committed styles, transforms, and effects plan in place.
+    /// Without this, a cache-hit paint after an animation-only
+    /// advance paints the stale committed generation (frozen
+    /// animation frames, 314): the layout is current so nothing
+    /// re-runs, but the sampled values the painter consumes never
+    /// move. A paint-only style write takes the same path with a
+    /// fresh cascade (the cached base predates the write, 311).</summary>
+    private void RefreshCommittedPaint(PageContext context, BrowserDocument document,
+        double viewportWidth, double viewportHeight, InteractionState interaction, bool forPaint)
+    {
+        if (context.Layout is not { } layout) return;
+        if (context.Committed is not { } committed || !ReferenceEquals(committed.Layout, layout)) return;
+        var tierVersion = document.Version;
+        var tierEpoch = document.LayoutEpoch;
+        context.Animations.Resample(AnimationNow);
+        if (PaintOnlyStyleWriteSince(context, document))
+        {
+            var sheets = new List<CssStylesheet> { CssStylesheet.CreateUserAgent() };
+            sheets.AddRange(context.AuthorSheets);
+            var mediaContext = new CssMediaContext(viewportWidth, viewportHeight);
+            foreach (var adopted in context.AdoptedDocSheets)
+            {
+                if (adopted.Disabled) continue;
+                if (!AdoptedMediaMatches(adopted.MediaQueries, mediaContext)) continue;
+                sheets.Add(adopted.Sheet);
+            }
+            var (elements, pseudos) = Cascade.ComputeWithPseudos(document, sheets, mediaContext, interaction: interaction);
+            if (Cascade.LastInlineDiagnostics is { Count: > 0 } inlineDrops)
+                BrowserDebugLog.Log("style", $"cascade dropped {inlineDrops.Count} malformed inline declaration(s): {string.Join(" | ", inlineDrops.Take(5))}");
+            var styles = new Dictionary<string, ComputedStyle>(elements, StringComparer.Ordinal);
+            foreach (var (key, value) in pseudos) styles[key] = value;
+            foreach (var shadowRoot in document.ShadowRoots)
+            {
+                var host = document.HostOf(shadowRoot);
+                if (host is null || !styles.TryGetValue(host.Id, out var hostStyle)) continue;
+                var shadowSheets = new List<CssStylesheet> { sheets[0] };
+                foreach (var styleElement in shadowRoot.Children)
+                {
+                    if (styleElement.Kind != BrowserNodeKind.Element
+                        || !string.Equals(styleElement.Name, "style", StringComparison.OrdinalIgnoreCase)) continue;
+                    shadowSheets.Add(CssStylesheetParser.Parse(TextOf(styleElement), null, null, host.Id + "/shadow/" + styleElement.Id));
+                }
+                if (context.AdoptedShadowSheets.TryGetValue(shadowRoot.Id, out var adoptedShadow))
+                {
+                    foreach (var adopted in adoptedShadow)
+                    {
+                        if (adopted.Disabled) continue;
+                        if (!AdoptedMediaMatches(adopted.MediaQueries, mediaContext)) continue;
+                        shadowSheets.Add(adopted.Sheet);
+                    }
+                }
+                var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
+                    mediaContext, shadowRoot, hostStyle, interaction: interaction, outerStyles: styles);
+                foreach (var (id, shadowStyle) in shadowStyles) styles[id] = shadowStyle;
+            }
+            var overlay = context.Animations.Update(elements, AnimationNow);
+            PublishRefreshedCommitted(context, document, layout, styles, overlay);
+            context.LaidOutElementStyles = elements;
+            context.LaidOutPseudoStyles = pseudos;
+            context.LaidOutVersion = tierVersion;
+            context.LaidOutLayoutEpoch = tierEpoch;
+            return;
+        }
+        if (!forPaint) return;
+        if (context.LaidOutElementStyles is not { } laidElements) return;
+        if (context.LaidOutPseudoStyles is not { } laidPseudos) return;
+        if (context.LaidOutAnimationTime == AnimationNow) return;
+        var clockOverlay = context.Animations.Update(laidElements, AnimationNow);
+        if (!OverlayGeometryDiffers(context.LaidOutAnimationOverlay, clockOverlay, includePaintOnly: true))
+        {
+            context.LaidOutAnimationTime = AnimationNow;
+            context.LaidOutVersion = tierVersion;
+            context.LaidOutLayoutEpoch = tierEpoch;
+            return;
+        }
+        var clockStyles = new Dictionary<string, ComputedStyle>(laidElements, StringComparer.Ordinal);
+        foreach (var (key, value) in laidPseudos) clockStyles[key] = value;
+        foreach (var (nodeId, animated) in clockOverlay)
+        {
+            if (!clockStyles.TryGetValue(nodeId, out var baseStyle)) continue;
+            var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
+            foreach (var (property, value) in animated) merged[property] = value;
+            clockStyles[nodeId] = new ComputedStyle(merged, baseStyle.MarginTopFromUserAgent, baseStyle.MarginBottomFromUserAgent);
+        }
+        PublishRefreshedCommitted(context, document, layout, clockStyles, clockOverlay);
+        context.LaidOutVersion = tierVersion;
+        context.LaidOutLayoutEpoch = tierEpoch;
+    }
+
+    /// <summary>Rebuilds the committed paint state from already-derived
+    /// styles (Tier B publish tail): transforms, background, effects
+    /// plan and captures, published as one bundle with the overlay
+    /// and animation watermarks. Layout, revisions, and epoch
+    /// watermarks stay with the caller.</summary>
+    private void PublishRefreshedCommitted(PageContext context, BrowserDocument document,
+        LayoutResult layout, Dictionary<string, ComputedStyle> styles, Dictionary<string, Dictionary<string, string>> overlay)
+    {
+        var transforms = CssTransform.ComposeMap(document, styles, layout);
+        var background = PageBackgroundFor(context, styles);
+        var legendGaps = SnapshotPaintEnabled ? FragmentPainter.ComputeLegendGaps(layout, document) : null;
+        FragmentBandIndex? index = null;
+        if (FragmentIndexEnabled && layout.Fragments.Count >= FragmentIndexMinFragments)
+            index = FragmentBandIndex.Build(layout, styles, transforms, ShadowNodesFor(context, layout));
+        var effects = CssVisualEffects.UsesEffects(styles)
+            ? CssVisualEffects.BuildPlan(document, styles, layout, transforms)
+            : null;
+        var svg = CaptureSvgPictures(context, document, layout, styles);
+        var decorations = FragmentPainter.CaptureTextDecorations(layout, document, styles);
+        context.Styles = styles;
+        context.Committed = new PageContext.CommittedState(layout, styles, transforms,
+            background, legendGaps, index, effects, svg, decorations);
+        context.LaidOutAnimationTime = AnimationNow;
+        context.LaidOutAnimationMutationVersion = context.Animations.MutationVersion;
+        context.LaidOutAnimationOverlay = overlay;
+    }
+
+    /// <summary>Whether the document's layout epoch moved for a
+    /// layout-relevant reason since the committed layout was built.
+    /// The engine bumps its epoch on every connected mutation, but
+    /// three families leave every box identical: attribute writes in
+    /// the data-*/aria-*/role/tabindex family no live selector
+    /// names, writes that changed nothing (idempotent re-walks), and
+    /// style writes whose changed declarations are all paint-only.
+    /// Those pass through; everything else counts as dirty. Always
+    /// safe toward a full pass.</summary>
+    private bool LayoutEpochClean(PageContext context, BrowserDocument document)
+    {
+        if (context.LaidOutLayoutEpoch == document.LayoutEpoch) return true;
+        var mutations = document.Mutations;
+        for (var i = mutations.Count - 1; i >= 0; i--)
+        {
+            var mutation = mutations[i];
+            if (mutation.Version <= context.LaidOutVersion) break;
+            if (MutationAffectsLayout(context, document, mutation)) return false;
+        }
+        return true;
+    }
+
+    private bool MutationAffectsLayout(PageContext context, BrowserDocument document, BrowserMutation mutation) => mutation.Kind switch
+    {
+        "attribute" => AttributeWriteAffectsLayout(context, document, mutation),
+        // Text (even whitespace-only) can move boxes; structural
+        // kinds always can. Conservative: everything else counts.
+        _ => true,
+    };
+
+    private bool AttributeWriteAffectsLayout(PageContext context, BrowserDocument document, BrowserMutation mutation)
+    {
+        var name = mutation.Attribute;
+        if (string.IsNullOrEmpty(name)) return true;
+        // A write that changed nothing (idempotent re-walks set the
+        // same value again) leaves every box identical: the engine
+        // records unconditionally, but the snapshot never saw a
+        // different document. Single-threaded gate, so the current
+        // value is exactly the post-write one.
+        if (string.Equals(document.FindNodeById(mutation.NodeId)?.GetAttribute(name), mutation.OldValue, StringComparison.Ordinal)) return false;
+        // A style write whose changed declarations are all
+        // paint-only cannot move boxes either (same property set
+        // the animation overlay uses).
+        if (name.Equals("style", StringComparison.OrdinalIgnoreCase)
+            && StyleDeclarationsOf(mutation.OldValue) is { } oldProps
+            && StyleDeclarationsOf(document.FindNodeById(mutation.NodeId)?.GetAttribute(name)) is { } newProps
+            && StyleDiffIsPaintOnly(oldProps, newProps)) return false;
+        if (name.Equals("class", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("style", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("id", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!(name.StartsWith("data-", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("aria-", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("role", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("tabindex", StringComparison.OrdinalIgnoreCase))) return true;
+        // Boring family, but a stylesheet selecting it by attribute
+        // (e.g. [aria-hidden="true"] { display: none }) still owns
+        // the style: relevant only then.
+        return SelectorAttributeNames(context).Contains(name.ToLowerInvariant());
+    }
+
+    private static bool StyleDiffIsPaintOnly(
+        Dictionary<string, string> oldProps, Dictionary<string, string> newProps)
+    {
+        foreach (var (property, value) in newProps)
+        {
+            if (PaintOnlyProperties.Contains(property)) continue;
+            if (!oldProps.TryGetValue(property, out var old) || old != value) return false;
+        }
+        foreach (var (property, value) in oldProps)
+        {
+            if (PaintOnlyProperties.Contains(property)) continue;
+            if (!newProps.TryGetValue(property, out var fresh) || fresh != value) return false;
+        }
+        return true;
+    }
+
+    /// <summary>Whether a banked mutation since the laid-out version
+    /// changed style in a layout-clean way (a paint-only inline
+    /// style write): the boxes are current, but the committed
+    /// styles predate the write. No-op writes and style-irrelevant
+    /// writes leave the styles identical and answer false.</summary>
+    private static bool PaintOnlyStyleWriteSince(PageContext context, BrowserDocument document)
+    {
+        var mutations = document.Mutations;
+        for (var i = mutations.Count - 1; i >= 0; i--)
+        {
+            var mutation = mutations[i];
+            if (mutation.Version <= context.LaidOutVersion) break;
+            if (!string.Equals(mutation.Kind, "attribute", StringComparison.Ordinal)) continue;
+            var name = mutation.Attribute;
+            if (string.IsNullOrEmpty(name) || !name.Equals("style", StringComparison.OrdinalIgnoreCase)) continue;
+            if (string.Equals(document.FindNodeById(mutation.NodeId)?.GetAttribute(name), mutation.OldValue, StringComparison.Ordinal)) continue;
+            if (StyleDeclarationsOf(mutation.OldValue) is { } oldProps
+                && StyleDeclarationsOf(document.FindNodeById(mutation.NodeId)?.GetAttribute(name)) is { } newProps
+                && StyleDiffIsPaintOnly(oldProps, newProps)) return true;
+        }
+        return false;
+    }
+
+    private static Dictionary<string, string>? StyleDeclarationsOf(string? style)
+    {
+        if (style is null) return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var props = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var depth = 0;
+        var start = 0;
+        for (var i = 0; i <= style.Length; i++)
+        {
+            var c = i < style.Length ? style[i] : ';';
+            if (c == '(') depth++;
+            else if (c == ')') depth--;
+            if (depth < 0) return null;
+            if ((c == ';' && depth == 0) || i == style.Length)
+            {
+                var decl = style.Substring(start, i - start).Trim();
+                start = i + 1;
+                if (decl.Length == 0) continue;
+                var colon = decl.IndexOf(':');
+                if (colon <= 0) return null;
+                props[decl.Substring(0, colon).Trim().ToLowerInvariant()] = decl.Substring(colon + 1).Trim();
+            }
+        }
+        return depth == 0 ? props : null;
+    }
+
+    private HashSet<string> SelectorAttributeNames(PageContext context)
+    {
+        if (context.SelectorAttributeNames is not null
+            && context.SelectorAttributeCacheRevision == context.StyleRevision)
+            return context.SelectorAttributeNames;
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var text in context.AuthorSheetTexts) CollectAttributeSelectorNames(text, names);
+        foreach (var adopted in context.AdoptedDocSheets)
+            if (!adopted.Disabled) CollectAttributeSelectorNames(adopted.Text, names);
+        foreach (var shadowSheets in context.AdoptedShadowSheets.Values)
+            foreach (var adopted in shadowSheets)
+                if (!adopted.Disabled) CollectAttributeSelectorNames(adopted.Text, names);
+        context.SelectorAttributeNames = names;
+        context.SelectorAttributeCacheRevision = context.StyleRevision;
+        return names;
+    }
+
+    private static void CollectAttributeSelectorNames(string text, HashSet<string> into)
+    {
+        // Hand scan, not the selector parser: false positives (a [
+        // in a comment or string) merely cost a pass, but a missed
+        // real attribute selector would serve stale boxes. Covers
+        // [name], [name op value], whitespace, and ns|name / *|name.
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] != '[') continue;
+            var j = i + 1;
+            while (j < text.Length && char.IsWhiteSpace(text[j])) j++;
+            if (j < text.Length && text[j] == '*'
+                && j + 1 < text.Length && text[j + 1] == '|') j += 2;
+            var k = j;
+            while (k < text.Length
+                && (char.IsLetterOrDigit(text[k]) || text[k] == '_' || text[k] == '-')) k++;
+            if (k < text.Length && text[k] == '|' && k + 1 < text.Length && text[k + 1] != '=')
+            {
+                j = k + 1;
+                while (j < text.Length && char.IsWhiteSpace(text[j])) j++;
+                k = j;
+                while (k < text.Length
+                    && (char.IsLetterOrDigit(text[k]) || text[k] == '_' || text[k] == '-')) k++;
+            }
+            if (k > j) into.Add(text.Substring(j, k - j).ToLowerInvariant());
+        }
+    }
+
+    private LayoutResult? RelayoutCore(PageContext context, double viewportWidth, double viewportHeight = 768, bool ungated = false, bool prefixOnly = false, bool importing = false, bool storeFrontier = false, bool pulseFrame = true, bool refreshCommittedAnimation = false)
     {
         var rcWatch = WheelTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         WheelTrace.Log($"relayoutcore enter gen={context?.Generation} width={viewportWidth:F0}");
@@ -8095,11 +8457,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return null;
         }
         // Live animations and transitions advance with the page's
-        // animation clock, not the document: while any record exists
-        // the style snapshot is time-dependent, so the revision moves
-        // and the early return below recomputes (whole-document, as
-        // every invalidation in this architecture).
-        if (context.Animations.HasRunning) context.AnimationRevision++;
+        // animation clock, not the document: the revision moves only
+        // when the state genuinely invalidates the snapshot (record
+        // changes, or a geometrically different overlay). A merely
+        // advancing clock over paint-only animations keeps the
+        // committed layout current -- the early return below then
+        // serves repeated geometry reads without recomputing
+        // (T1b-i: a DCL measurement sweep otherwise pays a full
+        // cascade per read and never finishes the load).
+        if (context.Animations.HasRunning && AnimationInvalidates(context)) context.AnimationRevision++;
         RefreshDisabledStates(context, document);
         // Dynamic pseudo-classes answer from the live interaction
         // snapshot; a change to it (hover moved, press started or
@@ -8108,7 +8474,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var interaction = new InteractionState(context.HoveredNodeId, context.FocusedControlId, context.ActiveNodeId,
             context.Uri is { Fragment.Length: > 1 } uri ? Uri.UnescapeDataString(uri.Fragment[1..]) : null,
             LiveCheckedIdsOf(context, document));
-        bool parentCurrent = context.Layout is not null && context.LaidOutLayoutEpoch == document.LayoutEpoch
+        bool parentCurrent = context.Layout is not null && LayoutEpochClean(context, document)
             && context.LaidOutStyleRevision == context.StyleRevision && context.LaidOutImageRevision == context.ImageRevision
             && context.LaidOutAnimationRevision == context.AnimationRevision
             && Math.Abs(context.LaidOutWidth - viewportWidth) < 0.5 && Math.Abs(context.LaidOutHeight - viewportHeight) < 0.5
@@ -8127,6 +8493,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 WheelTrace.Log($"relayout frame-only gen={context.Generation} frameRevision={frameRevision} ms={watch.ElapsedMilliseconds}");
             }
             else WheelTrace.Log("relayout cache-hit");
+            // Tier B: the boxes are current, but the committed paint
+            // generation may predate a paint-only change — a style
+            // write whose diff is paint-only, or an advanced
+            // animation clock. Re-derive the paint inputs without
+            // boxes, geometry, or the layout hook, so paints and
+            // style reads stay fresh while measurement sweeps keep
+            // the free hit.
+            RefreshCommittedPaint(context, document, viewportWidth, viewportHeight, interaction, refreshCommittedAnimation);
             return context.Layout;
         }
         if (WheelTrace.Enabled)
@@ -8228,7 +8602,6 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             foreach (var (property, value) in animated) merged[property] = value;
             styles[nodeId] = new ComputedStyle(merged, baseStyle.MarginTopFromUserAgent, baseStyle.MarginBottomFromUserAgent);
         }
-        if (context.Animations.HasRunning) context.AnimationRevision++;
         // Shadow DOM (slice 109): each shadow root cascades its own
         // <style> children (direct children only) over its subtree,
         // seeded with the host's computed style for inheritance, and
@@ -8365,6 +8738,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // presented prefix stays installed for its paint.
         if (!storeFrontier) context.Provisional = null;
         context.Styles = styles;
+        context.LaidOutElementStyles = elementStyles;
+        context.LaidOutPseudoStyles = pseudoStyles;
         if (storeFrontier)
             context.Frontier = new PageContext.FrontierLayoutState(layout, laidLayoutEpoch, laidStyleRevision,
                 laidImageRevision, laidFrameRevision, laidAnimationRevision, interaction, viewportWidth, viewportHeight);
@@ -8375,6 +8750,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.LaidOutImageRevision = laidImageRevision;
         context.LaidOutFrameRevision = laidFrameRevision;
         context.LaidOutAnimationRevision = context.AnimationRevision;
+        context.LaidOutAnimationTime = AnimationNow;
+        context.LaidOutAnimationMutationVersion = context.Animations.MutationVersion;
+        context.LaidOutAnimationOverlay = animationOverlay;
         context.LaidOutWidth = viewportWidth;
         context.LaidOutHeight = viewportHeight;
         context.LaidOutInteraction = interaction;
@@ -9491,7 +9869,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 if (!Monitor.TryEnter(context.LayoutGate, 0)) { WheelTrace.Log("paint relayout: layout in progress, snapshot fallback"); return false; }
                 WheelTrace.Log("paint relayout: gate acquired");
-                try { layout = RelayoutCore(context, viewportWidth, viewportHeight, ungated: false); }
+                try { layout = RelayoutCore(context, viewportWidth, viewportHeight, ungated: false, refreshCommittedAnimation: true); }
                 finally { Monitor.Exit(context.LayoutGate); }
             }
             finally { Monitor.Exit(sync); }
@@ -9506,7 +9884,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // layouts, no lock at all, one shared control dictionary).
         if (!Monitor.TryEnter(context.LayoutGate, 0)) { WheelTrace.Log("paint relayout: layout in progress, snapshot fallback"); return false; }
         WheelTrace.Log("paint relayout: no engine yet, layout gate acquired");
-        try { layout = RelayoutCore(context, viewportWidth, viewportHeight, ungated: true); }
+        try { layout = RelayoutCore(context, viewportWidth, viewportHeight, ungated: true, refreshCommittedAnimation: true); }
         finally { Monitor.Exit(context.LayoutGate); }
         return true;
     }
@@ -9635,7 +10013,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             laidOut = tryLayout;
         }
         else if (TryPaintAnimationFrame(canvas, viewportWidth, visibleRect, images)) return;
-        else laidOut = Relayout(viewportWidth, viewportHeight);
+        else laidOut = Relayout(viewportWidth, viewportHeight, refreshCommittedAnimation: true);
         if (laidOut is not null && current is { } context && (snapshot?.Styles ?? context.Styles) is { } styles)
         {
             images ??= ImageLookupFor(context);

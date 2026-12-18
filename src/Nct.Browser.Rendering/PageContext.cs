@@ -481,11 +481,43 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     internal PageAnimationState Animations { get; } = new();
 
     /// <summary>The animation revision the current layout snapshot was
-    /// built from. Bumped whenever the animation state holds live
-    /// records, so advancing time invalidates the snapshot even though
-    /// the document is untouched.</summary>
+    /// built from. Bumped when the animation state's records change or
+    /// the resampled overlay differs geometrically from the laid-out
+    /// one — a merely advancing clock on paint-only animations no
+    /// longer invalidates the snapshot (T1b-i quantization).</summary>
     internal long LaidOutAnimationRevision { get; set; } = -1;
     internal long AnimationRevision { get; set; }
+    /// <summary>The animation clock the laid-out overlay was sampled
+    /// at, with the overlay itself and the record-table version then
+    /// current. A pass whose clock, version, and geometric overlay all
+    /// match serves the committed layout without recomputing.</summary>
+    internal TimeSpan LaidOutAnimationTime { get; set; } = TimeSpan.MinValue;
+    internal long LaidOutAnimationMutationVersion { get; set; } = -1;
+    internal Dictionary<string, Dictionary<string, string>>? LaidOutAnimationOverlay { get; set; }
+    /// <summary>The cascade output the committed generation was
+    /// merged from, elements and pseudos separately: Update takes
+    /// the elements (pseudo-element animations stay out of the
+    /// animation state, exactly like the full path), and the
+    /// refresh re-merges pseudos before the overlay. A paint-path
+    /// refresh re-samples the animation state against this base
+    /// when only the clock advanced (no cascade, no layout), so a
+    /// paint-only overlay advance republishes fresh committed
+    /// styles instead of painting the stale generation (314).
+    /// Valid only while the revisions and epoch it was captured
+    /// with still hold — the refresh runs solely on the cache-hit
+    /// path, and a paint-only style write falls back to the full
+    /// path instead (the base below would predate the write).</summary>
+    internal IReadOnlyDictionary<string, ComputedStyle>? LaidOutElementStyles { get; set; }
+    internal IReadOnlyDictionary<string, ComputedStyle>? LaidOutPseudoStyles { get; set; }
+    /// <summary>Attribute names appearing in attribute selectors
+    /// anywhere in the live sheets, lowercased. A mutation writing
+    /// data-*/aria-*/role/tabindex is layout-relevant only when its
+    /// name is selected here; anything else in that family leaves
+    /// boxes identical, so the committed layout stays current
+    /// (T1b-i quantization, write side). Rebuilt whenever the style
+    /// revision moves.</summary>
+    internal int SelectorAttributeCacheRevision { get; set; } = -1;
+    internal HashSet<string>? SelectorAttributeNames { get; set; }
     /// <summary>The document-execution owner (scrolling programme
     /// Report 5, WS1): created by the view when owner mode is on,
     /// once this context's engine exists; stopped at disposal so no
