@@ -736,7 +736,7 @@
 
     <section class="grid intro-block" aria-label="Introduction">
       <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
-      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (10,232 passing, 0 failing on main at dd264ea at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (10,341 passing, 0 failing on main at 2ad8468 at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
 
     <section class="grid features" aria-label="Features, by state">
@@ -897,7 +897,7 @@
         <summary class="usable-head"><h2>How far from usable &mdash; by what you'd use it for</h2></summary>
         <div class="use-row">
           <p class="use-lead">Reading ordinary public sites (documentation, reference, news, blogs)</p>
-          <p class="use-text">the closest, and measurably closer than a week ago &mdash; document-centred sites mostly sit near Chrome's layout now. Rich, magazine-style sites are the weak population (12% of boxes within the same band on first census); the two biggest mechanisms (multi-column rows collapsing, hidden content taking real height) are named and backlogged</p>
+          <p class="use-text">the closest, and measurably closer than a week ago &mdash; document-centred sites mostly sit near Chrome's layout now. Rich, magazine-style sites are the weak population (12% of boxes within the same band on first census); of the two biggest mechanisms, hidden content taking real height is now fixed and verified in captures (Apple and Slashdot clean, usa-gov and debian improved), and multi-column rows collapsing is named and backlogged</p>
         </div>
         <div class="use-row">
           <p class="use-lead">Forms and simple interactive sites</p>
