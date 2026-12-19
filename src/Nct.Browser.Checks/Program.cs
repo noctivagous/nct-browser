@@ -535,6 +535,7 @@ await Section308b();
 await Section308c();
 await Section369();
 await Section370();
+await Section371();
 internal partial class Program
 {
     internal static int fired = default!;
