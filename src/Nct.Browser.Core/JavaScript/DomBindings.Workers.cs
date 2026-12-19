@@ -36,9 +36,13 @@ internal sealed partial class DomBindings
              ("addEventListener", callWorkerAddListener, 0),
              ("removeEventListener", callWorkerRemoveListener, 0)],
             ConstructWorker);
+        // Evaluated factory (Event/Blob shape): JSObjectMakeConstructor
+        // objects report typeof 'object' on this build (section 83).
+        // The MakeConstructor object below only donates its .prototype.
         workerCtorObject = JSObjectMakeConstructor(context, workerInstanceClass, ConstructWorker);
-        constructorBindings[workerCtorObject] = this;
-        SetGlobal("Worker", workerCtorObject);
+        var workerFunc = EvaluateFunction("(function Worker(scriptURL, options = undefined) { if (!new.target) throw new TypeError(\"Constructor Worker requires 'new' operator.\"); var o = __nctMakeWorker(scriptURL, options); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeWorker", MakeHostFunction("makeCtor.Worker", new CtorTarget(workerFunc, ConstructWorker)));
+        MigrateCtorToFactory(ref workerCtorObject, workerFunc, "Worker", []);
         InstallServiceWorkers();
         InstallCaches();
     }
@@ -68,9 +72,12 @@ internal sealed partial class DomBindings
              ("put", callCachePut, 0), ("delete", callCacheDelete, 0),
              ("keys", callCacheKeys, 0)],
             constructCache);
+        // Evaluated factories (Event/Blob shape): JSObjectMakeConstructor
+        // objects report typeof 'object' on this build (section 83).
         cacheCtorObject = JSObjectMakeConstructor(context, cacheClass, constructCache);
-        constructorBindings[cacheCtorObject] = this;
-        SetGlobal("Cache", cacheCtorObject);
+        var cacheFunc = EvaluateFunction("(function Cache() { if (!new.target) throw new TypeError(\"Constructor Cache requires 'new' operator.\"); var o = __nctMakeCache(); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeCache", MakeHostFunction("makeCtor.Cache", new CtorTarget(cacheFunc, constructCache)));
+        MigrateCtorToFactory(ref cacheCtorObject, cacheFunc, "Cache", []);
         cacheStorageClass = CreateConstructibleClass("NctCacheStorage",
             [],
             [("open", callCacheStorageOpen, 0), ("has", callCacheStorageHas, 0),
@@ -78,8 +85,9 @@ internal sealed partial class DomBindings
              ("match", callCacheStorageMatch, 0)],
             constructCacheStorage);
         cacheStorageCtorObject = JSObjectMakeConstructor(context, cacheStorageClass, constructCacheStorage);
-        constructorBindings[cacheStorageCtorObject] = this;
-        SetGlobal("CacheStorage", cacheStorageCtorObject);
+        var cacheStorageFunc = EvaluateFunction("(function CacheStorage() { if (!new.target) throw new TypeError(\"Constructor CacheStorage requires 'new' operator.\"); var o = __nctMakeCacheStorage(); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeCacheStorage", MakeHostFunction("makeCtor.CacheStorage", new CtorTarget(cacheStorageFunc, constructCacheStorage)));
+        MigrateCtorToFactory(ref cacheStorageCtorObject, cacheStorageFunc, "CacheStorage", []);
         var state = new CacheStorageState(this) { Store = cacheStore, Origin = cacheOrigin };
         cacheStorageObject = JSObjectMake(context, cacheStorageClass, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
         state.Wrapper = cacheStorageObject;

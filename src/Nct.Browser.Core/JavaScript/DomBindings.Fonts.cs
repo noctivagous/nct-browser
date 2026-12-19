@@ -35,9 +35,13 @@ internal sealed partial class DomBindings
         [
             ("load", callFontFaceLoad, 0),
         ], constructFontFace, throwWithoutNew);
+        // Evaluated factory (Event/Blob shape): JSObjectMakeConstructor
+        // objects report typeof 'object' on this build (section 83).
+        // The MakeConstructor object below only donates its .prototype.
         fontFaceCtorObject = JSObjectMakeConstructor(context, fontFaceClass, constructFontFace);
-        constructorBindings[fontFaceCtorObject] = this;
-        SetGlobal("FontFace", fontFaceCtorObject);
+        var fontFaceFunc = EvaluateFunction("(function FontFace(family, source, descriptors = undefined) { if (!new.target) throw new TypeError(\"Constructor FontFace requires 'new' operator.\"); var o = __nctMakeFontFace(family, source, descriptors); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeFontFace", MakeHostFunction("makeCtor.FontFace", new CtorTarget(fontFaceFunc, constructFontFace)));
+        MigrateCtorToFactory(ref fontFaceCtorObject, fontFaceFunc, "FontFace", []);
         fontSetClass = CreateClass("NctFontFaceSet",
         [
             ("size", getFontsSize, null, 2),

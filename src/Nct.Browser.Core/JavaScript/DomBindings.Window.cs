@@ -125,6 +125,7 @@ internal sealed partial class DomBindings
         if (host.Name.StartsWith("storage.", StringComparison.Ordinal)) return bindings.StorageDispatch(ctx, host.Name, thisObject, args, out exception);
         if (host.Name == "makeTextDecoder") return bindings.MakeTextDecoderObject(ctx, args, out exception);
         if (host.Name == "makeIntersectionObserver") return bindings.MakeIntersectionObserverObject(ctx, args, out exception);
+        if (host.Name.StartsWith("makeCtor.", StringComparison.Ordinal)) return bindings.ConstructFromHost(ctx, host, args, out exception);
         if (host.Name.StartsWith("metric.", StringComparison.Ordinal)) return JSValueMakeNumber(ctx, bindings.ViewportMetric(host.Name[7..]));
         if (host.Name.StartsWith("base64.", StringComparison.Ordinal) || host.Name.StartsWith("perf.", StringComparison.Ordinal) || host.Name.StartsWith("crypto.", StringComparison.Ordinal))
             return bindings.PlatformDispatch(ctx, host.Name, args, out exception);
@@ -1140,19 +1141,22 @@ internal sealed partial class DomBindings
             [("signal", getSignal, null, 2)],
             [("abort", callControllerAbort, 0)],
             constructAbortController);
-        // Real constructor functions, like URL and MutationObserver:
-        // instanceof only honours the prototype walk for those
-        // (class objects used as constructors report false — the
-        // section-64 measurement; AbortController/AbortSignal were
-        // the recorded follow-on and are converted here too).
+        // Real constructor functions (evaluated factories, the
+        // Event/Blob shape — JSObjectMakeConstructor objects report
+        // typeof 'object' on this build, section 83 follow-on).
+        // The MakeConstructor objects below only donate their
+        // .prototype linkage (and carry statics until the
+        // migration below moves them); the globals are factories.
         abortSignalCtorObject = JSObjectMakeConstructor(context, abortSignalClass, constructAbortSignal);
-        constructorBindings[abortSignalCtorObject] = this;
         SetProp(abortSignalCtorObject, "abort", MakeHostFunction("AbortSignal.abort"));
         SetProp(abortSignalCtorObject, "timeout", MakeHostFunction("AbortSignal.timeout"));
-        SetGlobal("AbortSignal", abortSignalCtorObject);
         abortControllerCtorObject = JSObjectMakeConstructor(context, abortControllerClass, constructAbortController);
-        constructorBindings[abortControllerCtorObject] = this;
-        SetGlobal("AbortController", abortControllerCtorObject);
+        var abortSignalFunc = EvaluateFunction("(function AbortSignal() { if (!new.target) throw new TypeError(\"Constructor AbortSignal requires 'new' operator.\"); var o = __nctMakeAbortSignal(); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        var abortControllerFunc = EvaluateFunction("(function AbortController() { if (!new.target) throw new TypeError(\"Constructor AbortController requires 'new' operator.\"); var o = __nctMakeAbortController(); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeAbortSignal", MakeHostFunction("makeCtor.AbortSignal", new CtorTarget(abortSignalFunc, constructAbortSignal)));
+        SetGlobal("__nctMakeAbortController", MakeHostFunction("makeCtor.AbortController", new CtorTarget(abortControllerFunc, constructAbortController)));
+        MigrateCtorToFactory(ref abortSignalCtorObject, abortSignalFunc, "AbortSignal", ["abort", "timeout"]);
+        MigrateCtorToFactory(ref abortControllerCtorObject, abortControllerFunc, "AbortController", []);
         if (network is not null) SetGlobal("fetch", MakeHostFunction("fetch"));
     }
 
@@ -1178,6 +1182,37 @@ internal sealed partial class DomBindings
             ? MakeString(ctx, "TypeError: Constructor requires 'new' operator.")
             : bindings.MakeNamedError("TypeError", "Constructor requires 'new' operator.");
         return JSValueMakeUndefined(ctx);
+    }
+
+    // ---- Constructor-function migration (section 83 follow-on) ------------
+    // JSObjectMakeConstructor objects report typeof 'object' on this
+    // JavaScriptCore build (measured in section 83), which breaks
+    // Function.prototype.toString and every isNative/wrapNativeSuper
+    // helper transpiled bundles rely on — a missing-subtree boot
+    // failure on real sites (duckduckgo). The migrated constructors
+    // are evaluated JS factory functions (the Event/Blob shape):
+    // typeof 'function', the correct name and length, a new.target
+    // guard for bare calls, and the host-built instance re-homed
+    // onto new.target.prototype so subclassing works. Each factory
+    // delegates construction to the existing construct callback
+    // through a makeCtor.* host function carrying its target.
+    private sealed record CtorTarget(IntPtr Ctor, CallAsConstructorCallback Construct);
+
+    private IntPtr ConstructFromHost(IntPtr ctx, HostFunction host, IntPtr[] args, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (host.State is not CtorTarget target || target.Ctor == IntPtr.Zero || target.Construct is null)
+        {
+            exception = MakeNamedError("TypeError", "Constructor target is unavailable.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * Math.Max(args.Length, 1));
+        try
+        {
+            for (var i = 0; i < args.Length; i++) Marshal.WriteIntPtr(buffer, i * IntPtr.Size, args[i]);
+            return target.Construct(ctx, target.Ctor, (nuint)args.Length, buffer, out exception);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
 
     private void SetProp(IntPtr obj, string name, IntPtr value)
@@ -1391,6 +1426,7 @@ internal sealed partial class DomBindings
         SetGlobal("crypto", crypto);
 
         InstallInterfaces();
+        AdoptImagePrototype();
         InstallCustomElements();
         InstallTextBlobAndFile();
         InstallXhrAndFormData();

@@ -448,18 +448,28 @@ internal sealed partial class DomBindings
             ("formData", callBodyFormData, 0),
             ("clone", callResponseClone, 0),
         ], constructResponse);
+        // Constructor functions are evaluated factories (the
+        // Event/Blob shape): JSObjectMakeConstructor objects report
+        // typeof 'object' on this build (section 83), which breaks
+        // Function.prototype.toString and the isNative helpers
+        // transpiled bundles rely on. The MakeConstructor objects
+        // below only donate their .prototype linkage (and carry
+        // statics until the migration moves them).
         headersCtorObject = JSObjectMakeConstructor(context, headersClass, constructHeaders);
-        constructorBindings[headersCtorObject] = this;
-        SetGlobal("Headers", headersCtorObject);
         requestCtorObject = JSObjectMakeConstructor(context, requestClass, constructRequest);
-        constructorBindings[requestCtorObject] = this;
-        SetGlobal("Request", requestCtorObject);
         responseCtorObject = JSObjectMakeConstructor(context, responseClass, constructResponse);
-        constructorBindings[responseCtorObject] = this;
-        SetGlobal("Response", responseCtorObject);
         SetProp(responseCtorObject, "error", MakeHostFunction("responseStaticError"));
         SetProp(responseCtorObject, "redirect", MakeHostFunction("responseStaticRedirect"));
         SetProp(responseCtorObject, "json", MakeHostFunction("responseStaticJson"));
+        var headersFunc = EvaluateFunction("(function Headers(init = undefined) { if (!new.target) throw new TypeError(\"Constructor Headers requires 'new' operator.\"); var o = __nctMakeHeaders(init); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        var requestFunc = EvaluateFunction("(function Request(input, init = undefined) { if (!new.target) throw new TypeError(\"Constructor Request requires 'new' operator.\"); var o = __nctMakeRequest(input, init); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        var responseFunc = EvaluateFunction("(function Response(body = undefined, init = undefined) { if (!new.target) throw new TypeError(\"Constructor Response requires 'new' operator.\"); var o = __nctMakeResponse(body, init); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeHeaders", MakeHostFunction("makeCtor.Headers", new CtorTarget(headersFunc, constructHeaders)));
+        SetGlobal("__nctMakeRequest", MakeHostFunction("makeCtor.Request", new CtorTarget(requestFunc, constructRequest)));
+        SetGlobal("__nctMakeResponse", MakeHostFunction("makeCtor.Response", new CtorTarget(responseFunc, constructResponse)));
+        MigrateCtorToFactory(ref headersCtorObject, headersFunc, "Headers", []);
+        MigrateCtorToFactory(ref requestCtorObject, requestFunc, "Request", []);
+        MigrateCtorToFactory(ref responseCtorObject, responseFunc, "Response", ["error", "redirect", "json"]);
         // Symbol-keyed properties are outside the P/Invoke surface,
         // so iteration is tagged from script: Headers iterates its
         // entries; each iterator returns itself.
@@ -1056,6 +1066,16 @@ internal sealed partial class DomBindings
         }
         var state = new RequestState(bindings);
         var input = ReadArg(arguments, 0);
+        // The evaluated factory always forwards its formals, so a
+        // missing input arrives as undefined rather than count < 1
+        // (explicit undefined did the same before the migration);
+        // either way the standard rejects it with a TypeError, and
+        // the Of() helpers below must never see a non-object.
+        if (input == IntPtr.Zero || JSValueIsUndefined(ctx, input) || JSValueIsNull(ctx, input))
+        {
+            exception = bindings.MakeNamedError("TypeError", "Request requires an input URL or Request.");
+            return JSValueMakeUndefined(ctx);
+        }
         if (SeedRequestState(bindings, ctx, input, state, out var inputWasRequest) is { } seedError)
         {
             exception = bindings.MakeNamedError("TypeError", seedError);

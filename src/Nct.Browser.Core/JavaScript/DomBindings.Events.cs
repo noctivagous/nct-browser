@@ -20,12 +20,15 @@ internal sealed partial class DomBindings
             [],
             [("observe", callObserverObserve, 0), ("disconnect", callObserverDisconnect, 0), ("takeRecords", callObserverTakeRecords, 0)],
             constructMutationObserver);
-        // A real constructor function (JSObjectMakeConstructor),
-        // like URL: instanceof only honours the prototype walk for
-        // those (see InstallUrlAndImage's note).
+        // Evaluated factory (Event/Blob shape): JSObjectMakeConstructor
+        // objects report typeof 'object' on this build (section 83),
+        // which breaks Function.prototype.toString and the isNative
+        // helpers transpiled bundles rely on. The MakeConstructor
+        // object below only donates its .prototype linkage.
         mutationObserverCtorObject = JSObjectMakeConstructor(context, mutationObserverClass, constructMutationObserver);
-        constructorBindings[mutationObserverCtorObject] = this;
-        SetGlobal("MutationObserver", mutationObserverCtorObject);
+        var mutationObserverFunc = EvaluateFunction("(function MutationObserver(callback) { if (!new.target) throw new TypeError(\"Constructor MutationObserver requires 'new' operator.\"); var o = __nctMakeMutationObserver(callback); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeMutationObserver", MakeHostFunction("makeCtor.MutationObserver", new CtorTarget(mutationObserverFunc, constructMutationObserver)));
+        MigrateCtorToFactory(ref mutationObserverCtorObject, mutationObserverFunc, "MutationObserver", []);
         document.Mutated += OnDocumentMutated;
     }
 

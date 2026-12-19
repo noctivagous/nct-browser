@@ -56,23 +56,59 @@ internal sealed partial class DomBindings
             ],
             [("toString", callUrlToString, 0), ("toJSON", callUrlToString, 0)],
             constructUrl, throwWithoutNew);
+        // Constructor functions are evaluated factories (the
+        // Event/Blob shape): JSObjectMakeConstructor objects report
+        // typeof 'object' on this build (section 83), which breaks
+        // Function.prototype.toString and the isNative helpers
+        // transpiled bundles rely on. The MakeConstructor objects
+        // below only donate their .prototype linkage.
         urlCtorObject = JSObjectMakeConstructor(context, urlClass, constructUrl);
-        constructorBindings[urlCtorObject] = this;
         SetProp(urlCtorObject, "canParse", MakeHostFunction("urlCanParse"));
         SetProp(urlCtorObject, "parse", MakeHostFunction("urlParse"));
         SetProp(urlCtorObject, "createObjectURL", MakeHostFunction("urlCreateObjectURL"));
         SetProp(urlCtorObject, "revokeObjectURL", MakeHostFunction("urlRevokeObjectURL"));
-        SetProp(urlCtorObject, "length", JSValueMakeNumber(context, 1));
-        SetGlobal("URL", urlCtorObject);
-
-        // Image's instances are element-class objects, so its
-        // constructor is built over the element class: Image.prototype
-        // is the element prototype, and a constructed image satisfies
-        // instanceof Image (every element shares that prototype in
-        // the one-element-class design — the recorded trade-off).
+        var urlFunc = EvaluateFunction("(function URL(url, base = undefined) { if (!new.target) throw new TypeError(\"Constructor URL requires 'new' operator.\"); var o = __nctMakeUrl(url, base); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        var urlParamsFunc = EvaluateFunction("(function URLSearchParams(init = undefined) { if (!new.target) throw new TypeError(\"Constructor URLSearchParams requires 'new' operator.\"); var o = __nctMakeUrlSearchParams(init); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        var imageFunc = EvaluateFunction("(function Image(width = undefined, height = undefined) { if (!new.target) throw new TypeError(\"Constructor Image requires 'new' operator.\"); var o = __nctMakeImage(width, height); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeUrl", MakeHostFunction("makeCtor.Url", new CtorTarget(urlFunc, constructUrl)));
+        SetGlobal("__nctMakeUrlSearchParams", MakeHostFunction("makeCtor.UrlSearchParams", new CtorTarget(urlParamsFunc, constructUrlSearchParams)));
+        SetGlobal("__nctMakeImage", MakeHostFunction("makeCtor.Image", new CtorTarget(imageFunc, constructImage)));
+        MigrateCtorToFactory(ref urlCtorObject, urlFunc, "URL", ["canParse", "parse", "createObjectURL", "revokeObjectURL"]);
+        MigrateCtorToFactory(ref urlParamsCtorObject, urlParamsFunc, "URLSearchParams", []);
+        // Image's constructor is built over the element class, but its
+        // instances are img tag-class wrappers (WrapElement routes by
+        // tag), so the factory keeps the linkage in two steps: the
+        // donated prototype object stays Image.prototype (identity
+        // for instanceof), and it is parented under the img tag
+        // interface prototype below, so the tag accessors stay in
+        // re-homed instances' chain.
         imageCtorObject = JSObjectMakeConstructor(context, elementClass, constructImage);
-        constructorBindings[imageCtorObject] = this;
-        SetGlobal("Image", imageCtorObject);
+        MigrateCtorToFactory(ref imageCtorObject, imageFunc, "Image", []);
+        // The donated prototype's parenting happens in
+        // AdoptImagePrototype (called after InstallInterfaces): the
+        // tag interface prototype it parents under only exists once
+        // InstallElementInterfaces has run, which is after this
+        // install method in the bind order.
+    }
+
+    /// <summary>Runs after InstallInterfaces: parents Image's donated
+    /// prototype under the HTMLImageElement interface prototype.
+    /// Image's instances are img tag-interface wrappers (ConstructImage
+    /// routes through WrapElement), but the donated prototype is the
+    /// old constructor's own object, which carries no tag accessors:
+    /// re-homing instances onto it would drop src and friends from
+    /// their chain (section 64's src-reflection pin caught this).
+    /// Parenting under the interface prototype keeps the full chain
+    /// (src resolves, instanceof Image still answers through the
+    /// donated object). The per-tag classes keep the splice, so the
+    /// interface prototype is a distinct object from the class
+    /// prototype -- the lookup must target tagInterfacePrototypes,
+    /// not the class. createElement('img') wrappers are untouched
+    /// (their immediate prototype is the interface object itself).</summary>
+    private void AdoptImagePrototype()
+    {
+        if (tagInterfacePrototypes.TryGetValue("HTMLImageElement", out var imgInterfaceProto) && imgInterfaceProto != IntPtr.Zero)
+            JSObjectSetPrototype(context, GetNamedProp(context, imageCtorObject, "prototype"), imgInterfaceProto);
     }
 
     private static DomBindings? BindingsOfRegisteredConstructor(IntPtr constructor) =>
@@ -132,7 +168,19 @@ internal sealed partial class DomBindings
         exception = IntPtr.Zero;
         if (BindingsOfRegisteredConstructor(constructor) is not { } bindings || bindings.disposed) return JSValueMakeUndefined(ctx);
         if (count < 1) { exception = bindings.MakeNamedError("TypeError", "URL requires a url argument."); return JSValueMakeUndefined(ctx); }
-        var input = ToManagedString(ctx, ReadArg(arguments, 0));
+        // The evaluated factory always forwards its formals, so a
+        // missing url arrives as undefined rather than count < 1
+        // (explicit undefined did the same before the migration).
+        // Web IDL rejects both for the required argument with a
+        // TypeError; without this the input would stringify and,
+        // worse, resolve against the document base in a page view.
+        var inputArg = ReadArg(arguments, 0);
+        if (JSValueIsUndefined(ctx, inputArg) || JSValueIsNull(ctx, inputArg))
+        {
+            exception = bindings.MakeNamedError("TypeError", "URL requires a url argument.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var input = ToManagedString(ctx, inputArg);
         string? baseHref = null;
         if (count >= 2 && !JSValueIsUndefined(ctx, ReadArg(arguments, 1)) && !JSValueIsNull(ctx, ReadArg(arguments, 1)))
         {

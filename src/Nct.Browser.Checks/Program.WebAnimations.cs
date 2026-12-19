@@ -53,16 +53,16 @@ internal partial class Program
         // WNum cast would throw; parse them instead.
         double WSty(string script) => double.Parse(WEv(script), CultureInfo.InvariantCulture);
         Check(WB("typeof document.getElementById('b').animate") == "function", "335: animate exists on elements");
-        // Engine contract (301 precedent: worker exposure reads
-        // function|object|object|object): JSObjectMakeConstructor
-        // products construct and answer instanceof but report typeof
-        // "object" in this engine. Chrome ships "function"; the
-        // spelling divergence is parked, not this surface.
-        Check(WB("typeof Animation") == "object" && WB("typeof KeyframeEffect") == "object"
-            && WB("typeof DocumentTimeline") == "object", "335: the Animation, KeyframeEffect and DocumentTimeline constructors exist");
+        // T3 unparks the constructor spelling: the migrated
+        // constructors are evaluated factory functions (the
+        // Event/Blob shape), so they report typeof "function" like
+        // Chrome -- transpiled bundles' isNative/wrapNativeSuper
+        // boot helpers require it (duckduckgo missing subtree).
+        Check(WB("typeof Animation") == "function" && WB("typeof KeyframeEffect") == "function"
+            && WB("typeof DocumentTimeline") == "function", "335: the Animation, KeyframeEffect and DocumentTimeline constructors exist");
         Check(WEv("var waEl = document.getElementById('b'); var wa = waEl.animate([{opacity: 0}, {opacity: 1}], {duration: 1000}); 'x'") == "x"
             && WB("wa instanceof Animation") == "true", "335: animate returns an Animation (instanceof via Symbol.hasInstance)");
-        Check(WEv("wa.constructor.name") == "Object", "335: wrappers keep the prototype JSC gave them (MakeWrapper precedent; identity is hasInstance-based)");
+        Check(WEv("wa.constructor.name") == "Animation", "335: wrappers resolve their constructor through the migrated interface prototype (T3: the factory, Chrome's shape)");
         Check(WEv("wa.playState") == "running" && WNum("wa.currentTime") == 0, "335: a fresh script animation runs from zero");
         Check(WB("wa.pending") == "true", "335: a fresh animation reports pending until the first frame (Chrome 158)");
         Check(WB("wa.effect instanceof KeyframeEffect") == "true", "335: the effect is a KeyframeEffect");
@@ -316,7 +316,7 @@ internal partial class Program
         waView.Relayout(400, 300);
         Check(WB("waCtl.getAnimations().some(a => a.transitionProperty === 'width')") == "true",
             "335: control -- with no animation the transition starts");
-        Check(WB("typeof GroupEffect") == "object" && WB("typeof SequenceEffect") == "object",
+        Check(WB("typeof GroupEffect") == "function" && WB("typeof SequenceEffect") == "function",
             "335: GroupEffect and SequenceEffect constructors exist (spec text; Chrome 158 ships neither)");
         Check(WB("(gEmpty = new GroupEffect(), gEmpty instanceof GroupEffect)") == "true"
             && WNum("gEmpty.children.length") == 0 && WB("gEmpty.firstChild === null") == "true",

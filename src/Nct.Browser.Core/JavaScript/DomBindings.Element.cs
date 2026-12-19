@@ -3660,10 +3660,12 @@ internal sealed partial class DomBindings
             ("getComputedTiming", callEffectGetComputedTiming, 0),
             ("updateTiming", callEffectUpdateTiming, 1),
         ], constructKeyframeEffect, throwWithoutNew);
+        // Evaluated factory (Event/Blob shape): JSObjectMakeConstructor
+        // objects report typeof 'object' on this build (section 83).
         keyframeEffectCtorObject = JSObjectMakeConstructor(context, keyframeEffectClass, constructKeyframeEffect);
-        constructorBindings[keyframeEffectCtorObject] = this;
-        interfaceNames[keyframeEffectCtorObject] = "KeyframeEffect";
-        SetGlobal("KeyframeEffect", keyframeEffectCtorObject);
+        var keyframeEffectFunc = EvaluateFunction("(function KeyframeEffect(target, keyframes = undefined, options = undefined) { if (!new.target) throw new TypeError(\"Constructor KeyframeEffect requires 'new' operator.\"); var o = __nctMakeKeyframeEffect(target, keyframes, options); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeKeyframeEffect", MakeHostFunction("makeCtor.KeyframeEffect", new CtorTarget(keyframeEffectFunc, constructKeyframeEffect)));
+        MigrateCtorToFactory(ref keyframeEffectCtorObject, keyframeEffectFunc, "KeyframeEffect", [], "KeyframeEffect");
         InstallHasInstance("KeyframeEffect");
         // Group/sequence effects (spec text; Chrome 158 ships
         // neither): constructors, children/firstChild/lastChild,
@@ -3681,9 +3683,9 @@ internal sealed partial class DomBindings
             ("updateTiming", callEffectUpdateTiming, 1),
         ], constructGroupEffect, throwWithoutNew);
         groupEffectCtorObject = JSObjectMakeConstructor(context, groupEffectClass, constructGroupEffect);
-        constructorBindings[groupEffectCtorObject] = this;
-        interfaceNames[groupEffectCtorObject] = "GroupEffect";
-        SetGlobal("GroupEffect", groupEffectCtorObject);
+        var groupEffectFunc = EvaluateFunction("(function GroupEffect(children = undefined, timing = undefined) { if (!new.target) throw new TypeError(\"Constructor GroupEffect requires 'new' operator.\"); var o = __nctMakeGroupEffect(children, timing); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeGroupEffect", MakeHostFunction("makeCtor.GroupEffect", new CtorTarget(groupEffectFunc, constructGroupEffect)));
+        MigrateCtorToFactory(ref groupEffectCtorObject, groupEffectFunc, "GroupEffect", [], "GroupEffect");
         InstallHasInstance("GroupEffect");
         sequenceEffectClass = CreateConstructibleClass("NctSequenceEffect",
         [
@@ -3697,14 +3699,14 @@ internal sealed partial class DomBindings
             ("updateTiming", callEffectUpdateTiming, 1),
         ], constructSequenceEffect, throwWithoutNew);
         sequenceEffectCtorObject = JSObjectMakeConstructor(context, sequenceEffectClass, constructSequenceEffect);
-        constructorBindings[sequenceEffectCtorObject] = this;
-        interfaceNames[sequenceEffectCtorObject] = "SequenceEffect";
-        SetGlobal("SequenceEffect", sequenceEffectCtorObject);
+        var sequenceEffectFunc = EvaluateFunction("(function SequenceEffect(children = undefined, timing = undefined) { if (!new.target) throw new TypeError(\"Constructor SequenceEffect requires 'new' operator.\"); var o = __nctMakeSequenceEffect(children, timing); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeSequenceEffect", MakeHostFunction("makeCtor.SequenceEffect", new CtorTarget(sequenceEffectFunc, constructSequenceEffect)));
+        MigrateCtorToFactory(ref sequenceEffectCtorObject, sequenceEffectFunc, "SequenceEffect", [], "SequenceEffect");
         InstallHasInstance("SequenceEffect");
         animationCtorObject = JSObjectMakeConstructor(context, animationClass, constructAnimation);
-        constructorBindings[animationCtorObject] = this;
-        interfaceNames[animationCtorObject] = "Animation";
-        SetGlobal("Animation", animationCtorObject);
+        var animationFunc = EvaluateFunction("(function Animation(effect = undefined, timeline = undefined) { if (!new.target) throw new TypeError(\"Constructor Animation requires 'new' operator.\"); var o = __nctMakeAnimation(effect, timeline); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeAnimation", MakeHostFunction("makeCtor.Animation", new CtorTarget(animationFunc, constructAnimation)));
+        MigrateCtorToFactory(ref animationCtorObject, animationFunc, "Animation", [], "Animation");
         InstallHasInstance("Animation");
         documentTimelineClass = CreateConstructibleClass("NctDocumentTimeline",
         [
@@ -3712,9 +3714,9 @@ internal sealed partial class DomBindings
         ],
         [], constructDocumentTimeline, throwWithoutNew);
         documentTimelineCtorObject = JSObjectMakeConstructor(context, documentTimelineClass, constructDocumentTimeline);
-        constructorBindings[documentTimelineCtorObject] = this;
-        interfaceNames[documentTimelineCtorObject] = "DocumentTimeline";
-        SetGlobal("DocumentTimeline", documentTimelineCtorObject);
+        var documentTimelineFunc = EvaluateFunction("(function DocumentTimeline(options = undefined) { if (!new.target) throw new TypeError(\"Constructor DocumentTimeline requires 'new' operator.\"); var o = __nctMakeDocumentTimeline(options); Object.setPrototypeOf(o, new.target.prototype); return o; })");
+        SetGlobal("__nctMakeDocumentTimeline", MakeHostFunction("makeCtor.DocumentTimeline", new CtorTarget(documentTimelineFunc, constructDocumentTimeline)));
+        MigrateCtorToFactory(ref documentTimelineCtorObject, documentTimelineFunc, "DocumentTimeline", [], "DocumentTimeline");
         InstallHasInstance("DocumentTimeline");
         timelineWrapper = JSObjectMake(context, documentTimelineClass,
             GCHandle.ToIntPtr(GCHandle.Alloc(new TimelineHolder(this, 0))));

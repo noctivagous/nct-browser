@@ -4428,6 +4428,29 @@ internal sealed partial class DomBindings : IDisposable
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
+    /// <summary>Migrates a JSObjectMakeConstructor-based global to an
+    /// evaluated factory function (section 83 follow-on: constructor
+    /// objects report typeof 'object' on this build). The old object
+    /// donates its .prototype linkage and any listed statics; the
+    /// constructor registry entry moves to the factory, which becomes
+    /// the global. The interface name re-registers only when the
+    /// predicate dispatch already answers it (Animation family);
+    /// otherwise instanceof keeps the ordinary walk fallback, which
+    /// the genuine prototype chain now satisfies. Instance behavior
+    /// is unchanged (same classes).</summary>
+    private void MigrateCtorToFactory(ref IntPtr ctorField, IntPtr factoryFunc, string name, string[] statics, string? interfaceName = null)
+    {
+        var proto = GetNamedProp(context, ctorField, "prototype");
+        foreach (var s in statics) SetProp(factoryFunc, s, GetNamedProp(context, ctorField, s));
+        constructorBindings.Remove(ctorField);
+        if (interfaceName is not null) interfaceNames.Remove(ctorField);
+        ctorField = factoryFunc;
+        constructorBindings[ctorField] = this;
+        if (interfaceName is not null) interfaceNames[ctorField] = interfaceName;
+        InstallInterfaceIdentity(ctorField, proto);
+        SetGlobal(name, ctorField);
+    }
+
     // ---- A3.3 general descriptor registry --------------------------------
     // DefineRegisteredMembers above is the dedicated EventTarget
     // instance of the descriptor pattern (Agenda A, A2). A3.3
