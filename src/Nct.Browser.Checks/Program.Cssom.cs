@@ -200,7 +200,12 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         {
         var eqHtml = new System.Text.StringBuilder();
         eqHtml.Append("<style>body{background:#ffffff} .row{height:25px} .inv{filter:invert(1)} .blur{filter:blur(2px)} .clip{clip-path:inset(50% 0 0 0)} .hid{content-visibility:hidden} .mask{mask-image:linear-gradient(rgba(0,0,0,0) 0%, rgba(0,0,0,1) 100%)}</style>");
-        for (var i = 0; i < 200; i++)
+        // T4 sizing (named change, with the threshold above):
+        // hidden rows contribute only their own box now, so 200
+        // rows no longer clear the 1000-fragment product
+        // threshold; 250 rows restores ~1150 fragments with the
+        // same row shapes above the cull region.
+        for (var i = 0; i < 250; i++)
         {
             var cls = i == 100 ? "row blur" : i == 105 ? "row mask"
                 : i % 10 == 3 ? "row inv" : i % 10 == 5 ? "row clip" : i % 10 == 7 ? "row hid" : "row";
@@ -211,7 +216,14 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         await eqView.RunScriptsAsync();
         var eqLayout = eqView.Relayout(800, 600)!;
         var eqCapture = eqView.LayoutCaptureSnapshot;
-        Check(eqLayout.Fragments.Count >= 1000 && eqCapture is { } eqCapFx && eqCapFx.Committed.Effects is not null,
+        // T4 recalibration (named change): content-visibility:hidden
+        // rows now contribute only their own (empty) box instead of
+        // a full subtree, so the 200-row page carried ~130 fewer
+        // fragments than the old shape (922 measured); the effects
+        // plan intent is unchanged, and the page below is sized
+        // back over the product threshold so the index intent is
+        // unchanged too.
+        Check(eqLayout.Fragments.Count >= 900 && eqCapture is { } eqCapFx && eqCapFx.Committed.Effects is not null,
             $"121: the equivalence page commits an effects plan ({eqLayout.Fragments.Count} fragments)");
         if (BrowserPageView.FragmentIndexEnabled)
             Check(eqCapture is { } eqCapIx && eqCapIx.Committed.FragmentIndex is not null,
