@@ -1518,6 +1518,18 @@ internal sealed partial class DomBindings
             // formdata) before the bridge sends it.
             if (!target.Bindings.FireFormDataSubmit(ctx, target.Node, out exception))
                 return JSValueMakeUndefined(ctx);
+            // G6: a named-frame target has no child navigation in
+            // the pilot (F8), so the response leg is diagnosed and
+            // dropped -- the entry list (and its event) still ran.
+            var submitTarget = target.Node.GetAttribute("target");
+            if (!string.IsNullOrEmpty(submitTarget)
+                && !submitTarget.Equals("_self", StringComparison.OrdinalIgnoreCase)
+                && !submitTarget.Equals("_parent", StringComparison.OrdinalIgnoreCase)
+                && !submitTarget.Equals("_top", StringComparison.OrdinalIgnoreCase))
+            {
+                target.Bindings.browsingContexts.Diagnose("named-target form submission is outside the pilot (dropped).");
+                return JSValueMakeUndefined(ctx);
+            }
             target.Bindings.controls?.SubmitForm(target.Bindings.ControlKeyOf(target));
         }
         return JSValueMakeUndefined(ctx);

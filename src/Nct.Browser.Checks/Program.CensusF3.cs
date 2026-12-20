@@ -357,6 +357,8 @@ internal partial class Program
             "379: constructing without a form fires no event and stays empty");
         Check(B379("(function(){ var form = document.createElement('form'); form.innerHTML = '<input name=n11 value=v11>'; document.body.appendChild(form); var counter = 0; form.addEventListener('formdata', function(){ counter++; }); new FormData(form); form.submit(); return counter === 2 ? 'yes' : 'no:' + counter; })()"),
             "379: form.submit() constructs the entry list and fires formdata");
+        Check(B379("(function(){ var before = window.location.href; var form = document.createElement('form'); form.action = '/common/blank.html'; form.target = 'frame379'; form.innerHTML = '<input name=q value=1>'; document.body.appendChild(form); var counter = 0; form.addEventListener('formdata', function(){ counter++; }); form.submit(); var ok = counter === 1 && window.location.href === before; form.remove(); return ok ? 'yes' : 'no'; })()"),
+            "379: a named-frame submit still fires formdata but the response navigation is dropped (F8 pilot)");
         Console.WriteLine("Browser G6 formdata checks passed");
     }
 }
