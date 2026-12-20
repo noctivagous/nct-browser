@@ -32,11 +32,12 @@ public static class WebIpv4Parser
         }
         if (last.Length == 0) return false;
         if (last.All(char.IsAsciiDigit)) return true;
-        // F1: the URL Standard's ends-in-a-number check counts a
-        // bare 0x/0X, or a 0x-prefixed hex run, as a number even
-        // when the IPv4 parser itself will reject it (overflow,
-        // empty digits), so those hosts fail instead of falling
-        // back to DNS ("foo.0x", "https://0x100000000/").
+        // The URL Standard's ends-in-a-number check counts a bare
+        // 0x/0X, or a 0x-prefixed hex run, as a number even when
+        // the IPv4 parser itself will reject it (overflow), so
+        // those hosts fail instead of falling back to DNS
+        // ("foo.0x", "https://0x100000000/"). A bare prefix that
+        // does parse means zero ("0x.0x.0" is 0.0.0.0).
         if (last is "0x" or "0X") return true;
         if (last.Length >= 2 && (last.StartsWith("0x") || last.StartsWith("0X")))
             return last[2..].All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F');
@@ -73,8 +74,9 @@ public static class WebIpv4Parser
     }
 
     /// <summary>One IPv4 number part: 0x/0X prefix is hex, a
-    /// leading 0 with more digits is octal, otherwise decimal. An
-    /// empty part, a bare prefix, or any foreign digit fails.
+    /// leading 0 with more digits is octal, otherwise decimal. A
+    /// bare prefix still means zero (urltestdata "0x.0x.0" is
+    /// 0.0.0.0); a fully empty part or any foreign digit fails.
     /// Overflow beyond 2^32-1 fails (the caller's range checks
     /// depend on it).</summary>
     private static bool TryParseNumber(string part, out long value)
@@ -85,7 +87,7 @@ public static class WebIpv4Parser
         var digits = part;
         if (part.Length >= 2 && (part.StartsWith("0x") || part.StartsWith("0X"))) { radix = 16; digits = part[2..]; }
         else if (part.Length >= 2 && part[0] == '0') { radix = 8; digits = part[1..]; }
-        if (digits.Length == 0) return false;
+        if (digits.Length == 0) return true;
         foreach (var c in digits)
         {
             var d = c switch

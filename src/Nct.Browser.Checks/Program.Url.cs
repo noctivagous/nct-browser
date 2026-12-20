@@ -177,6 +177,40 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Check(Probe94("URLSearchParams('a=1')") == "ERR:TypeError", "99: calling URLSearchParams without new throws TypeError");
     Check((string?)U94("new URL('https://x.test/a b').pathname") == "/a%20b", "99: a space in the path percent-encodes");
     Check((string?)U94("new URL('https://x.test/%41').pathname") == "/%41", "99: an encoded path stays encoded");
+    // G1 URL remainder pins, transcribed from urltestdata cases
+    // (round-4 oracle: 228 exposing entries, all green). Each
+    // names the exposing input shape.
+    Check((string?)U94("new URL('sc:///pa/pa').href") == "sc:///pa/pa", "g1: a non-special // URL keeps its slashes");
+    Check((string?)U94("new URL('../i', 'sc:///pa/pa').href") == "sc:///i", "g1: relative resolution keeps a non-special base's slashes");
+    Check((string?)U94("new URL('?q', 'sc:///pa/pa').href") == "sc:///pa/pa?q", "g1: a query inherits a non-special path");
+    Check((string?)U94("new URL('#f', 'sc:///pa/pa').href") == "sc:///pa/pa#f", "g1: a fragment inherits a non-special base");
+    Check((string?)U94("new URL('i', 'sc:/pa/pa').href") == "sc:/pa/i", "g1: merging into a slash-led opaque-stored base");
+    Check(Probe94("new URL('i', 'sc:sd')") == "ERR:TypeError", "g1: a relative ref against an opaque base fails");
+    Check((string?)U94("new URL('non-spec:/.//path').pathname") == "//path", "g1: a slash-led path shortens its dot");
+    Check((string?)U94("new URL('foo://').href") == "foo://", "g1: a non-special empty path takes no slash");
+    Check((string?)U94("new URL('file:').href") == "file:///", "g1: a bare file: parses to the empty host root");
+    Check((string?)U94("new URL('file:///c:/foo/bar').href") == "file:///c:/foo/bar", "g1: a file drive path round-trips");
+    Check((string?)U94("new URL('file://localhost/p').href") == "file:///p", "g1: a file localhost host empties");
+    Check((string?)U94("new URL('file:C:/x', 'file://host/d/').href") == "file://host/C:/x", "g1: a file drive keeps its base host");
+    Check((string?)U94("new URL('..', 'file:///C:/').href") == "file:///C:/", "g1: '..' never pops a file drive");
+    Check((string?)U94("new URL('/', 'file:///C:/a/b').href") == "file:///C:/", "g1: a root replacement keeps the base drive");
+    Check((string?)U94("new URL('file://C|/').href") == "file:///C:/", "g1: a pipe drive normalizes to a colon");
+    Check((string?)U94("new URL('', 'file:///t?x#f').href") == "file:///t?x", "g1: an empty input inherits minus the fragment");
+    Check((string?)U94("new URL('http://::@c@d:2/').href") == "http://:%3A%40c@d:2/", "g1: userinfo splits at the first raw colon");
+    Check((string?)U94("new URL('http://&a:foo(b]c@d:2/').username + '|' + new URL('http://&a:foo(b]c@d:2/').password") == "&a|foo(b%5Dc", "g1: the separator colon is never encoded into the parts");
+    Check((string?)U94("new URL('https://0x.0x.0').hostname") == "0.0.0.0", "g1: a bare 0x part means zero in IPv4");
+    Check((string?)U94("new URL('http://../').host") == "..", "g1: a dot host is kept raw");
+    Check((string?)U94("new URL('ftp://%e2%98%83/').hostname") == "xn--n3h", "g1: a percent-encoded host decodes before IDN");
+    Check((string?)U94("new URL('http:a:b@www.example.com').href") == "http://a:b@www.example.com/", "g1: userinfo keeps its separator");
+    Check((string?)U94("var u = new URL('#\\\\', 'http://example.org/foo/bar'); u.hash") == "#\\", "g1: a raw backslash survives in the fragment");
+    Check((string?)U94("new URL(\"http://example.org/test?'\").search") == "?%27", "g1: a special query encodes the quote");
+    Check((string?)U94("new URL('http://example.com/foo%').pathname") == "/foo%", "g1: a bare percent stays raw in the path");
+    Check((string?)U94("new URL('http://example.com/%2e./x').pathname") == "/x", "g1: an escaped dot-dot still pops");
+    Check((string?)U94("new URL('http://example.com/%2e.bar').pathname") == "/%2e.bar", "g1: an escaped non-dot stays raw");
+    Check((string?)U94("new URL('http:', 'http://h/p').href") == "http://h/p", "g1: a bare scheme resolves to its same-scheme base");
+    Check((string?)U94("new URL('git://host?q#h').href") == "git://host?q#h", "g1: a non-special empty path takes no slash even with a query");
+    Check((string?)U94("new URL('#x', 'mailto:x@x.com').href") == "mailto:x@x.com#x", "g1: a fragment inherits an opaque base");
+    Check(Probe94("new URL('data://[:1]')") == "ERR:TypeError", "g1: an unparseable non-special authority still fails");
     Check((string?)U94("new URL('data:text/plain,hi').pathname") == "text/plain,hi", "99: an opaque path is preserved");
     Check((string?)U94("new URL('data:text/plain,hi').origin") == "null", "99: a data URL has an opaque origin");
     Check((string?)U94("new URL('file:///p').protocol") == "file:", "99: a file URL keeps its scheme");
