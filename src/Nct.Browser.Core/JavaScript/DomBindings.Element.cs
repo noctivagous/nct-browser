@@ -1514,6 +1514,10 @@ internal sealed partial class DomBindings
                 target.Bindings.browsingContexts.Diagnose("iframe form submission is outside the pilot (dropped).");
                 return JSValueMakeUndefined(ctx);
             }
+            // G6: submission constructs the entry list (firing
+            // formdata) before the bridge sends it.
+            if (!target.Bindings.FireFormDataSubmit(ctx, target.Node, out exception))
+                return JSValueMakeUndefined(ctx);
             target.Bindings.controls?.SubmitForm(target.Bindings.ControlKeyOf(target));
         }
         return JSValueMakeUndefined(ctx);
@@ -5030,6 +5034,7 @@ internal sealed partial class DomBindings
         }
         if (string.IsNullOrEmpty(ns)) target.Bindings.DocOf(target).SetAttribute(target.Node, qname, value);
         else target.Bindings.DocOf(target).SetAttributeNS(target.Node, ns, qname, value);
+        if (string.IsNullOrEmpty(ns)) target.Bindings.NoteAriaContentSet(target.Node, qname);
         return JSValueMakeUndefined(ctx);
     }
 
@@ -5138,6 +5143,7 @@ internal sealed partial class DomBindings
                 else replaced = target.Bindings.MakeAttr(new AttrState { Name = attr.Name, LocalName = attr.LocalName, Value = oldValue });
             }
             target.Bindings.DocOf(target).SetAttribute(target.Node, attr.Name, attr.Value);
+            target.Bindings.NoteAriaContentSet(target.Node, attr.Name);
         }
         attr.OwnerNode = target.Node;
         // S3: the incoming attribute becomes the canonical object

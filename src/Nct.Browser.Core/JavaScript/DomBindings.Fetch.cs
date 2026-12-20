@@ -2343,12 +2343,23 @@ internal sealed partial class DomBindings
 
     // ---- FormData ----
 
-    private static void FormDataAdd(FormDataState state, IntPtr ctx, IntPtr nameValue, IntPtr valueValue, IntPtr fileNameValue, bool replace)
+    private static void FormDataAdd(FormDataHolder holder, IntPtr ctx, IntPtr nameValue, IntPtr valueValue, IntPtr fileNameValue, bool replace, out IntPtr exception)
     {
+        exception = IntPtr.Zero;
+        var blob = BlobOf(ctx, valueValue);
+        // G6: the filename option is Blob-only (append/set with
+        // a string or other platform object plus a filename
+        // throws TypeError; the entry is not added).
+        if (blob is null && fileNameValue != IntPtr.Zero && !JSValueIsUndefined(ctx, fileNameValue))
+        {
+            exception = holder.Bindings.MakeNamedError("TypeError", "The filename option can only be used with a Blob value.");
+            return;
+        }
+        var state = holder.State;
         var name = ToManagedString(ctx, nameValue);
         if (replace) state.Entries.RemoveAll(e => e.Name == name);
         var entry = new FormDataEntry { Name = name };
-        if (BlobOf(ctx, valueValue) is { } blob)
+        if (blob is not null)
         {
             entry.Blob = blob;
             // An omitted filename defaults to the File's own name,
@@ -2364,7 +2375,7 @@ internal sealed partial class DomBindings
     {
         exception = IntPtr.Zero;
         if (FormDataHolderOf(thisObject) is { } holder && count >= 2)
-            FormDataAdd(holder.State, ctx, ReadArg(arguments, 0), ReadArg(arguments, 1), count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero, replace: false);
+            FormDataAdd(holder, ctx, ReadArg(arguments, 0), ReadArg(arguments, 1), count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero, replace: false, out exception);
         return JSValueMakeUndefined(ctx);
     }
 
@@ -2372,7 +2383,7 @@ internal sealed partial class DomBindings
     {
         exception = IntPtr.Zero;
         if (FormDataHolderOf(thisObject) is { } holder && count >= 2)
-            FormDataAdd(holder.State, ctx, ReadArg(arguments, 0), ReadArg(arguments, 1), count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero, replace: true);
+            FormDataAdd(holder, ctx, ReadArg(arguments, 0), ReadArg(arguments, 1), count >= 3 ? ReadArg(arguments, 2) : IntPtr.Zero, replace: true, out exception);
         return JSValueMakeUndefined(ctx);
     }
 

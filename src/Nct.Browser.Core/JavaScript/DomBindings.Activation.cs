@@ -317,6 +317,37 @@ internal partial class DomBindings
         return null;
     }
 
+    // control.form: the form= attribute's form when it resolves
+    // in the node's own document, else the nearest ancestor
+    // form, else null (G6: a fragment parse leaves the control
+    // outside the form, and the IDL reads null, not undefined).
+    // The submission/radio paths keep their ancestry-only
+    // FormOwner; this is the IDL's attribute-aware rule.
+    private BrowserDocument.Node? ControlFormOwner(BrowserDocument.Node node)
+    {
+        var ownerAttr = node.GetAttribute("form");
+        if (!string.IsNullOrEmpty(ownerAttr))
+        {
+            var document = DocOfNode(node);
+            foreach (var candidate in document.Descendants(document.DocumentNode))
+                if (candidate.Kind == BrowserNodeKind.Element && candidate.Name is { } tag
+                    && tag.Equals("form", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(candidate.GetAttribute("id"), ownerAttr, StringComparison.Ordinal))
+                    return candidate;
+            return null;
+        }
+        return FormOwner(node);
+    }
+
+    private static IntPtr GetControlForm(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        var owner = target.Bindings.ControlFormOwner(target.Node);
+        return owner is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(owner);
+    }
+
     private static bool IsDisabled(BrowserDocument.Node node) =>
         node.GetAttribute("disabled") is not null;
 

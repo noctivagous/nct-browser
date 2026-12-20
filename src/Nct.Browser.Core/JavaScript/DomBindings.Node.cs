@@ -893,6 +893,7 @@ internal sealed partial class DomBindings
             Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, name, value));
             if (exception == IntPtr.Zero && oldValue != value) target.Bindings.FireAttributeChanged(target.Node, name, oldValue, value);
             if (exception == IntPtr.Zero && name is not null) target.Bindings.NoteContentAttributeSet(target.Node, name, value);
+            if (exception == IntPtr.Zero && name is not null) target.Bindings.NoteAriaContentSet(target.Node, name);
             // WHATWG 4.8.11 attribute-change steps: setting src (non-null)
             // on a media element invokes the load algorithm.
             if (exception == IntPtr.Zero && value is not null &&
@@ -971,7 +972,7 @@ internal sealed partial class DomBindings
         else if (!present && force != false)
         {
             Guard(ctx, ref exception, () => target.Bindings.DocOf(target).SetAttribute(target.Node, name, ""));
-            if (exception == IntPtr.Zero) { target.Bindings.FireAttributeChanged(target.Node, name, null, ""); present = true; }
+            if (exception == IntPtr.Zero) { target.Bindings.FireAttributeChanged(target.Node, name, null, ""); if (name is not null) target.Bindings.NoteAriaContentSet(target.Node, name); present = true; }
         }
         return JSValueMakeBoolean(ctx, present);
     }

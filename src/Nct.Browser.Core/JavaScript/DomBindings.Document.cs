@@ -536,6 +536,8 @@ internal sealed partial class DomBindings
         ("importNode", callDetachedImportNode, 0),
         ("adoptNode", callDetachedAdoptNode, 0),
         ("getElementById", callDetachedGetElementById, 0),
+        ("querySelector", callDetachedQuerySelector, 1),
+        ("querySelectorAll", callDetachedQuerySelectorAll, 1),
         ("evaluate", CallDetachedEvaluate, 5),
         ("createExpression", CallDetachedCreateExpression, 2),
         ("createNSResolver", CallDetachedCreateNSResolver, 1),
@@ -761,6 +763,54 @@ internal sealed partial class DomBindings
             }
         });
         return found is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(found);
+    }
+
+    // G6: the DOMParser document grows querySelector /
+    // querySelectorAll over its live roots (the form-owner
+    // fragment test queries the parsed document). Each root
+    // tests itself and then its subtree with the same selector
+    // core the page path uses, in roots order.
+    private static IntPtr CallDetachedQuerySelector(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return JSValueMakeNull(ctx);
+        BrowserDocument.Node? found = null;
+        Guard(ctx, ref exception, () =>
+        {
+            var bindings = state.Bindings;
+            var document = bindings.document;
+            var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
+            var interaction = bindings.SelectorInteraction(document);
+            foreach (var root in state.Roots)
+            {
+                if (root.Kind == BrowserNodeKind.Element && selector.Matches(document, root, root, interaction)) { found = root; break; }
+                found = selector.QueryAll(document, root, interaction).FirstOrDefault();
+                if (found is not null) break;
+            }
+        });
+        return found is null ? JSValueMakeNull(ctx) : state.Bindings.WrapNode(found);
+    }
+
+    private static IntPtr CallDetachedQuerySelectorAll(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = DetachedStateOf(thisObject);
+        if (state is null || count < 1) return state is null ? JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _) : state.Bindings.MakeNodeList([]);
+        var found = new List<BrowserDocument.Node>();
+        Guard(ctx, ref exception, () =>
+        {
+            var bindings = state.Bindings;
+            var document = bindings.document;
+            var selector = ParseSelectorLogged(ToManagedString(ctx, ReadArg(arguments, 0)));
+            var interaction = bindings.SelectorInteraction(document);
+            foreach (var root in state.Roots)
+            {
+                if (root.Kind == BrowserNodeKind.Element && selector.Matches(document, root, root, interaction)) found.Add(root);
+                found.AddRange(selector.QueryAll(document, root, interaction));
+            }
+        });
+        return state.Bindings.MakeNodeList([.. found.Select(state.Bindings.WrapNode)]);
     }
 
     // ---- F4: document.body getter/setter + detached document mutation ----
@@ -1631,6 +1681,13 @@ internal sealed partial class DomBindings
             return JSValueMakeUndefined(ctx);
         }
         var state = new EventState { Type = "", Bindings = target.Bindings, Kind = kind };
+        // G6: a fresh CustomEvent reads detail null (the
+        // initCustomEvent default), not undefined.
+        if (kind == "CustomEvent")
+        {
+            state.Detail = JSValueMakeNull(ctx);
+            JSValueProtect(ctx, state.Detail);
+        }
         var obj = target.Bindings.NewEventObject(ctx, kind, state);
         JSValueProtect(ctx, obj);
         return obj;

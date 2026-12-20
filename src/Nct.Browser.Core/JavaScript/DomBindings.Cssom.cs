@@ -3000,8 +3000,11 @@ internal sealed partial class DomBindings
             state.Composed = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "composed"));
             if (kind == "CustomEvent")
             {
-                state.Detail = GetNamedProp(ctx, init, "detail");
-                if (state.Detail != IntPtr.Zero) JSValueProtect(ctx, state.Detail);
+                var given = GetNamedProp(ctx, init, "detail");
+                // G6: a missing or undefined detail defaults to
+                // null (the initCustomEvent default, same rule).
+                state.Detail = given == IntPtr.Zero || JSValueIsUndefined(ctx, given) ? JSValueMakeNull(ctx) : given;
+                JSValueProtect(ctx, state.Detail);
             }
             if (kind is "UIEvent" or "MouseEvent" or "PointerEvent" or "KeyboardEvent" or "FocusEvent" or "WheelEvent" or "InputEvent" or "CompositionEvent")
                 state.DetailNumber = InitNumber(ctx, init, "detail", 0);
@@ -3114,6 +3117,13 @@ internal sealed partial class DomBindings
         }
         if (kind == "MessageEvent" && state.MessagePortsValue == IntPtr.Zero)
             state.MessagePortsValue = MakeArray([]);
+        // G6: a constructed CustomEvent with no init detail (or no
+        // init dict at all) reads null, like the legacy default.
+        if (kind == "CustomEvent" && state.Detail == IntPtr.Zero)
+        {
+            state.Detail = JSValueMakeNull(ctx);
+            JSValueProtect(ctx, state.Detail);
+        }
         var obj = NewEventObject(ctx, kind, state);
         JSValueProtect(ctx, obj);
         return obj;

@@ -428,6 +428,16 @@ internal sealed partial class DomBindings
         return true;
     }
 
+    // Setting the content attribute clears the explicitly set
+    // reference too (G6: the aria files set IDL to [] and then
+    // setAttribute back to an id -- content wins; removal
+    // already cleared via the DetachAttr choke). Every
+    // content-SET path that takes an arbitrary name funnels
+    // through here; the IDL setters bypass it (they set the
+    // slot alongside the engine write).
+    internal void NoteAriaContentSet(BrowserDocument.Node node, string name) =>
+        ClearAriaExplicit(node, name);
+
     // Removing the content attribute clears the explicitly set
     // reference (the link2 removeAttribute case): the
     // content-removal paths call this alongside the engine

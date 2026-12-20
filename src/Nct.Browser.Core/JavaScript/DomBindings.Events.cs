@@ -392,15 +392,29 @@ internal sealed partial class DomBindings
     {
         exception = IntPtr.Zero;
         // G3: initCustomEvent(type, bubbles, cancelable, detail).
+        // G6: the type parameter is mandatory (a zero-argument
+        // call throws TypeError) and an absent detail defaults
+        // to null, not undefined (CustomEvent.html).
         if (EventStateOf(thisObject) is { } state)
         {
-            if (count >= 1) state.Type = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (count < 1)
+            {
+                if (state.Bindings is { } bindings)
+                    exception = bindings.MakeNamedError("TypeError", "Failed to execute 'initCustomEvent' on 'CustomEvent': 1 argument required, but only 0 present.");
+                return JSValueMakeUndefined(ctx);
+            }
+            state.Type = ToManagedString(ctx, ReadArg(arguments, 0));
             if (count >= 2) state.Bubbles = JSValueToBoolean(ctx, ReadArg(arguments, 1));
             if (count >= 3) state.Cancelable = JSValueToBoolean(ctx, ReadArg(arguments, 2));
             if (count >= 4)
             {
                 state.Detail = ReadArg(arguments, 3);
                 if (state.Detail != IntPtr.Zero) JSValueProtect(ctx, state.Detail);
+            }
+            else
+            {
+                state.Detail = JSValueMakeNull(ctx);
+                JSValueProtect(ctx, state.Detail);
             }
             state.Prevented = false;
         }

@@ -318,7 +318,63 @@ internal sealed partial class DomBindings
         }
         var state = form is null ? new FormDataState() : ConstructFormDataSet(form, submitter, out exception);
         if (exception != IntPtr.Zero) return JSValueMakeUndefined(ctx);
+        // G6: constructing from a form fires formdata at the
+        // form (the event's formData shares the entry list for
+        // the dispatch, then diverges onto its own snapshot).
+        if (form is not null && !FireFormDataEvent(ctx, form, state, out exception))
+            return JSValueMakeUndefined(ctx);
         return MakeFormDataObject(state);
+    }
+
+    // Reentrant-construction guard, keyed by form node id: the
+    // entry-list algorithm throws InvalidStateError when a
+    // formdata handler constructs from the same form again.
+    private readonly HashSet<string> formDataConstructing = new(StringComparer.Ordinal);
+
+    /// <summary>Fires formdata at the form with a wrapper over
+    /// the entry list; reentrant construction on the same form
+    /// throws InvalidStateError. Post-dispatch the event's
+    /// wrapper diverges onto a snapshot, so later appends to it
+    /// never leak into the constructed set.</summary>
+    private bool FireFormDataEvent(IntPtr ctx, BrowserDocument.Node form, FormDataState state, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var key = form.Id;
+        if (!formDataConstructing.Add(key))
+        {
+            exception = MakeNamedError("InvalidStateError", "FormData construction is already in progress for this form.");
+            return false;
+        }
+        try
+        {
+            var eventFormData = MakeFormDataObject(state);
+            var evState = new EventState { Type = "formdata", TargetNode = form, Bindings = this, Bubbles = false, Cancelable = false, Kind = "Event" };
+            var evObj = NewEventObject(ctx, "Event", evState);
+            JSValueProtect(ctx, evObj);
+            try
+            {
+                var jsName = JSStringCreateWithUTF8CString("formData");
+                JSObjectSetProperty(ctx, evObj, jsName, eventFormData, 0, out _);
+                JSStringRelease(jsName);
+                DispatchEventObject(evState, evObj, honorBubbles: true);
+            }
+            finally { JSValueUnprotect(ctx, evObj); }
+            if (FormDataHolderOf(eventFormData) is { } holder)
+                holder.State = new FormDataState { Entries = [.. state.Entries] };
+            return true;
+        }
+        finally { formDataConstructing.Remove(key); }
+    }
+
+    /// <summary>The formdata half of form.submit(): submission
+    /// constructs the entry list (firing the event) before the
+    /// bridge sends it.</summary>
+    internal bool FireFormDataSubmit(IntPtr ctx, BrowserDocument.Node form, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = ConstructFormDataSet(form, null, out exception);
+        if (exception != IntPtr.Zero) return false;
+        return FireFormDataEvent(ctx, form, state, out exception);
     }
 
     private FormDataState ConstructFormDataSet(BrowserDocument.Node form, BrowserDocument.Node? submitter, out IntPtr exception)

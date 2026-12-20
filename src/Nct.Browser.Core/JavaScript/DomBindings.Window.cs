@@ -2120,6 +2120,7 @@ internal sealed partial class DomBindings
             ("selectionEnd", GetSelectionEnd, SetSelectionEnd),
             ("selectionDirection", GetSelectionDirection, null),
             ("labels", GetLabels, null),
+            ("form", GetControlForm, null),
             ("src", GetSrc, SetSrc),
             ("max", GetGaugeMax, SetGaugeMax),
             ("min", GetGaugeMin, SetGaugeMin));
@@ -2130,24 +2131,29 @@ internal sealed partial class DomBindings
             ("selectionStart", GetSelectionStart, SetSelectionStart),
             ("selectionEnd", GetSelectionEnd, SetSelectionEnd),
             ("selectionDirection", GetSelectionDirection, null),
+            ("form", GetControlForm, null),
             ("labels", GetLabels, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLSelectElement"], ReceiverBrand.HtmlSelectElement,
             ("value", GetValue, SetValue),
             ("validity", GetValidity, null),
             ("validationMessage", GetValidationMessage, null),
             ("selectedIndex", GetSelectedIndex, SetSelectedIndex),
+            ("form", GetControlForm, null),
             ("labels", GetLabels, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLButtonElement"], ReceiverBrand.HtmlButtonElement,
             ("value", GetValue, SetValue),
             ("validity", GetValidity, null),
             ("validationMessage", GetValidationMessage, null),
+            ("form", GetControlForm, null),
             ("labels", GetLabels, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLFieldSetElement"], ReceiverBrand.HtmlFieldSetElement,
             ("validity", GetValidity, null),
+            ("form", GetControlForm, null),
             ("validationMessage", GetValidationMessage, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLOutputElement"], ReceiverBrand.HtmlOutputElement,
             ("value", GetValue, SetValue),
             ("validity", GetValidity, null),
+            ("form", GetControlForm, null),
             ("validationMessage", GetValidationMessage, null),
             ("labels", GetLabels, null));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLMeterElement"], ReceiverBrand.HtmlMeterElement,
