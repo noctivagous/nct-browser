@@ -269,7 +269,7 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         return condition();
     }
     Check(G4("(function(){ window.__g4 = {}; function t(name, src){ var s = document.createElement('script'); s.onload = function(){ window.__g4[name] = 'load:' + (window['__g4ran_' + name] ? 'ran' : 'norun'); }; s.onerror = function(){ window.__g4[name] = 'error:' + (window['__g4ran_' + name] ? 'ran' : 'norun'); }; s.src = src; document.head.appendChild(s); } t('csv', '/g4/blocked-csv.js'); t('audio', '/g4/blocked-audio.js'); t('video', '/g4/blocked-video.js'); t('image', '/g4/blocked-image.js'); t('empty', '/g4/blocked-empty.js'); t('html', '/g4/allowed-html.js'); t('plain', '/g4/allowed-plain.js'); t('js', '/g4/allowed-js.js'); return 'yes'; })()") == "yes"
-        && await WaitFor375(() => G4("Object.keys(window.__g4).length") == "8"),
+        && await WaitFor375(() => G4("'' + Object.keys(window.__g4).length") == "8"),
         "375: all eight MIME-probe scripts settle exactly one event each (block-mime-as-script lane origin)");
     Check(G4("window.__g4.csv") == "error:norun",
         "375: text/csv errors and never executes");
