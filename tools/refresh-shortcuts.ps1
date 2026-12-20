@@ -98,6 +98,39 @@ if ($info.Groups[1].Value -ne $browserCommit -or $info.Groups[2].Value -ne $engi
 }
 Write-Host "Debug verified: $($info.Value)"
 
+# LOCALE TRIM (cleanup T5, brief 2026-12-18): framework locale folders
+# add eyeball weight (~4 MB, ~110 folders) to every snapshot while
+# NCT's UI is English-only. Runs BEFORE the JSC guard so the guard
+# verifies the final recorded bytes. Only culture-named directories
+# whose entire contents are .mui files or a single *.resources.dll
+# satellite go; en + en-US stay; anything else matching the name
+# pattern is left alone and reported.
+function Invoke-LocaleTrim([string]$debugDir) {
+    $removed = 0
+    [long]$bytes = 0
+    foreach ($d in (Get-ChildItem -LiteralPath $debugDir -Directory)) {
+        if ($d.Name -eq 'en' -or $d.Name -eq 'en-US') { continue }
+        if ($d.Name -notmatch '^[a-z]{2,3}(-[A-Za-z0-9]+){0,2}$') { continue }
+        $files = @(Get-ChildItem -LiteralPath $d.FullName -File)
+        $subdirs = @(Get-ChildItem -LiteralPath $d.FullName -Directory)
+        $allMui = ($files.Count -gt 0) -and ($subdirs.Count -eq 0) -and `
+            ((@($files | Where-Object { $_.Extension -ne '.mui' })).Count -eq 0)
+        $singleSat = ($files.Count -eq 1) -and ($subdirs.Count -eq 0) -and `
+            ($files[0].Name -match '\.resources\.dll$')
+        if ($allMui -or $singleSat) {
+            $sz = ($files | Measure-Object Length -Sum).Sum
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force
+            $removed++
+            $bytes += $sz
+        } else {
+            Write-Host ("Locale trim left alone (unexpected contents): {0}" -f $d.FullName)
+        }
+    }
+    Write-Host ("Locale trim removed {0} folders ({1} bytes)." -f $removed, $bytes)
+}
+
+Invoke-LocaleTrim $debug
+
 $jscSize = Test-JscRealmExport (Join-Path $debug 'JavaScriptCore.dll')
 Write-Host "JavaScriptCore guard passed: '$JscRealmExport' present ($jscSize bytes)."
 
