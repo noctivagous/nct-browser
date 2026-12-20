@@ -5975,14 +5975,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         view.StartImageCollection(context, context.Uri, postScript: true);
         CollectSvgRoots(context);
         // Lifecycle events, in the order pages expect them: the document's
-        // DOMContentLoaded (which also reaches window listeners as its
-        // final bubble step in this subset), then the window's load.
-        // Handlers mutate the document through the bindings, so the
-        // version moves and the next paint relayouts as usual.
+        // DOMContentLoaded, which reaches window listeners as its
+        // final bubble step through the propagation path (G3: the
+        // separate window dispatch is retired -- the path delivers
+        // it, capture-first for capture listeners, bubble-last
+        // otherwise), then the window's load. Handlers mutate the
+        // document through the bindings, so the version moves and
+        // the next paint relayouts as usual.
         try
         {
             engine.DispatchEvent(context.Document!.DocumentNode, "DOMContentLoaded");
-            engine.DispatchWindowEvent("DOMContentLoaded");
             // DS4: the load-delay consultation, at this single
             // firing point only. A dynamic script inserted before
             // this moment -- during initial execution, or by a

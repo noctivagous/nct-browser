@@ -1608,6 +1608,32 @@ internal sealed partial class DomBindings
         return created is null ? JSValueMakeNull(ctx) : target.Bindings.WrapNode(created);
     }
 
+    private static IntPtr CallCreateEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // G3: legacy document.createEvent (DOM Level 3). The lane
+        // measures "Event"; the sibling legacy aliases map to
+        // their kinds. Anything else is NotSupportedError.
+        if (TargetOf(thisObject) is not { } target || count < 1) return JSValueMakeNull(ctx);
+        var kind = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant() switch
+        {
+            "event" or "events" or "htmlevents" => "Event",
+            "customevent" => "CustomEvent",
+            "uievent" or "uievents" => "UIEvent",
+            "mouseevent" or "mouseevents" => "MouseEvent",
+            _ => (string?)null,
+        };
+        if (kind is null)
+        {
+            exception = target.Bindings.MakeNamedError("NotSupportedError", "document.createEvent does not support '" + ToManagedString(ctx, ReadArg(arguments, 0)) + "'.");
+            return JSValueMakeUndefined(ctx);
+        }
+        var state = new EventState { Type = "", Bindings = target.Bindings, Kind = kind };
+        var obj = target.Bindings.NewEventObject(ctx, kind, state);
+        JSValueProtect(ctx, obj);
+        return obj;
+    }
+
     // ---- selectors, relatives, classList --------------------------------------
 
     private static bool InSvgSubtree(BrowserDocument.Node node)

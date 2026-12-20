@@ -1671,6 +1671,7 @@ internal sealed partial class DomBindings
         MakeInterface("PointerEvent", mouseEventPrototype, InterfaceKind.PointerEvent);
         MakeInterface("KeyboardEvent", uiEventPrototype, InterfaceKind.KeyboardEvent);
         MakeInterface("FocusEvent", uiEventPrototype, InterfaceKind.FocusEvent);
+        MakeInterface("ErrorEvent", eventPrototype, InterfaceKind.ErrorEvent);
         MakeInterface("WheelEvent", mouseEventPrototype, InterfaceKind.WheelEvent);
         MakeInterface("InputEvent", uiEventPrototype, InterfaceKind.InputEvent);
         MakeInterface("CompositionEvent", uiEventPrototype, InterfaceKind.CompositionEvent);
@@ -2740,6 +2741,7 @@ internal sealed partial class DomBindings
             ("createTextNode", CallCreateTextNode, 1),
             ("createComment", CallCreateComment, 1),
             ("createDocumentFragment", CallCreateDocumentFragment, 0),
+            ("createEvent", CallCreateEvent, 1),
             ("createAttribute", CallCreateAttribute, 1),
             ("createAttributeNS", CallCreateAttributeNS, 2),
             ("getElementsByTagName", CallGetElementsByTagName, 1),

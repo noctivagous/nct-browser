@@ -1866,6 +1866,7 @@ internal sealed partial class DomBindings
                 "MediaQueryListEvent" => state.Kind == "MediaQueryListEvent",
                 "StorageEvent" => state.Kind == "StorageEvent",
                 "MessageEvent" => state.Kind == "MessageEvent",
+                "ErrorEvent" => state.Kind == "ErrorEvent",
                 "IDBVersionChangeEvent" => state.Kind == "IDBVersionChangeEvent",
                 _ => false
             });

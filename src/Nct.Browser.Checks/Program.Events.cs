@@ -204,4 +204,41 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("130: skipped (no Lexbor/JSC)");
     }
+
+    // ---- 374. Event-model remainder (census round 4, tranche G3).
+    // v7 lanes: click post-click state, createEvent gap
+    // (cancelBubble/defaultPrevented/bubbles/detached-click),
+    // window.event during dispatch, post-dispatch cleanup,
+    // bubbled-to-window delivery, ErrorEvent. The ordering
+    // lane stays stale (registration order at target is the
+    // spec) and is not pinned here; mixin/DOM gaps are
+    // remainder. Origin noted per pin.
+    internal static async Task Section374()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var g3Fetch = new Dom8Fetcher();
+    using var g3View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), g3Fetch), g3Fetch, pageCapabilities: networkGrant);
+    await g3View.NavigateAsync(new Uri("https://dom8.test/events"));
+    await g3View.RunScriptsAsync();
+    string G3(string s) => g3View.Evaluate(s) as string ?? "";
+    bool G3B(string s) => G3(s) == "yes";
+    Check(G3B("(function(){ var e = document.createEvent('Event'); e.initEvent('foo', true, false); return e instanceof Event && e.type === 'foo' && e.bubbles === true && e.cancelable === false ? 'yes' : 'no'; })()"), "374: createEvent('Event') plus initEvent round-trips type/bubbles/cancelable (cancelBubble lane origin)");
+    Check(G3B("(function(){ var a = document.createEvent('Events'); var m = document.createEvent('MouseEvent'); var bad = ''; try { document.createEvent('Nope'); } catch (e) { bad = e.name; } return a instanceof Event && m instanceof MouseEvent && m instanceof Event && bad === 'NotSupportedError' ? 'yes' : 'no'; })()"), "374: createEvent legacy aliases map to kinds and unknown names throw NotSupportedError");
+    Check(G3B("(function(){ var e = document.createEvent('Event'); e.initEvent('x', true, true); var init = e.cancelBubble; e.stopPropagation(); var stopped = e.cancelBubble; e.cancelBubble = false; var kept = e.cancelBubble; e.cancelBubble = true; var set = e.cancelBubble; e.initEvent('y', false, false); var cleared = e.cancelBubble; return [init, stopped, kept, set, cleared].join(',') === 'false,true,true,true,false' ? 'yes' : 'no'; })()"), "374: cancelBubble tracks the stop flag, true-only writes, and initEvent clears (cancelBubble lane origin)");
+    Check(G3B("(function(){ var e = document.createEvent('Event'); e.initEvent('x', true, true); e.stopPropagation(); var t = document.createElement('div'); t.dispatchEvent(e); return e.cancelBubble === false ? 'yes' : 'no'; })()"), "374: dispatch unsets the stop flag at the end (whatwg/dom dispatch step 14, cancelBubble lane origin)");
+    Check(G3B("(function(){ var a = document.createEvent('Event'); a.initEvent('x', false, false); a.preventDefault(); var pd = a.defaultPrevented; a.returnValue = false; var rv = a.defaultPrevented; var b = document.createEvent('Event'); b.initEvent('y', false, true); b.returnValue = false; return [pd, rv, b.defaultPrevented, b.returnValue].join(',') === 'false,false,true,false' ? 'yes' : 'no'; })()"), "374: preventDefault and returnValue=false honor cancelability (defaultPrevented lane origin)");
+    Check(G3B("Event.NONE === 0 && Event.CAPTURING_PHASE === 1 && Event.AT_TARGET === 2 && Event.BUBBLING_PHASE === 3 ? 'yes' : 'no'"), "374: the Event phase constants read 0/1/2/3 (order-at-target lane origin)");
+    Check(G3B("(function(){ var el = document.createElement('div'); var o = []; el.addEventListener('click', function (e) { o.push('b:' + (e.eventPhase === Event.AT_TARGET)); }, false); el.addEventListener('click', function (e) { o.push('c:' + (e.eventPhase === Event.AT_TARGET)); }, true); el.dispatchEvent(new Event('click', { bubbles: true })); return o.join(',') === 'b:true,c:true' ? 'yes' : 'no'; })()"), "374: at-target listeners fire in registration order at phase AT_TARGET (spec; the lane file expects pre-2019 capture-first and stays remainder)");
+    Check(G3B("(function(){ var own = Object.prototype.hasOwnProperty.call(window, 'event'); var init = window.event; return own && init === undefined ? 'yes' : 'no'; })()"), "374: window owns event, initially undefined (event-global lane origin)");
+    Check(G3B("(function(){ var d = document.createElement('div'); var seen = 'none', inner = 'none'; d.addEventListener('x', function (e) { seen = (window.event === e) ? 'same' : 'other'; var n = document.createElement('i'); var e2 = new Event('y'); n.addEventListener('y', function (ev) { inner = (window.event === ev) ? 'inner' : 'outer'; }); n.dispatchEvent(e2); }); d.dispatchEvent(new Event('x')); return [seen, inner, String(window.event)].join(',') === 'same,inner,undefined' ? 'yes' : 'no'; })()"), "374: window.event tracks the dispatched event, nests, and restores to undefined");
+    Check(G3B("(function(){ var parent = document.createElement('div'); var root = parent.attachShadow({ mode: 'open' }); document.body.append(parent); var span = document.createElement('span'); root.append(span); var shadowNode = root.firstElementChild; var got = []; shadowNode.addEventListener('e', function () { got.push(String(window.event)); }); parent.addEventListener('e', function (e) { got.push(window.event === e ? 'host' : 'miss'); }); shadowNode.dispatchEvent(new Event('e', { composed: true, bubbles: true })); parent.remove(); return got.join(',') === 'undefined,host' ? 'yes' : 'no'; })()"), "374: window.event hides inside shadow trees and exposes at the host (event-global lane origin)");
+    Check(G3B("(function(){ var i = document.createElement('input'); i.type = 'checkbox'; document.body.append(i); var c = new MouseEvent('click'); var out = ''; i.onchange = function () { out = c.eventPhase + '|' + c.currentTarget + '|' + c.composedPath().length + '|' + (c.target === i) + '|' + (c.srcElement === i); }; i.dispatchEvent(c); i.remove(); return out === '0|null|0|true|true' ? 'yes' : 'no'; })()"), "374: post-click handlers read reset state -- phase NONE, no currentTarget, empty path, target kept (click lane origin)");
+    Check(G3B("(function(){ var order = []; function rec(e) { order.push(e.currentTarget === window ? 'w' + e.eventPhase : e.currentTarget.nodeName + e.eventPhase); } window.addEventListener('w', rec, true); window.addEventListener('w', rec, false); document.addEventListener('w', rec, true); document.addEventListener('w', rec, false); document.body.addEventListener('w', rec, true); document.body.addEventListener('w', rec, false); var d = document.createElement('div'); document.body.append(d); d.addEventListener('w', rec, true); d.addEventListener('w', rec, false); d.dispatchEvent(new Event('w', { bubbles: true })); window.removeEventListener('w', rec, true); window.removeEventListener('w', rec, false); document.removeEventListener('w', rec, true); document.removeEventListener('w', rec, false); document.body.removeEventListener('w', rec, true); document.body.removeEventListener('w', rec, false); d.remove(); return order.join(',') === 'w1,#document1,BODY1,DIV2,DIV2,BODY3,#document3,w3' ? 'yes' : 'no'; })()"), "374: bubbled node events traverse window capture-first and bubble-last (bubbles lane origin)");
+    Check(G3B("(function(){ var e = new ErrorEvent('error', { message: 'm', filename: 'f', lineno: 3, colno: 4 }); return e instanceof ErrorEvent && e instanceof Event && e.message === 'm' && e.filename === 'f' && e.lineno === 3 && e.colno === 4 ? 'yes' : 'no'; })()"), "374: the ErrorEvent constructor carries its payload (event-global lane origin)");
+    Check(G3B("(function(){ var seen = []; var a = document.getElementById('a'); a.addEventListener('err', function (e) { seen.push(window.event === e ? 'win' : 'miss'); }); a.dispatchEvent(new ErrorEvent('err')); return seen.join(',') === 'win' ? 'yes' : 'no'; })()"), "374: a dispatched ErrorEvent exposes itself as window.event in listeners");
+    g3View.Dispose();
+}
+else Console.WriteLine("374: skipped (no Lexbor/JSC)");
+    }
 }

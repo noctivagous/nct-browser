@@ -2929,6 +2929,7 @@ internal sealed partial class DomBindings
             InterfaceKind.PointerEvent => "(function PointerEvent(type, init) { return __nctConstructEvent(type, init, 'PointerEvent'); })",
             InterfaceKind.KeyboardEvent => "(function KeyboardEvent(type, init) { return __nctConstructEvent(type, init, 'KeyboardEvent'); })",
             InterfaceKind.FocusEvent => "(function FocusEvent(type, init) { return __nctConstructEvent(type, init, 'FocusEvent'); })",
+            InterfaceKind.ErrorEvent => "(function ErrorEvent(type, init) { return __nctConstructEvent(type, init, 'ErrorEvent'); })",
             InterfaceKind.WheelEvent => "(function WheelEvent(type, init) { return __nctConstructEvent(type, init, 'WheelEvent'); })",
             InterfaceKind.InputEvent => "(function InputEvent(type, init) { return __nctConstructEvent(type, init, 'InputEvent'); })",
             InterfaceKind.CompositionEvent => "(function CompositionEvent(type, init) { return __nctConstructEvent(type, init, 'CompositionEvent'); })",
@@ -2948,6 +2949,15 @@ internal sealed partial class DomBindings
             _ => $"(function {name}() {{ throw new TypeError('Illegal constructor'); }})",
         });
         interfaceNames[ctor] = name;
+        // G3: the Event phase constants (DOM: NONE 0,
+        // CAPTURING_PHASE 1, AT_TARGET 2, BUBBLING_PHASE 3).
+        if (kind == InterfaceKind.Event)
+        {
+            SetProp(ctor, "NONE", JSValueMakeNumber(context, 0));
+            SetProp(ctor, "CAPTURING_PHASE", JSValueMakeNumber(context, 1));
+            SetProp(ctor, "AT_TARGET", JSValueMakeNumber(context, 2));
+            SetProp(ctor, "BUBBLING_PHASE", JSValueMakeNumber(context, 3));
+        }
         SetProp(ctor, "prototype", proto);
         SetProp(proto, "constructor", ctor);
         SetGlobal(name, ctor);
@@ -3030,6 +3040,14 @@ internal sealed partial class DomBindings
             }
             if (kind == "FocusEvent")
                 state.RelatedTargetValue = InitObjectValue(ctx, init, "relatedTarget");
+            if (kind == "ErrorEvent")
+            {
+                state.ErrorMessage = InitString(ctx, init, "message", "");
+                state.ErrorFilename = InitString(ctx, init, "filename", "");
+                state.ErrorLineno = InitNumber(ctx, init, "lineno", 0);
+                state.ErrorColno = InitNumber(ctx, init, "colno", 0);
+                state.ErrorValue = InitObjectValue(ctx, init, "error");
+            }
             if (kind == "WheelEvent")
             {
                 state.DeltaX = InitNumber(ctx, init, "deltaX", 0);
@@ -3096,26 +3114,33 @@ internal sealed partial class DomBindings
         }
         if (kind == "MessageEvent" && state.MessagePortsValue == IntPtr.Zero)
             state.MessagePortsValue = MakeArray([]);
-        var cls = kind switch
-        {
-            "MessageEvent" => messageEventClass,
-            "UIEvent" => uiEventClass,
-            "MouseEvent" => mouseEventClass,
-            "PointerEvent" => pointerEventClass,
-            "KeyboardEvent" => keyboardEventClass,
-            "FocusEvent" => focusEventClass,
-            "WheelEvent" => wheelEventClass,
-            "InputEvent" => inputEventClass,
-            "CompositionEvent" => compositionEventClass,
-            "AnimationEvent" => animationEventClass,
-            "MediaQueryListEvent" => mediaQueryListEventClass,
-            "StorageEvent" => storageEventClass,
-            _ => eventClass,
-        };
-        var obj = JSObjectMake(ctx, cls, GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+        var obj = NewEventObject(ctx, kind, state);
         JSValueProtect(ctx, obj);
         return obj;
     }
+
+    /// <summary>Wraps an event state in its kind's host class
+    /// (G3: shared with document.createEvent).</summary>
+    private IntPtr NewEventObject(IntPtr ctx, string kind, EventState state)
+        => JSObjectMake(ctx, EventClassFor(kind), GCHandle.ToIntPtr(GCHandle.Alloc(state)));
+
+    private IntPtr EventClassFor(string kind) => kind switch
+    {
+        "MessageEvent" => messageEventClass,
+        "UIEvent" => uiEventClass,
+        "MouseEvent" => mouseEventClass,
+        "PointerEvent" => pointerEventClass,
+        "KeyboardEvent" => keyboardEventClass,
+        "FocusEvent" => focusEventClass,
+        "ErrorEvent" => errorEventClass,
+        "WheelEvent" => wheelEventClass,
+        "InputEvent" => inputEventClass,
+        "CompositionEvent" => compositionEventClass,
+        "AnimationEvent" => animationEventClass,
+        "MediaQueryListEvent" => mediaQueryListEventClass,
+        "StorageEvent" => storageEventClass,
+        _ => eventClass,
+    };
 
     private static double InitNumber(IntPtr ctx, IntPtr init, string name, double fallback)
     {

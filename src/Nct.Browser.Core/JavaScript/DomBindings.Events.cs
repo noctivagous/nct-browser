@@ -297,8 +297,15 @@ internal sealed partial class DomBindings
         ("composed", getEventComposed, null, 2),
         // F2: legacy returnValue (read false-when-canceled, write
         // false prevents) and the srcElement target alias.
-        ("returnValue", getEventReturnValue, setEventReturnValue, 2),
-        ("srcElement", getEventTarget, null, 2)
+        // G3: settable entries carry attributes 0, not the
+        // read-only 2 the getters use -- JSC never calls a
+        // class-table setter on a read-only static value (the
+        // returnValue write never fired until this fix).
+        ("returnValue", getEventReturnValue, setEventReturnValue, 0),
+        ("srcElement", getEventTarget, null, 2),
+        // G3: legacy cancelBubble (the stop-propagation flag,
+        // settable to true only).
+        ("cancelBubble", getEventCancelBubble, setEventCancelBubble, 0)
     ];
 
     private (string, CallAsFunctionCallback, uint)[] EventFunctions() =>
@@ -306,7 +313,14 @@ internal sealed partial class DomBindings
         ("preventDefault", callPreventDefault, 0),
         ("stopPropagation", callStopPropagation, 0),
         ("stopImmediatePropagation", callStopImmediatePropagation, 0),
-        ("composedPath", callComposedPath, 0)
+        ("composedPath", callComposedPath, 0),
+        // G3: legacy initializer (createEvent's companion).
+        ("initEvent", callInitEvent, 3),
+        // G3: the legacy per-kind initializers the boot
+        // polyfills still call (kevlar: initCustomEvent).
+        ("initCustomEvent", callInitCustomEvent, 4),
+        ("initUIEvent", callInitUIEvent, 5),
+        ("initMouseEvent", callInitMouseEvent, 15)
     ];
 
     private static IntPtr GetEventType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -353,7 +367,105 @@ internal sealed partial class DomBindings
     private static IntPtr CallPreventDefault(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (EventStateOf(thisObject) is { } state) state.Prevented = true;
+        // G3: no effect when the event is not cancelable.
+        if (EventStateOf(thisObject) is { } state && state.Cancelable) state.Prevented = true;
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetEventCancelBubble(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var state = EventStateOf(obj);
+        return JSValueMakeBoolean(ctx, state is not null && (state.Stopped || state.StoppedImmediate));
+    }
+
+    private static bool SetEventCancelBubble(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // G3: setting true sets the stop-propagation flag; false
+        // is ignored, including mid-propagation.
+        if (EventStateOf(obj) is { } state && JSValueToBoolean(ctx, value)) state.Stopped = true;
+        return true;
+    }
+
+    private static IntPtr CallInitCustomEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // G3: initCustomEvent(type, bubbles, cancelable, detail).
+        if (EventStateOf(thisObject) is { } state)
+        {
+            if (count >= 1) state.Type = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (count >= 2) state.Bubbles = JSValueToBoolean(ctx, ReadArg(arguments, 1));
+            if (count >= 3) state.Cancelable = JSValueToBoolean(ctx, ReadArg(arguments, 2));
+            if (count >= 4)
+            {
+                state.Detail = ReadArg(arguments, 3);
+                if (state.Detail != IntPtr.Zero) JSValueProtect(ctx, state.Detail);
+            }
+            state.Prevented = false;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallInitUIEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // G3: initUIEvent(type, bubbles, cancelable, view, detail).
+        if (EventStateOf(thisObject) is { } state)
+        {
+            if (count >= 1) state.Type = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (count >= 2) state.Bubbles = JSValueToBoolean(ctx, ReadArg(arguments, 1));
+            if (count >= 3) state.Cancelable = JSValueToBoolean(ctx, ReadArg(arguments, 2));
+            if (count >= 5) state.DetailNumber = JSValueToNumber(ctx, ReadArg(arguments, 4), out _);
+            state.Prevented = false;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallInitMouseEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // G3: initMouseEvent(type, bubbles, cancelable, view,
+        // detail, screenX, screenY, clientX, clientY, ctrlKey,
+        // altKey, shiftKey, metaKey, button, relatedTarget).
+        if (EventStateOf(thisObject) is { } state)
+        {
+            if (count >= 1) state.Type = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (count >= 2) state.Bubbles = JSValueToBoolean(ctx, ReadArg(arguments, 1));
+            if (count >= 3) state.Cancelable = JSValueToBoolean(ctx, ReadArg(arguments, 2));
+            if (count >= 5) state.DetailNumber = JSValueToNumber(ctx, ReadArg(arguments, 4), out _);
+            if (count >= 6) state.ScreenX = JSValueToNumber(ctx, ReadArg(arguments, 5), out _);
+            if (count >= 7) state.ScreenY = JSValueToNumber(ctx, ReadArg(arguments, 6), out _);
+            if (count >= 8) state.ClientX = JSValueToNumber(ctx, ReadArg(arguments, 7), out _);
+            if (count >= 9) state.ClientY = JSValueToNumber(ctx, ReadArg(arguments, 8), out _);
+            if (count >= 10) state.CtrlKey = JSValueToBoolean(ctx, ReadArg(arguments, 9));
+            if (count >= 11) state.AltKey = JSValueToBoolean(ctx, ReadArg(arguments, 10));
+            if (count >= 12) state.ShiftKey = JSValueToBoolean(ctx, ReadArg(arguments, 11));
+            if (count >= 13) state.MetaKey = JSValueToBoolean(ctx, ReadArg(arguments, 12));
+            if (count >= 14) state.Button = (int)JSValueToNumber(ctx, ReadArg(arguments, 13), out _);
+            if (count >= 15) state.RelatedTargetValue = ReadArg(arguments, 14);
+            state.Prevented = false;
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallInitEvent(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        // G3: legacy initializer (DOM Level 3): type, bubbles,
+        // cancelable, and the canceled flag is unset.
+        if (EventStateOf(thisObject) is { } state)
+        {
+            if (count >= 1) state.Type = ToManagedString(ctx, ReadArg(arguments, 0));
+            if (count >= 2) state.Bubbles = JSValueToBoolean(ctx, ReadArg(arguments, 1));
+            if (count >= 3) state.Cancelable = JSValueToBoolean(ctx, ReadArg(arguments, 2));
+            // G3: initialization clears the canceled AND stop
+            // flags (Chrome-measured: initEvent resets a
+            // cancelBubble=true write).
+            state.Prevented = false;
+            state.Stopped = false;
+            state.StoppedImmediate = false;
+        }
         return JSValueMakeUndefined(ctx);
     }
 
@@ -366,7 +478,9 @@ internal sealed partial class DomBindings
     private static bool SetEventReturnValue(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (EventStateOf(obj) is { } state && !JSValueToBoolean(ctx, value)) state.Prevented = true;
+        // G3: a false returnValue is preventDefault, so it honors
+        // cancelability the same way.
+        if (EventStateOf(obj) is { } state && state.Cancelable && !JSValueToBoolean(ctx, value)) state.Prevented = true;
         return true;
     }
 
@@ -476,7 +590,11 @@ internal sealed partial class DomBindings
             return state.Prevented;
         state.TargetNode ??= document.DocumentNode;
         state.CurrentNode = document.DocumentNode;
+        state.CurrentObject = IntPtr.Zero;
         state.Phase = 2;
+        // G3: window listeners see window.event (the document
+        // is never shadow-encapsulated).
+        PushWindowEvent(eventObject, document.DocumentNode);
         var callArgs = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
@@ -493,7 +611,7 @@ internal sealed partial class DomBindings
             // window listeners run, after them.
             RunEventHandler(WindowListenerKey, state.Type, global, callArgs, state);
         }
-        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentNode = null; }
+        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentNode = null; PopWindowEvent(); }
         return state.Prevented;
     }
 
@@ -509,7 +627,11 @@ internal sealed partial class DomBindings
             return state.Prevented;
         state.TargetObject = self;
         state.CurrentObject = self;
+        state.CurrentNode = null;
         state.Phase = 2;
+        // G3: standalone targets always expose window.event (no
+        // node means no shadow encapsulation).
+        PushWindowEvent(eventObject, null);
         var callArgs = Marshal.AllocHGlobal(IntPtr.Size);
         try
         {
@@ -522,7 +644,7 @@ internal sealed partial class DomBindings
                 if (state.StoppedImmediate) break;
             }
         }
-        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentObject = IntPtr.Zero; }
+        finally { Marshal.FreeHGlobal(callArgs); state.Phase = 0; state.CurrentObject = IntPtr.Zero; PopWindowEvent(); }
         return state.Prevented;
     }
 
@@ -606,8 +728,7 @@ internal sealed partial class DomBindings
     {
         var target = state.TargetNode;
         if (target is null) return state.Prevented;
-        var path = new List<BrowserDocument.Node>();
-        for (var node = target; node is not null; node = node.Parent) path.Add(node);
+        var path = BuildDispatchPath(target, state.Composed);
         // F2: activation target selection + legacy-pre-activation
         // run before any listener (whatwg/dom dispatch steps
         // 5-12). The event target is captured here: a nested
@@ -629,21 +750,41 @@ internal sealed partial class DomBindings
         try
         {
             Marshal.WriteIntPtr(args, eventObject);
-            // Capture: root down to the target's parent. Runs even
-            // for non-bubbling events, as in browsers; only the
-            // bubble phase honors the bubbles flag.
+            // Capture: window first, then root down to the
+            // target's parent. Runs even for non-bubbling
+            // events, as in browsers; only the bubble phase
+            // honors the bubbles flag.
             state.Phase = 1;
+            if (!state.Stopped) DeliverToWindow(state, args, capture: true);
             for (int i = path.Count - 1; i >= 1 && !state.Stopped; i--)
                 DeliverTo(path[i], state, args, capture: true);
             // Target: every listener in registration order,
             // capture and bubble alike.
             state.Phase = 2;
             if (!state.Stopped) DeliverTo(target, state, args, capture: null);
-            // Bubble: parent up to the root.
-            state.Phase = 3;
+            // Bubble: parent up to the root and back to the
+            // window, entered only when it runs (G3: a
+            // non-bubbling event never sits in phase 3,
+            // matching the post-click state pins).
             if (!state.Stopped && (!honorBubbles || state.Bubbles))
+            {
+                state.Phase = 3;
                 for (int i = 1; i < path.Count && !state.Stopped; i++)
                     DeliverTo(path[i], state, args, capture: false);
+                if (!state.Stopped) DeliverToWindow(state, args, capture: false);
+            }
+            // G3: post-invocation cleanup runs before activation
+            // behavior (whatwg/dom dispatch step 14, Chrome-measured):
+            // phase back to NONE, currentTarget cleared, and the
+            // stop flags unset, so the event reads post-dispatch
+            // state in post-click handlers. The composed path
+            // already gates on phase, and target/srcElement are
+            // retained.
+            state.Phase = 0;
+            state.CurrentNode = null;
+            state.CurrentObject = IntPtr.Zero;
+            state.Stopped = false;
+            state.StoppedImmediate = false;
             // F2: activation / legacy-canceled-activation run after
             // listeners (whatwg/dom dispatch step 12). The
             // captured original target feeds label forwarding: it
@@ -662,6 +803,64 @@ internal sealed partial class DomBindings
         return state.Prevented;
     }
 
+    // G3: window.event lifecycle. The global carries an own
+    // "event" property (installed undefined at setup). While a
+    // node's listeners run, it reads the event being delivered
+    // — or undefined when the current target sits inside a
+    // shadow tree (the disjoint rule the event-global lane
+    // measures). Outside delivery the resting value stands
+    // (undefined unless page script wrote it). Nesting stacks.
+    private readonly Stack<IntPtr> windowEventStack = new();
+
+    private bool IsShadowEncapsulated(BrowserDocument.Node? node)
+    {
+        for (var n = node; n is not null; n = n.Parent)
+            if (Classify(n).IsShadowRoot) return true;
+        return false;
+    }
+
+    private void PushWindowEvent(IntPtr eventObject, BrowserDocument.Node? currentTarget)
+    {
+        var global = JSContextGetGlobalObject(context);
+        var previous = GetNamedProp(context, global, "event");
+        if (previous != IntPtr.Zero) JSValueProtect(context, previous);
+        windowEventStack.Push(previous);
+        var visible = currentTarget is not null && IsShadowEncapsulated(currentTarget)
+            ? JSValueMakeUndefined(context)
+            : eventObject;
+        SetProp(context, global, "event", visible);
+    }
+
+    private void PopWindowEvent()
+    {
+        var global = JSContextGetGlobalObject(context);
+        var previous = windowEventStack.Count > 0 ? windowEventStack.Pop() : IntPtr.Zero;
+        SetProp(context, global, "event", previous != IntPtr.Zero ? previous : JSValueMakeUndefined(context));
+        if (previous != IntPtr.Zero) JSValueUnprotect(context, previous);
+    }
+
+    /// <summary>Builds the propagation path (whatwg/dom event
+    /// path): target up through parents, hopping each shadow
+    /// root to its host while the event is composed; a
+    /// non-composed event stops at its shadow root. G3: the
+    /// shadow-tree lanes (event dispatched inside/outside)
+    /// need the composed hop -- without it a composed
+    /// shadow dispatch never reaches the host.</summary>
+    private List<BrowserDocument.Node> BuildDispatchPath(BrowserDocument.Node target, bool composed)
+    {
+        var path = new List<BrowserDocument.Node>();
+        var node = target;
+        while (node is not null)
+        {
+            path.Add(node);
+            var parent = node.Parent;
+            if (parent is null && composed && Classify(node).IsShadowRoot)
+                parent = DocOfNode(node).HostOf(node);
+            node = parent;
+        }
+        return path;
+    }
+
     /// <summary>Invokes one node's listeners for the event.
     /// stopPropagation leaves the node's remaining listeners alone
     /// (it only stops later phases and nodes); stopImmediatePropagation
@@ -669,7 +868,56 @@ internal sealed partial class DomBindings
     /// they run, so a re-entrant dispatch cannot re-enter them.</summary>
     private void DeliverTo(BrowserDocument.Node node, EventState state, IntPtr args, bool? capture)
     {
+        // G3: node delivery clears the standalone slot (a prior
+        // window struct must not leak into currentTarget).
         state.CurrentNode = node;
+        state.CurrentObject = IntPtr.Zero;
+        // G3: window.event tracks the delivery node (hidden
+        // inside shadow trees), restored after. The args
+        // block carries the event object in its one slot.
+        PushWindowEvent(Marshal.ReadIntPtr(args), node);
+        try
+        {
+            DeliverToInner(node, state, args, capture);
+        }
+        finally { PopWindowEvent(); }
+    }
+
+    /// <summary>Delivers an event to the window bucket as one
+    /// propagation-path struct: window capture first, window
+    /// bubble last (G3: bubbled node events reach window
+    /// listeners, which the bubbles lane measures). The window
+    /// is never shadow-encapsulated, so window.event is always
+    /// exposed here; currentTarget reads as the global object.
+    /// IDL handlers run on the bubble struct only, matching
+    /// the node convention.</summary>
+    private void DeliverToWindow(EventState state, IntPtr args, bool capture)
+    {
+        var global = JSContextGetGlobalObject(context);
+        state.CurrentNode = null;
+        state.CurrentObject = global;
+        PushWindowEvent(Marshal.ReadIntPtr(args), null);
+        try
+        {
+            if (listeners.TryGetValue(WindowListenerKey, out var byType) && byType.TryGetValue(state.Type, out var list))
+            {
+                foreach (var entry in list.ToArray())
+                {
+                    if (entry.Capture != capture) continue;
+                    if (entry.Once) RemoveListener(WindowListenerKey, state.Type, entry.Function, entry.Capture);
+                    JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
+                    if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
+                    if (state.StoppedImmediate) break;
+                }
+            }
+            if (!capture && eventHandlers.ContainsKey(HandlerKey(WindowListenerKey, state.Type)))
+                RunEventHandler(WindowListenerKey, state.Type, global, args, state);
+        }
+        finally { PopWindowEvent(); }
+    }
+
+    private void DeliverToInner(BrowserDocument.Node node, EventState state, IntPtr args, bool? capture)
+    {
         // Listener keys are scope-namespaced (iframes block-out):
         // a child node's listeners live under its scope key, never
         // under the bare node id that may collide with a page node.
@@ -984,9 +1232,12 @@ internal sealed partial class DomBindings
         ("defaultPrevented", getEventDefaultPrevented, null, 2),
         ("composed", getEventComposed, null, 2),
         // F2: Event.prototype members shared down the UIEvent
-        // chain (returnValue; srcElement target alias).
-        ("returnValue", getEventReturnValue, setEventReturnValue, 2),
-        ("srcElement", getEventTarget, null, 2)
+        // chain (returnValue; srcElement target alias). G3 adds
+        // cancelBubble; settable entries carry attributes 0 (see
+        // EventValues).
+        ("returnValue", getEventReturnValue, setEventReturnValue, 0),
+        ("srcElement", getEventTarget, null, 2),
+        ("cancelBubble", getEventCancelBubble, setEventCancelBubble, 0)
     ];
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] MouseEventValues() =>
@@ -1039,6 +1290,23 @@ internal sealed partial class DomBindings
         .. UIEventValues(),
         ("relatedTarget", getRelatedTarget, null, 2)
     ];
+
+    // G3: ErrorEvent (the error-reporting payload).
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] ErrorEventValues() =>
+    [
+        .. EventValues(),
+        ("message", getErrorEventMessage, null, 2),
+        ("filename", getErrorEventFilename, null, 2),
+        ("lineno", getErrorEventLineno, null, 2),
+        ("colno", getErrorEventColno, null, 2),
+        ("error", getErrorEventError, null, 2)
+    ];
+
+    private static IntPtr GetErrorEventMessage(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.ErrorMessage ?? ""); }
+    private static IntPtr GetErrorEventFilename(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.ErrorFilename ?? ""); }
+    private static IntPtr GetErrorEventLineno(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ErrorLineno ?? 0); }
+    private static IntPtr GetErrorEventColno(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ErrorColno ?? 0); }
+    private static IntPtr GetErrorEventError(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; var value = EventStateOf(obj)?.ErrorValue ?? IntPtr.Zero; return value == IntPtr.Zero ? JSValueMakeNull(ctx) : value; }
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] WheelEventValues() =>
     [

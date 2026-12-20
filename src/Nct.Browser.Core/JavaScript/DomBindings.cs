@@ -357,6 +357,7 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr mediaQueryListEventClass;
     private IntPtr storageEventClass;
     private IntPtr messageEventClass;
+    private IntPtr errorEventClass;
     private IntPtr mediaQueryListClass;
     private IntPtr attrClass;
     private readonly List<MqlState> mediaQueryLists = [];
@@ -1040,6 +1041,18 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callPreventDefault = CallPreventDefault;
     private static readonly CallAsFunctionCallback callStopPropagation = CallStopPropagation;
     private static readonly CallAsFunctionCallback callStopImmediatePropagation = CallStopImmediatePropagation;
+    private static readonly GetPropertyCallback getEventCancelBubble = GetEventCancelBubble;
+    private static readonly SetPropertyCallback setEventCancelBubble = SetEventCancelBubble;
+    private static readonly CallAsFunctionCallback callInitEvent = CallInitEvent;
+    private static readonly CallAsFunctionCallback callCreateEvent = CallCreateEvent;
+    private static readonly CallAsFunctionCallback callInitCustomEvent = CallInitCustomEvent;
+    private static readonly CallAsFunctionCallback callInitUIEvent = CallInitUIEvent;
+    private static readonly CallAsFunctionCallback callInitMouseEvent = CallInitMouseEvent;
+    private static readonly GetPropertyCallback getErrorEventMessage = GetErrorEventMessage;
+    private static readonly GetPropertyCallback getErrorEventFilename = GetErrorEventFilename;
+    private static readonly GetPropertyCallback getErrorEventLineno = GetErrorEventLineno;
+    private static readonly GetPropertyCallback getErrorEventColno = GetErrorEventColno;
+    private static readonly GetPropertyCallback getErrorEventError = GetErrorEventError;
     private IntPtr elementClass;
     private IntPtr styleClass;
     private readonly Dictionary<string, IntPtr> styleWrappers = new(StringComparer.Ordinal);
@@ -1504,6 +1517,7 @@ internal sealed partial class DomBindings : IDisposable
         mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
         storageEventClass = CreateClass("NctStorageEvent", StorageEventValues(), EventFunctions());
         messageEventClass = CreateClass("NctMessageEvent", MessageEventValues(), EventFunctions());
+        errorEventClass = CreateClass("NctErrorEvent", ErrorEventValues(), EventFunctions());
         mediaQueryListClass = CreateClass("NctMediaQueryList", MediaQueryListValues(), MediaQueryListFunctions(), eventTargetClass);
         attrClass = CreateClass("Attr", AttrValues(), []);
         var documentObject = MakeWrapper(documentClass, document.DocumentNode);
@@ -1573,6 +1587,9 @@ internal sealed partial class DomBindings : IDisposable
         SetGlobal("__nctPostTask", MakeHostFunction("postHostTask"));
         SetGlobal("getSelection", MakeHostFunction("getSelection"));
         SetGlobal("getComputedStyle", MakeHostFunction("getComputedStyle"));
+        // G3: window.event starts as an own undefined property;
+        // delivery pushes/pops it (see DomBindings.Events).
+        SetGlobal("event", JSValueMakeUndefined(context));
         SetGlobal("__nctComputedGetPropertyValue", MakeHostFunction("computedGetPropertyValue"));
         SetGlobal("__nctStyleSetProperty", MakeHostFunction("styleSetPropertyCall"));
         SetGlobal("__nctStyleGetPropertyValue", MakeHostFunction("styleGetPropertyValueCall"));
@@ -4163,6 +4180,12 @@ internal sealed partial class DomBindings : IDisposable
         public string AnimationName = "";
         public double ElapsedTime;
         public string PseudoElement = "";
+        // ErrorEvent (G3): the error-reporting payload.
+        public string ErrorMessage = "";
+        public string ErrorFilename = "";
+        public double ErrorLineno;
+        public double ErrorColno;
+        public IntPtr ErrorValue;
         // StorageEvent (section 272): the mutation payload, read by
         // the storage event class's getters; the area is the
         // receiving document's own storage object (protected at
@@ -5676,7 +5699,7 @@ internal sealed partial class DomBindings : IDisposable
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, CssStyleSheet, StorageEvent, MediaVideo, MediaAudio, MediaSourceCtor, TrackEventCtor, MessageEvent }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, CssStyleSheet, StorageEvent, MediaVideo, MediaAudio, MediaSourceCtor, TrackEventCtor, MessageEvent, ErrorEvent }
 
 
 
