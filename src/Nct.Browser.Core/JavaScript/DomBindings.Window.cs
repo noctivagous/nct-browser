@@ -2274,7 +2274,10 @@ internal sealed partial class DomBindings
             ("scheme", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "scheme", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "scheme", value, out ex)));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLStyleElement"], ReceiverBrand.HtmlStyleElement,
             ("media", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "media", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "media", value, out ex)),
-            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)));
+            ("type", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "type", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "type", value, out ex)),
+            ("sheet", getStyleElementSheet, null),
+            ("onload", GetScriptOnload, SetScriptOnload),
+            ("onerror", GetScriptOnerror, SetScriptOnerror));
         DefineRegisteredAccessors(tagInterfacePrototypes["HTMLBodyElement"], ReceiverBrand.HtmlBodyElement,
             ("text", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "text", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "text", value, out ex)),
             ("link", (ctx, obj, name, out ex) => ReflectStringGet(ctx, obj, "link", out ex), (ctx, obj, name, value, out ex) => ReflectStringSet(ctx, obj, "link", value, out ex)),
@@ -2594,6 +2597,11 @@ internal sealed partial class DomBindings
         // DocumentOrShadowRoot mixin member, ED CSSOM-1 6.2.3.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
             ("adoptedStyleSheets", getAdoptedStyleSheets, setAdoptedStyleSheets));
+        // document.styleSheets (G2): the live document-order list
+        // of the document's <style> sheets (link sheets are not
+        // modelled yet -- see the G2 report's remainder).
+        DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,
+            ("styleSheets", getStyleSheets, null));
         // document.timeline (Web Animations): the document timeline
         // singleton, read off the bridge's animation clock.
         DefineRegisteredAccessors(documentPrototype, ReceiverBrand.Document,

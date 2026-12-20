@@ -4073,6 +4073,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             BrowserDebugLog.Log("style", $"@import cycle cut at {target}");
             return null;
         }
+        // data: imports decode locally (G2): no transport, no CORS
+        // protocol -- a data: URL is not a request. Undecodable or
+        // non-CSS payloads splice nothing, like a failed fetch.
+        if (string.Equals(target.Scheme, "data", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!TryDecodeDataStylesheet(target.OriginalString, out var dataCss))
+            {
+                BrowserDebugLog.Log("style", $"@import {target} failed: undecodable data: URL");
+                return null;
+            }
+            var dataSheet = await ParseSheetExpandingImportsAsync(context, dataCss, null, importingBase, import, chain, importedSegments, childKey, cancellationToken);
+            importedSegments.Add((dataCss, import));
+            return dataSheet;
+        }
         try
         {
             // Surface 4 (checklist A5): @import applies no CORS protocol
@@ -4096,6 +4110,30 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return null;
         }
         finally { chain.Remove(target.AbsoluteUri); }
+    }
+
+    // Decodes a data: stylesheet payload (G2): percent-decoded,
+    // or base64-decoded with a ;base64 marker. Accepts an empty
+    // or CSS-ish mediatype; anything else is not a stylesheet.
+    private static bool TryDecodeDataStylesheet(string url, out string css)
+    {
+        css = "";
+        int comma = url.IndexOf(',');
+        if (comma < 0 || !url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return false;
+        var meta = url[5..comma].Trim();
+        var data = url[(comma + 1)..];
+        bool base64 = meta.EndsWith(";base64", StringComparison.OrdinalIgnoreCase);
+        var mediatype = base64 ? meta[..^7].Trim() : meta;
+        if (mediatype.Length > 0 && !mediatype.Contains("css", StringComparison.OrdinalIgnoreCase)
+            && !mediatype.StartsWith("text/", StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            css = base64
+                ? System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(data))
+                : Uri.UnescapeDataString(data);
+            return true;
+        }
+        catch { return false; }
     }
 
     private async Task CollectAuthorStylesAsync(PageContext context, Uri? baseUri, CancellationToken cancellationToken, bool includeFonts = true)
@@ -4248,7 +4286,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
             {
-                var cssText = TextOf(element);
+                // A script override (G2) replaces the element's
+                // text for this collection pass.
+                var cssText = context.DocumentSheetOverrides.TryGetValue(element.Id, out var overridden) ? overridden : TextOf(element);
                 slots.Add(SlotFromResourceAsync(
                     GetSheetResourceAsync(context, SheetResourceKey(element.Id, null, baseUri, cssText), () => BuildStyleResourceAsync(cssText, element.Id)),
                     cssText, null));
@@ -4505,13 +4545,52 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         if (isStyle)
         {
-            var text = TextOf(node);
-            if (state is not null && state.AppliedKey == text && context.AuthorSheetOrigins.Contains(nodeId)) return;
-            // The inline sheet's base is the document base, matching
-            // the collection and frontier parses (section 119).
-            InsertDynamicSheet(context, document, node, CssStylesheetParser.Parse(text, context.Uri, null, node.Id), text);
-            GetOrCreateDynamicSheetState(context, nodeId).AppliedKey = text;
+            // The effective text is the script override (G2) when
+            // one is active, else the element's text.
+            var effective = context.DocumentSheetOverrides.TryGetValue(nodeId, out var overridden) ? overridden : TextOf(node);
+            if (state is not null && state.AppliedKey == effective && context.AuthorSheetOrigins.Contains(nodeId)) return;
+            if (state?.FetchingStyleText == effective) return;
+            var probe = CssStylesheetParser.Parse(effective, context.Uri, null, node.Id);
+            // The engine probe drops imports with an invalid
+            // layer() production (diagnosed, not recorded); the
+            // CSSOM keeps them (measured), and the element still
+            // settles -- so a CSSOM-kept import opens the cycle
+            // even when the engine probe is empty.
+            if (probe.Imports.Count == 0 && !DomBindings.CssomTextHasImport(effective))
+            {
+                // The inline sheet's base is the document base,
+                // matching the collection and frontier parses
+                // (section 119).
+                InsertDynamicSheet(context, document, node, probe, effective);
+                GetOrCreateDynamicSheetState(context, nodeId).AppliedKey = effective;
+                return;
+            }
+            // @import: open an expansion cycle (the link fetch's
+            // shape) -- the element settles load/error when its
+            // imports resolve.
+            state ??= GetOrCreateDynamicSheetState(context, nodeId);
+            state.FetchingStyleText = effective;
+            context.NoteDynamicStylesheetStarted();
+            context.JsEngine?.ResetStyleLoad(node, effective);
+            _ = RunStyleImportAsync();
             return;
+
+            async Task RunStyleImportAsync()
+            {
+                CssStylesheet? sheet = null;
+                string? error = null;
+                List<(string Text, CssImportRule? Context)>? segments = null;
+                try
+                {
+                    var importedSegments = new List<(string Text, CssImportRule? Context)>();
+                    sheet = await ParseSheetExpandingImportsAsync(context, effective, null, context.Uri, null,
+                        new HashSet<string>(StringComparer.Ordinal), importedSegments,
+                        SheetResourceKey(node.Id, null, context.Uri, effective), context.Token);
+                    segments = importedSegments;
+                }
+                catch (Exception ex) { error = ex.Message; }
+                QueueStyleCompletion(context, nodeId, effective, sheet, error, segments);
+            }
         }
         // A stylesheet link: the desired state is its href under
         // a stylesheet rel (the collection's own test).
@@ -4648,6 +4727,73 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.JsEngine?.NotifyLinkSettled(node, href, success: true);
     }
 
+    /// <summary>Delivers a dynamic style element's import
+    /// expansion onto the page's task queue (G2: the link
+    /// completion's rule -- never on the transport's
+    /// continuation thread; a disposed page never receives it).</summary>
+    private void QueueStyleCompletion(PageContext context, string nodeId, string text, CssStylesheet? sheet, string? error, List<(string Text, CssImportRule? Context)>? segments = null)
+    {
+        if (context.IsDisposed || context.JsEngine is null) { context.NoteDynamicStylesheetSettled(); return; }
+        try
+        {
+            context.JsEngine.QueueTask(() =>
+            {
+                if (context.IsDisposed) { context.NoteDynamicStylesheetSettled(); return; }
+                ApplyStyleSheet(context, nodeId, text, sheet, error, segments);
+            });
+        }
+        catch (ObjectDisposedException) { context.NoteDynamicStylesheetSettled(); }
+    }
+
+    private void ApplyStyleSheet(PageContext context, string nodeId, string text, CssStylesheet? sheet, string? error, List<(string Text, CssImportRule? Context)>? segments)
+    {
+        context.NoteDynamicStylesheetSettled();
+        if (context.IsDisposed || context.Token.IsCancellationRequested) return;
+        if (!context.DynamicSheets.TryGetValue(nodeId, out var state)) return;
+        if (state.FetchingStyleText != text) return;
+        state.FetchingStyleText = null;
+        var document = context.Document;
+        var node = document?.GetById(nodeId);
+        // Completion revalidation, Chrome-measured (the link
+        // shape): the element must still be in the document and
+        // its effective text still the expanded one -- a removal
+        // or edit mid-flight lands inert (no apply, no event).
+        if (node is null || document is null || !IsInMainDocument(document, node)) return;
+        var current = context.DocumentSheetOverrides.TryGetValue(nodeId, out var overridden) ? overridden : TextOf(node);
+        if (!string.Equals(current, text, StringComparison.Ordinal)) return;
+        var ok = error is null && sheet is not null;
+        InsertDynamicSheet(context, document, node,
+            ok ? sheet! : CssStylesheetParser.Parse(text, context.Uri, null, nodeId), text, ok ? segments : null);
+        state.AppliedKey = text;
+        context.JsEngine?.NotifyStyleSettled(node, text, ok);
+    }
+
+    /// <summary>Applies a script-mutated document sheet's override
+    /// (G2): stores the serialized text and swaps it into the
+    /// cascade inputs synchronously; the computed snapshot
+    /// observes the mutation after the next style pass (checks
+    /// relayout between the mutation and the read, as in 275).
+    /// A null text clears the override and reconciles the
+    /// element's live text. Runs on the script thread under
+    /// the engine gate, like the adopted-sheet sync it
+    /// mirrors.</summary>
+    internal void SetDocumentSheetOverride(PageContext context, string nodeId, string? cssText)
+    {
+        if (context.IsDisposed) return;
+        if (cssText is null)
+        {
+            context.DocumentSheetOverrides.Remove(nodeId);
+            ReconcileStylesheetElement(context, nodeId);
+            return;
+        }
+        context.DocumentSheetOverrides[nodeId] = cssText;
+        var document = context.Document;
+        var node = document?.GetById(nodeId);
+        if (document is null || node is null || !IsInMainDocument(document, node)) return;
+        InsertDynamicSheet(context, document, node, CssStylesheetParser.Parse(cssText, context.Uri, null, "override/" + nodeId), cssText);
+        GetOrCreateDynamicSheetState(context, nodeId).AppliedKey = cssText;
+    }
+
     /// <summary>Places a dynamically obtained sheet in the
     /// cascade: at the element's existing slot when it already
     /// has one (an href or text change never moves it -- its
@@ -4681,6 +4827,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// retract exactly as dynamic ones do).</summary>
     private void RetractDynamicSheet(PageContext context, string nodeId)
     {
+        // A retraction ends the element's script-override and any
+        // import cycle: a reinserted element starts from its text.
+        context.DocumentSheetOverrides.Remove(nodeId);
+        if (context.DynamicSheets.TryGetValue(nodeId, out var dynamicState)) dynamicState.FetchingStyleText = null;
         var at = context.AuthorSheetOrigins.IndexOf(nodeId);
         if (at < 0) return;
         context.AuthorSheets.RemoveAt(at);
@@ -6993,6 +7143,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         /// cascade position and the settle for sheets the pass
         /// never collected.</summary>
         public void ReconcileStylesheetElement(string nodeId) => view.ReconcileStylesheetElement(context, nodeId);
+
+        /// <summary>Pushes a script-mutated document sheet's
+        /// serialized text (G2): the view stores it as the
+        /// element's override and applies it to the cascade
+        /// synchronously; a null text clears the override.</summary>
+        public void SetDocumentSheetOverride(string nodeId, string? cssText) => view.SetDocumentSheetOverride(context, nodeId, cssText);
 
         /// <summary>The page's adopted stylesheets changed (Stage 3
         /// CSSOM lane, queue 8.2): forward to the view's adopted

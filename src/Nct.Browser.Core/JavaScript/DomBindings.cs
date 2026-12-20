@@ -5310,11 +5310,23 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr cssKeyframesRuleClass;
     private IntPtr cssKeyframeRuleClass;
     private IntPtr cssNamespaceRuleClass;
+    private IntPtr cssImportRuleClass;
+    private IntPtr cssContainerRuleClass;
+    private IntPtr cssLayerBlockRuleClass;
+    private IntPtr cssLayerStatementRuleClass;
+    private IntPtr cssScopeRuleClass;
+    private IntPtr cssCounterStyleRuleClass;
+    private IntPtr cssFontFeatureValuesRuleClass;
+    private IntPtr cssFontFeatureValuesMapClass;
+    private IntPtr cssRuleStyleClass;
     private IntPtr cssRuleListClass;
+    private IntPtr cssRuleListPrototype;
+    private IntPtr cssChildRuleListClass;
     private IntPtr cssMediaListClass;
+    private IntPtr styleSheetListClass;
     private IntPtr cssRulePrototype;
 
-    private enum CssomRuleKind { Style, Media, Supports, FontFace, Page, Keyframes, Keyframe, Namespace }
+    private enum CssomRuleKind { Style, Media, Supports, FontFace, Page, Keyframes, Keyframe, Namespace, Import, Container, LayerBlock, LayerStatement, Scope, CounterStyle, FontFeatureValues }
 
     private sealed class CssomRule
     {
@@ -5323,6 +5335,23 @@ internal sealed partial class DomBindings : IDisposable
         public List<CssDeclaration> Declarations = [];
         public List<CssomRule> Children = [];
         public CssomRule? Parent;
+        // @import payload (Import kind only): the raw href, the layer
+        // (null = no layer production, "" = bare anonymous layer),
+        // the supports() condition text (null = absent) and the
+        // media query list text ("" = absent).
+        public string ImportHref = "";
+        public string? ImportLayer;
+        public string? ImportSupports;
+        public string ImportMedia = "";
+        // @container payload (Container kind only).
+        public string ContainerName = "";
+        // @font-feature-values payload: the family name and the six
+        // value maps (map kind -> entries in written order).
+        public string FontFamily = "";
+        public Dictionary<string, List<(string Name, List<int> Values)>> FontMaps = new(StringComparer.OrdinalIgnoreCase);
+        // The nested sheet an @import pulls in (its media list is
+        // the rule's media); null until resolved.
+        public CssomSheetState? ImportSheet;
     }
 
     private sealed class CssomSheetState(DomBindings bindings)
@@ -5335,6 +5364,20 @@ internal sealed partial class DomBindings : IDisposable
         // creation; the flag exists so the 8.2 adoption checks read
         // a real state rather than assuming it).
         public bool Constructed = true;
+        // Document sheets (G2: parser and dynamic <style>) are not
+        // constructed: they keep @import rules (the constructed
+        // replace path strips them per ED 6.1.2) and their
+        // ownerNode/parentStyleSheet answer the document linkage.
+        public BrowserDocument.Node? OwnerNode;
+        public CssomSheetState? ParentSheet;
+        // The element text this state was parsed from (document
+        // sheets only); a text change reparses on next access.
+        public string? ParsedText;
+        // A script mutation (insertRule/deleteRule/selectorText)
+        // pushes the serialized sheet to the host as an override;
+        // the text edit that follows a script mutation wins, so a
+        // text-change reparse clears the override via the bridge.
+        public bool HasOverride;
         public string? BaseUrl;
         public List<CssomRule> Rules = [];
         public bool DisallowModification;
@@ -5342,12 +5385,19 @@ internal sealed partial class DomBindings : IDisposable
         public IntPtr CssRulesWrapper = IntPtr.Zero;
         public IntPtr MediaWrapper = IntPtr.Zero;
         public readonly Dictionary<CssomRule, IntPtr> RuleWrappers = new(ReferenceEqualityComparer.Instance);
+        public readonly Dictionary<CssomRule, IntPtr> ChildListWrappers = new(ReferenceEqualityComparer.Instance);
+        public readonly Dictionary<(CssomRule, string), IntPtr> FontMapWrappers = new();
+        public readonly Dictionary<CssomRule, IntPtr> RuleStyleWrappers = new(ReferenceEqualityComparer.Instance);
     }
 
     private sealed class CssomSheetHolder(CssomSheetState state) { public CssomSheetState State = state; }
     private sealed class CssomRuleHolder(CssomSheetState sheet, CssomRule rule) { public CssomSheetState Sheet = sheet; public CssomRule Rule = rule; }
     private sealed class CssomRuleListHolder(CssomSheetState sheet) { public CssomSheetState Sheet = sheet; }
+    private sealed class CssomChildListHolder(CssomSheetState sheet, CssomRule parent) { public CssomSheetState Sheet = sheet; public CssomRule Parent = parent; }
+    private sealed class CssomFontMapHolder(CssomSheetState sheet, CssomRule rule, string map) { public CssomSheetState Sheet = sheet; public CssomRule Rule = rule; public string Map = map; }
+    private sealed class CssomRuleDeclarationHolder(CssomSheetState sheet, CssomRule rule) { public CssomSheetState Sheet = sheet; public CssomRule Rule = rule; }
     private sealed class CssomMediaListHolder(CssomSheetState sheet) { public CssomSheetState Sheet = sheet; }
+    private sealed class CssomSheetListHolder(DomBindings bindings, BrowserDocument doc) { public DomBindings Bindings = bindings; public BrowserDocument Doc = doc; }
 
 
 
@@ -5371,6 +5421,9 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback getRuleParent = GetRuleParent;
     private static readonly GetPropertyCallback getRuleSheet = GetRuleSheet;
     private static readonly GetPropertyCallback getRuleType = GetRuleType;
+    private static readonly HasPropertyCallback hasCssChildListProperty = CssChildListHasProperty;
+    private static readonly GetPropertyCallback getCssChildListProperty = CssChildListGetProperty;
+    private static readonly CallAsFunctionCallback callCssChildListItem = CallCssChildListItem;
     private static readonly HasPropertyCallback hasCssRuleListProperty = CssRuleListHasProperty;
     private static readonly GetPropertyCallback getCssRuleListProperty = CssRuleListGetProperty;
     private static readonly CallAsFunctionCallback callCssRuleListItem = CallCssRuleListItem;
@@ -5378,6 +5431,65 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback getCssMediaListProperty = CssMediaListGetProperty;
     private static readonly SetPropertyCallback setCssMediaListProperty = CssMediaListSetProperty;
     private static readonly CallAsFunctionCallback callCssMediaListItem = CallCssMediaListItem;
+    private static readonly GetPropertyCallback getRuleChildren = GetRuleChildrenCssRules;
+    private static readonly CallAsFunctionCallback callCssInsertRule = CallCssInsertRule;
+    private static readonly CallAsFunctionCallback callCssDeleteRule = CallCssDeleteRule;
+    private static readonly CallAsFunctionCallback callGroupingInsertRule = CallGroupingInsertRule;
+    private static readonly CallAsFunctionCallback callGroupingDeleteRule = CallGroupingDeleteRule;
+    private static readonly CallAsFunctionCallback callKeyframesAppendRule = CallKeyframesAppendRule;
+    private static readonly CallAsFunctionCallback callKeyframesFindRule = CallKeyframesFindRule;
+    private static readonly CallAsFunctionCallback callKeyframesDeleteRule = CallKeyframesDeleteRule;
+    private static readonly GetPropertyCallback getStyleRuleSelector = GetStyleRuleSelector;
+    private static readonly SetPropertyCallback setStyleRuleSelector = SetStyleRuleSelector;
+    private static readonly GetPropertyCallback getKeyframeKey = GetKeyframeKey;
+    private static readonly SetPropertyCallback setKeyframeKey = SetKeyframeKey;
+    private static readonly GetPropertyCallback getKeyframesName = GetKeyframesName;
+    private static readonly SetPropertyCallback setKeyframesName = SetKeyframesName;
+    private static readonly HasPropertyCallback hasKeyframesRuleProperty = KeyframesRuleHasProperty;
+    private static readonly GetPropertyCallback getKeyframesRuleProperty = KeyframesRuleGetProperty;
+    private static readonly GetPropertyCallback getImportHref = GetImportHref;
+    private static readonly GetPropertyCallback getImportLayerName = GetImportLayerName;
+    private static readonly GetPropertyCallback getImportMedia = GetImportMedia;
+    private static readonly GetPropertyCallback getImportSheet = GetImportSheet;
+    private static readonly GetPropertyCallback getContainerName = GetContainerName;
+    private static readonly GetPropertyCallback getContainerQuery = GetContainerQuery;
+    private static readonly GetPropertyCallback getContainerCondition = GetContainerCondition;
+    private static readonly GetPropertyCallback getConditionCondition = GetConditionCondition;
+    private static readonly GetPropertyCallback getNamespacePrefix = GetNamespacePrefix;
+    private static readonly GetPropertyCallback getNamespaceUri = GetNamespaceUri;
+    private static readonly GetPropertyCallback getFontFamily = GetFontFamily;
+    private static readonly SetPropertyCallback setFontFamily = SetFontFamily;
+    private static readonly GetPropertyCallback getFontMapAnnotation = GetFontMapByKind;
+    private static readonly GetPropertyCallback getFontMapStyleset = GetFontMapByKind;
+    private static readonly GetPropertyCallback getFontMapStylistic = GetFontMapByKind;
+    private static readonly GetPropertyCallback getFontMapSwash = GetFontMapByKind;
+    private static readonly GetPropertyCallback getFontMapOrnaments = GetFontMapByKind;
+    private static readonly GetPropertyCallback getFontMapCharacterVariant = GetFontMapByKind;
+    private static readonly GetPropertyCallback getFontMapSize = GetFontMapSize;
+    private static readonly CallAsFunctionCallback callFontMapGet = CallFontMapGet;
+    private static readonly CallAsFunctionCallback callFontMapSet = CallFontMapSet;
+    private static readonly CallAsFunctionCallback callFontMapDelete = CallFontMapDelete;
+    private static readonly CallAsFunctionCallback callFontMapHas = CallFontMapHas;
+    private static readonly CallAsFunctionCallback callFontMapClear = CallFontMapClear;
+    private static readonly GetPropertyCallback getRuleStyle = GetRuleStyle;
+    private static readonly SetPropertyCallback setRuleStyleForward = SetRuleStyleForward;
+    private static readonly GetPropertyCallback getRuleStyleText = GetRuleStyleText;
+    private static readonly SetPropertyCallback setRuleStyleText = SetRuleStyleText;
+    private static readonly GetPropertyCallback getRuleStyleLength = GetRuleStyleLength;
+    private static readonly GetPropertyCallback getRuleStyleParent = GetRuleStyleParent;
+    private static readonly HasPropertyCallback hasRuleStyleProperty = RuleStyleHasProperty;
+    private static readonly GetPropertyCallback getRuleStyleProperty = RuleStyleGetProperty;
+    private static readonly SetPropertyCallback setRuleStyleProperty = RuleStyleSetProperty;
+    private static readonly CallAsFunctionCallback callRuleStyleSetProperty = CallRuleStyleSetProperty;
+    private static readonly CallAsFunctionCallback callRuleStyleGetPropertyValue = CallRuleStyleGetPropertyValue;
+    private static readonly CallAsFunctionCallback callRuleStyleGetPropertyPriority = CallRuleStyleGetPropertyPriority;
+    private static readonly CallAsFunctionCallback callRuleStyleRemoveProperty = CallRuleStyleRemoveProperty;
+    private static readonly CallAsFunctionCallback callRuleStyleItem = CallRuleStyleItem;
+    private static readonly GetPropertyCallback getStyleSheets = GetStyleSheets;
+    private static readonly GetPropertyCallback getStyleElementSheet = GetStyleElementSheet;
+    private static readonly HasPropertyCallback hasCssSheetListProperty = CssSheetListHasProperty;
+    private static readonly GetPropertyCallback getCssSheetListProperty = CssSheetListGetProperty;
+    private static readonly CallAsFunctionCallback callCssSheetListItem = CallCssSheetListItem;
 
 
 

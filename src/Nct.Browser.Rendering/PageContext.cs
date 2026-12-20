@@ -179,6 +179,14 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// way they read author sheet texts).</summary>
     internal sealed record AdoptedSheet(CssStylesheet Sheet, string[] MediaQueries, bool Disabled, string Text);
 
+    /// <summary>Script-mutated document sheets (G2): element id to
+    /// the serialized override text a CSSOM mutation pushed. The
+    /// collection and the dynamic path read the override in place
+    /// of the element's text; a text edit clears it (the new text
+    /// supersedes script edits), as does the element's retraction.
+    /// Main-document style elements only.</summary>
+    internal Dictionary<string, string> DocumentSheetOverrides { get; } = new(StringComparer.Ordinal);
+
     /// <summary>The document's adopted stylesheets, in adoption
     /// order: they join the cascade after AuthorSheets (ED CSSOM-1
     /// 6.2), refreshed from the bindings on every adoption change.</summary>
@@ -199,6 +207,10 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     {
         public string? FetchingHref;
         public string? AppliedKey;
+        // A <style> import-expansion cycle in flight (G2): the
+        // effective text being expanded; guards a second cycle
+        // while the first resolves.
+        public string? FetchingStyleText;
     }
 
     internal Dictionary<string, DynamicSheetState> DynamicSheets { get; } = new(StringComparer.Ordinal);

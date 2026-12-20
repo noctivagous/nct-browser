@@ -50,11 +50,38 @@ internal sealed partial class DomBindings
     // parser) and @import rules never survive (the ED strips them from the
     // installed list). Unknown, @charset and @layer rules are dropped --
     // layers are later-lane surface (queue 8.x cascade work).
-    private static List<CssomRule> ParseCssomRules(string text, CssomRule? parent, bool keyframes)
+    private static List<CssomRule> ParseCssomRules(string text, CssomRule? parent, bool keyframes, bool keepImports) =>
+        ParseCssomRulesCore(text, parent, keyframes, keepImports, out _);
+
+    // The host's settle-cycle decision (G2): whether the CSSOM
+    // parse of a style text keeps at least one @import. The
+    // engine probe drops invalid-layer imports that the CSSOM
+    // keeps, and the element still settles for those.
+    internal static bool CssomTextHasImport(string text)
+    {
+        foreach (var rule in ParseCssomRules(text, null, keyframes: false, keepImports: true))
+            if (CssomRuleHasImport(rule)) return true;
+        return false;
+    }
+
+    private static bool CssomRuleHasImport(CssomRule rule)
+    {
+        if (rule.Kind == CssomRuleKind.Import) return true;
+        foreach (var child in rule.Children)
+            if (CssomRuleHasImport(child)) return true;
+        return false;
+    }
+
+    private static List<CssomRule> ParseCssomRulesCore(string text, CssomRule? parent, bool keyframes, bool keepImports, out int end)
     {
         var rules = new List<CssomRule>();
         var clean = CssomStripComments(text);
         int i = 0;
+        // The stop index trails the last completed rule (on the
+        // comment-stripped text): an insertRule/appendRule
+        // candidate with trailing garbage fails clean, while a
+        // statement closed by EOF still completes.
+        end = 0;
         while (true)
         {
             CssomSkipWs(clean, ref i);
@@ -62,12 +89,22 @@ internal sealed partial class DomBindings
             if (clean[i] == '@')
             {
                 int start = i;
-                if (!CssomFindRuleEnd(clean, ref i, stopAtSemi: true, out bool isBrace)) break;
+                if (!CssomFindRuleEnd(clean, ref i, stopAtSemi: true, out bool isBrace))
+                {
+                    // EOF without a terminator or block: a
+                    // statement head still completes (the missing
+                    // ';' leniency insertRule relies on).
+                    var tail = clean[start..].Trim();
+                    if (tail.Length > 0) HandleCssomStatement(tail, rules, keepImports);
+                    end = clean.Length;
+                    break;
+                }
                 var head = clean[start..i].Trim();
                 if (!isBrace)
                 {
                     i++;
-                    HandleCssomStatement(head, rules);
+                    HandleCssomStatement(head, rules, keepImports);
+                    end = i;
                     continue;
                 }
                 int kwEnd = start + 1;
@@ -75,7 +112,8 @@ internal sealed partial class DomBindings
                 var keyword = clean[(start + 1)..kwEnd].ToLowerInvariant();
                 var prelude = clean[kwEnd..i].Trim();
                 var inner = CssomConsumeBlock(clean, ref i);
-                HandleCssomBlock(keyword, prelude, inner, rules, parent);
+                HandleCssomBlock(keyword, prelude, inner, rules, parent, keepImports);
+                end = i;
                 continue;
             }
             int qstart = i;
@@ -86,15 +124,151 @@ internal sealed partial class DomBindings
             {
                 if (!IsCssomKeyframeSelector(qprelude)) continue;
                 rules.Add(new CssomRule { Kind = CssomRuleKind.Keyframe, Prelude = qprelude, Declarations = [.. CssStylesheet.ParseDeclarations(qinner)], Parent = parent });
+                end = i;
                 continue;
             }
             if (!IsCssomStylePrelude(qprelude)) continue;
             rules.Add(new CssomRule { Kind = CssomRuleKind.Style, Prelude = qprelude, Declarations = [.. CssStylesheet.ParseDeclarations(qinner)], Parent = parent });
+            end = i;
         }
         return rules;
     }
 
-    private static void HandleCssomStatement(string head, List<CssomRule> rules)
+    // Splits an @import prelude (after the URL) into its layer,
+    // supports and media productions, in the measured (Chrome)
+    // shape the lane pins: a valid bare `layer` mints the
+    // anonymous layer (""), a valid layer(name) names it; an
+    // INVALID layer production poisons the rest -- everything
+    // after the URL parses as one media query list. Otherwise
+    // an optional top-level supports(...) is lifted out and the
+    // remainder is the media list.
+    private static void ParseImportTail(string rest, out string? layer, out string? supports, out string media)
+    {
+        layer = null;
+        supports = null;
+        var tail = rest.Trim();
+        if (TryCssomTakeLayer(tail, out var parsedLayer, out var afterLayer, out bool layerPoison))
+        {
+            if (layerPoison) { media = afterLayer; return; }
+            layer = parsedLayer;
+            tail = afterLayer;
+        }
+        var supportsAt = CssomFindTopLevelCall(tail, "supports");
+        if (supportsAt >= 0)
+        {
+            var (content, after) = CssomExtractCall(tail, supportsAt);
+            supports = content;
+            tail = (tail[..supportsAt] + " " + tail[after..]).Trim();
+        }
+        if (layer is null && TryCssomTakeLayer(tail, out var lateLayer, out var lateAfter, out bool latePoison))
+        {
+            if (latePoison) { media = tail; return; }
+            layer = lateLayer;
+            tail = lateAfter;
+        }
+        media = tail;
+    }
+
+    // Consumes a leading layer production (`layer` or
+    // `layer(name)` with a valid custom-ident name). Returns
+    // false when no layer production leads; layerPoison is true
+    // when a layer-looking production leads but is invalid, in
+    // which case the whole tail parses as media.
+    private static bool TryCssomTakeLayer(string tail, out string? layer, out string after, out bool layerPoison)
+    {
+        layer = null;
+        after = tail;
+        layerPoison = false;
+        if (!tail.StartsWith("layer", StringComparison.OrdinalIgnoreCase)) return false;
+        int k = "layer".Length;
+        if (k < tail.Length && (char.IsLetterOrDigit(tail[k]) || tail[k] == '-' || tail[k] == '_')) return false;
+        while (k < tail.Length && CssomIsWs(tail[k])) k++;
+        if (k < tail.Length && tail[k] == '(')
+        {
+            // The layer name starts at the tail's head ("layer"
+            // matched at offset zero above).
+            var (content, end) = CssomExtractCall(tail, 0);
+            var name = content.Trim();
+            if (!IsCssomLayerName(name)) { layerPoison = true; return true; }
+            layer = name;
+            after = tail[end..].Trim();
+            return true;
+        }
+        layer = "";
+        after = tail[k..].Trim();
+        return true;
+    }
+
+    private static bool IsCssomLayerName(string name)
+    {
+        if (name.Length == 0) return false;
+        if (!(char.IsLetter(name[0]) || name[0] == '_' || name[0] == '-')) return false;
+        for (int i = 1; i < name.Length; i++)
+            if (!(char.IsLetterOrDigit(name[i]) || name[i] == '-' || name[i] == '_')) return false;
+        return true;
+    }
+
+    // Finds a top-level `name(` call (depth zero, ASCII
+    // case-insensitive); -1 when absent.
+    private static int CssomFindTopLevelCall(string text, string name)
+    {
+        int depth = 0;
+        for (int i = 0; i + name.Length < text.Length; i++)
+        {
+            char c = text[i];
+            if (c == '"' || c == '\'')
+            {
+                int j = i + 1;
+                while (j < text.Length && text[j] != c) { if (text[j] == '\\' && j + 1 < text.Length) j++; j++; }
+                i = j;
+                continue;
+            }
+            if (c == '(' || c == '[') depth++;
+            else if ((c == ')' || c == ']') && depth > 0) depth--;
+            else if (depth == 0 && (c == name[0] || c == char.ToUpperInvariant(name[0])))
+            {
+                if (text.AsSpan(i, name.Length).Equals(name, StringComparison.OrdinalIgnoreCase))
+                {
+                    int j = i + name.Length;
+                    while (j < text.Length && CssomIsWs(text[j])) j++;
+                    if (j < text.Length && text[j] == '(') return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    // Extracts the call at a known top-level offset (offset of
+    // the name): returns the inner text and the offset past the
+    // closing paren (unbalanced input closes at the end).
+    private static (string Content, int After) CssomExtractCall(string text, int at)
+    {
+        int open = text.IndexOf('(', at);
+        if (open < 0) return ("", text.Length);
+        int depth = 0;
+        int i = open;
+        while (i < text.Length)
+        {
+            char c = text[i];
+            if (c == '"' || c == '\'')
+            {
+                int j = i + 1;
+                while (j < text.Length && text[j] != c) { if (text[j] == '\\' && j + 1 < text.Length) j++; j++; }
+                i = j + 1;
+                continue;
+            }
+            if (c == '(') depth++;
+            else if (c == ')')
+            {
+                depth--;
+                if (depth == 0) return (text[(open + 1)..i], i + 1);
+            }
+            i++;
+        }
+        return (text[(open + 1)..], text.Length);
+    }
+
+    private static void HandleCssomStatement(string head, List<CssomRule> rules, bool keepImports)
     {
         int k = 1;
         while (k < head.Length && (char.IsLetterOrDigit(head[k]) || head[k] == '-')) k++;
@@ -104,11 +278,107 @@ internal sealed partial class DomBindings
             var prelude = head[k..].Trim();
             if (prelude.Length > 0) rules.Add(new CssomRule { Kind = CssomRuleKind.Namespace, Prelude = prelude });
         }
-        // @import is stripped (ED 6.1.2); @charset, @layer statements and
-        // every other block-less at-rule are dropped.
+        else if (keyword == "import" && keepImports)
+        {
+            var rule = ParseCssomImportRule(head[k..].Trim());
+            if (rule is not null) rules.Add(rule);
+        }
+        else if (keyword == "layer")
+        {
+            var prelude = head[k..].Trim();
+            if (prelude.Length > 0) rules.Add(new CssomRule { Kind = CssomRuleKind.LayerStatement, Prelude = CssomCollapseWs(prelude) });
+        }
+        // @import is stripped on constructed sheets (ED 6.1.2);
+        // @charset and every other block-less at-rule are dropped.
     }
 
-    private static void HandleCssomBlock(string keyword, string prelude, string inner, List<CssomRule> rules, CssomRule? parent)
+    // Parses an @import statement head (after the keyword) into
+    // an Import rule: a url()/string URL, then the optional
+    // layer, supports() and media productions. Null when the
+    // head carries no usable URL (the statement is dropped).
+    private static CssomRule? ParseCssomImportRule(string head)
+    {
+        var rest = head.Trim();
+        string url;
+        string after;
+        if (rest.StartsWith("url(", StringComparison.OrdinalIgnoreCase))
+        {
+            var (content, end) = CssomExtractCall(rest, 0);
+            url = CssomUnquote(content.Trim());
+            after = end < rest.Length ? rest[end..] : "";
+        }
+        else if (rest.Length > 0 && (rest[0] == '"' || rest[0] == '\''))
+        {
+            int end = 1;
+            while (end < rest.Length)
+            {
+                if (rest[end] == '\\') { end += 2; continue; }
+                if (rest[end] == rest[0]) break;
+                end++;
+            }
+            if (end >= rest.Length) return null;
+            url = CssomUnquote(rest[..(end + 1)]);
+            after = rest[(end + 1)..];
+        }
+        else return null;
+        if (url.Length == 0) return null;
+        ParseImportTail(after, out var layer, out var supports, out var media);
+        var rule = new CssomRule
+        {
+            Kind = CssomRuleKind.Import,
+            ImportHref = url,
+            ImportLayer = layer,
+            ImportSupports = supports,
+            ImportMedia = NormalizeCssomMediaPrelude(media),
+        };
+        rule.ImportSheet = new CssomSheetState(null!) { Constructed = false, ParentSheet = null };
+        rule.ImportSheet.MediaQueries.AddRange(SplitCssomMediaList(rule.ImportMedia));
+        // data: imports resolve inline (the lane's imports are
+        // empty data: URLs); remote imports fill on the host
+        // path, and the child stays empty until then.
+        if (url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+            && TryDecodeCssomDataUrl(url, out var dataCss))
+            rule.ImportSheet.Rules = ParseCssomRules(dataCss, null, keyframes: false, keepImports: false);
+        return rule;
+    }
+
+    private static bool TryDecodeCssomDataUrl(string url, out string css)
+    {
+        css = "";
+        int comma = url.IndexOf(',');
+        if (comma < 0) return false;
+        var meta = url[5..comma];
+        var data = url[(comma + 1)..];
+        try
+        {
+            if (meta.EndsWith(";base64", StringComparison.OrdinalIgnoreCase))
+                css = Encoding.UTF8.GetString(Convert.FromBase64String(data));
+            else
+                css = Uri.UnescapeDataString(data);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    private static string CssomUnquote(string text)
+    {
+        if (text.Length >= 2 && (text[0] == '"' || text[0] == '\'') && text[^1] == text[0])
+            return text[1..^1].Replace("\\" + text[0], text[0].ToString());
+        return text;
+    }
+
+    private static List<string> SplitCssomMediaList(string media)
+    {
+        var list = new List<string>();
+        foreach (var part in CssomSplitTopLevel(media, ','))
+        {
+            var query = part.Trim();
+            if (query.Length > 0) list.Add(query);
+        }
+        return list;
+    }
+
+    private static void HandleCssomBlock(string keyword, string prelude, string inner, List<CssomRule> rules, CssomRule? parent, bool keepImports)
     {
         switch (keyword)
         {
@@ -121,7 +391,7 @@ internal sealed partial class DomBindings
                     Prelude = keyword == "media" ? NormalizeCssomMediaPrelude(prelude) : prelude,
                     Parent = parent,
                 };
-                rule.Children = ParseCssomRules(inner, rule, keyframes: false);
+                rule.Children = ParseCssomRules(inner, rule, keyframes: false, keepImports: false);
                 foreach (var child in rule.Children) child.Parent = rule;
                 rules.Add(rule);
                 break;
@@ -129,8 +399,11 @@ internal sealed partial class DomBindings
             case "keyframes":
             {
                 if (prelude.Length == 0) break;
-                var rule = new CssomRule { Kind = CssomRuleKind.Keyframes, Prelude = prelude, Parent = parent };
-                rule.Children = ParseCssomRules(inner, rule, keyframes: true);
+                // A quoted name that is a plain custom-ident
+                // serializes unquoted (measured); reserved names
+                // keep their quotes.
+                var rule = new CssomRule { Kind = CssomRuleKind.Keyframes, Prelude = CssomNormalizeKeyframesName(prelude), Parent = parent };
+                rule.Children = ParseCssomRules(inner, rule, keyframes: true, keepImports: false);
                 foreach (var child in rule.Children) child.Parent = rule;
                 rules.Add(rule);
                 break;
@@ -141,9 +414,104 @@ internal sealed partial class DomBindings
             case "page":
                 rules.Add(new CssomRule { Kind = CssomRuleKind.Page, Prelude = prelude, Declarations = [.. CssStylesheet.ParseDeclarations(inner)], Parent = parent });
                 break;
-            // @layer blocks, @import/@charset/@namespace block forms and
-            // every other block at-rule are dropped (layers are later).
+            case "container":
+            {
+                if (prelude.Length == 0) break;
+                var rule = new CssomRule { Kind = CssomRuleKind.Container, Prelude = CssomCollapseWs(prelude), Parent = parent };
+                ParseCssomContainerPrelude(rule);
+                rule.Children = ParseCssomRules(inner, rule, keyframes: false, keepImports: false);
+                foreach (var child in rule.Children) child.Parent = rule;
+                rules.Add(rule);
+                break;
+            }
+            case "layer":
+            {
+                var rule = new CssomRule { Kind = CssomRuleKind.LayerBlock, Prelude = CssomCollapseWs(prelude), Parent = parent };
+                rule.Children = ParseCssomRules(inner, rule, keyframes: false, keepImports: false);
+                foreach (var child in rule.Children) child.Parent = rule;
+                rules.Add(rule);
+                break;
+            }
+            case "scope":
+            {
+                if (prelude.Length == 0) break;
+                var rule = new CssomRule { Kind = CssomRuleKind.Scope, Prelude = CssomCollapseWs(prelude), Parent = parent };
+                rule.Children = ParseCssomRules(inner, rule, keyframes: false, keepImports: false);
+                foreach (var child in rule.Children) child.Parent = rule;
+                rules.Add(rule);
+                break;
+            }
+            case "counter-style":
+            {
+                if (prelude.Length == 0) break;
+                rules.Add(new CssomRule { Kind = CssomRuleKind.CounterStyle, Prelude = CssomCollapseWs(prelude), Declarations = [.. CssStylesheet.ParseDeclarations(inner)], Parent = parent });
+                break;
+            }
+            case "font-feature-values":
+            {
+                var rule = ParseCssomFontFeatureValues(prelude, inner, parent);
+                if (rule is not null) rules.Add(rule);
+                break;
+            }
+            // @import/@charset/@namespace block forms and every
+            // other block at-rule are dropped.
         }
+    }
+
+    private static readonly string[] CssomFontMapKinds =
+    [
+        "annotation", "styleset", "stylistic", "swash", "ornaments", "characterVariant",
+    ];
+
+    // Parses an @font-feature-values block into a rule: the family
+    // name plus the six value maps (map kind -> name/values
+    // entries in written order). Unknown map blocks and entries
+    // without an integer value are dropped.
+    private static CssomRule? ParseCssomFontFeatureValues(string prelude, string inner, CssomRule? parent)
+    {
+        var family = CssomUnquote(prelude.Trim());
+        if (family.Length == 0) return null;
+        var rule = new CssomRule { Kind = CssomRuleKind.FontFeatureValues, FontFamily = family, Parent = parent };
+        var clean = CssomStripComments(inner);
+        int i = 0;
+        while (true)
+        {
+            CssomSkipWs(clean, ref i);
+            if (i >= clean.Length) break;
+            if (clean[i] != '@') break;
+            int kwEnd = i + 1;
+            while (kwEnd < clean.Length && (char.IsLetterOrDigit(clean[kwEnd]) || clean[kwEnd] == '-')) kwEnd++;
+            var name = clean[(i + 1)..kwEnd].ToLowerInvariant();
+            CssomSkipWs(clean, ref kwEnd);
+            if (kwEnd >= clean.Length || clean[kwEnd] != '{') break;
+            i = kwEnd;
+            var body = CssomConsumeBlock(clean, ref i);
+            var kind = CssomFontMapKinds.FirstOrDefault(k => k.Equals(name, StringComparison.OrdinalIgnoreCase));
+            if (kind is null) continue;
+            var entries = new List<(string Name, List<int> Values)>();
+            foreach (var declaration in CssStylesheet.ParseDeclarations(body))
+            {
+                var values = new List<int>();
+                foreach (var token in declaration.Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+                    if (int.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v)) values.Add(v);
+                if (values.Count > 0) entries.Add((declaration.Property, values));
+            }
+            if (!rule.FontMaps.TryGetValue(kind, out var existing)) rule.FontMaps[kind] = entries;
+            else existing.AddRange(entries);
+        }
+        return rule;
+    }
+
+    // Splits an @container prelude into its optional name and
+    // query: a leading parenthesised production means no name.
+    private static void ParseCssomContainerPrelude(CssomRule rule)
+    {
+        var prelude = rule.Prelude.Trim();
+        if (prelude.StartsWith('(')) { rule.ContainerName = ""; return; }
+        int i = 0;
+        while (i < prelude.Length && !CssomIsWs(prelude[i]) && prelude[i] != '(') i++;
+        rule.ContainerName = prelude[..i];
+        rule.Prelude = CssomCollapseWs(prelude);
     }
 
     private static bool IsCssomStylePrelude(string prelude)
@@ -152,7 +520,15 @@ internal sealed partial class DomBindings
         var bare = CssomStripStrings(prelude);
         if (bare.Contains(';') || bare.Contains('}')) return false;
         try { BrowserSelector.ParseList(prelude); return true; }
-        catch { return false; }
+        catch
+        {
+            // The engine selector parser has no namespace syntax
+            // (its gitlink stays pinned this round): a prelude
+            // carrying a namespace bar is still a structural style
+            // rule for the CSSOM, even though the cascade cannot
+            // apply it yet (named remainder).
+            return bare.Contains('|');
+        }
     }
 
     private static bool IsCssomKeyframeSelector(string prelude)
@@ -339,10 +715,40 @@ internal sealed partial class DomBindings
         var parts = new List<string>();
         foreach (var part in CssomSplitTopLevel(prelude, ','))
         {
-            var slot = CssomCollapseWs(part.Trim());
+            var slot = CssomStripBareUniversal(CssomCollapseWs(part.Trim()));
             if (slot.Length > 0) parts.Add(slot);
         }
         return string.Join(", ", parts);
+    }
+
+    // Serializes a bare universal selector away when it carries
+    // a compound tail (`*.x` -> `.x`, the measured shape); a lone
+    // `*` and the namespace forms (`*|*`, `svg|*`) are kept.
+    private static string CssomStripBareUniversal(string selector)
+    {
+        var sb = new StringBuilder(selector.Length);
+        int i = 0;
+        while (i < selector.Length)
+        {
+            char c = selector[i];
+            if (c == '"' || c == '\'')
+            {
+                int s = i;
+                CssomSkipString(selector, ref i);
+                sb.Append(selector, s, i - s);
+                continue;
+            }
+            if (c == '*' && (i == 0 || (selector[i - 1] != '|' && selector[i - 1] != '*'))
+                && i + 1 < selector.Length && (selector[i + 1] == '.' || selector[i + 1] == '#' || selector[i + 1] == '[' || selector[i + 1] == ':')
+                && (i + 2 >= selector.Length || selector[i + 2] != '|'))
+            {
+                i++;
+                continue;
+            }
+            sb.Append(c);
+            i++;
+        }
+        return sb.ToString();
     }
 
     private static string NormalizeCssomMediaPrelude(string prelude)
@@ -471,34 +877,104 @@ internal sealed partial class DomBindings
                 var phead = rule.Prelude.Length == 0 ? "@page" : "@page " + CssomCollapseWs(rule.Prelude);
                 return pbody.Length == 0 ? phead + " { }" : phead + " { " + pbody + "; }";
             }
+            case CssomRuleKind.Import:
+            {
+                return SerializeCssomImportRule(rule);
+            }
+            case CssomRuleKind.Container:
+            case CssomRuleKind.LayerBlock:
+            case CssomRuleKind.Scope:
+            {
+                string head = rule.Kind switch
+                {
+                    CssomRuleKind.Container => "@container " + rule.Prelude,
+                    CssomRuleKind.LayerBlock => rule.Prelude.Length == 0 ? "@layer" : "@layer " + rule.Prelude,
+                    _ => "@scope " + rule.Prelude,
+                };
+                if (rule.Children.Count == 0) return head + " {\n}";
+                var sb = new StringBuilder(head + " {\n");
+                for (int ci = 0; ci < rule.Children.Count; ci++)
+                {
+                    sb.Append("  ");
+                    sb.Append(SerializeCssomRule(rule.Children[ci]).Replace("\n", "\n  "));
+                    sb.Append(ci + 1 < rule.Children.Count ? "\n" : "\n}");
+                }
+                return sb.ToString();
+            }
+            case CssomRuleKind.LayerStatement:
+            {
+                return "@layer " + CssomCollapseWs(rule.Prelude) + ";";
+            }
+            case CssomRuleKind.CounterStyle:
+            {
+                var cbody = SerializeCssomDeclarations(rule.Declarations);
+                var chead = "@counter-style " + CssomCollapseWs(rule.Prelude);
+                return cbody.Length == 0 ? chead + " { }" : chead + " { " + cbody + "; }";
+            }
+            case CssomRuleKind.FontFeatureValues:
+            {
+                var family = rule.FontFamily.Any(char.IsWhiteSpace) && !(rule.FontFamily.StartsWith('"') || rule.FontFamily.StartsWith('\''))
+                    ? "\"" + rule.FontFamily.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""
+                    : rule.FontFamily;
+                var sb = new StringBuilder("@font-feature-values " + family + " {");
+                foreach (var kind in CssomFontMapKinds)
+                {
+                    if (!rule.FontMaps.TryGetValue(kind, out var entries) || entries.Count == 0) continue;
+                    sb.Append("\n  @" + kind + " {");
+                    foreach (var entry in entries)
+                    {
+                        sb.Append("\n    ");
+                        sb.Append(entry.Name);
+                        sb.Append(": ");
+                        sb.Append(string.Join(" ", entry.Values));
+                        sb.Append(';');
+                    }
+                    sb.Append("\n  }");
+                }
+                sb.Append("\n}");
+                return sb.ToString();
+            }
             default:
             {
-                return "@namespace " + CssomCollapseWs(rule.Prelude) + ";";
+                // The URL serializes quoted (measured); the prefix,
+                // when declared, leads.
+                CssomSplitNamespace(rule.Prelude, out var nsPrefix, out var nsUri);
+                var nsHead = nsPrefix is null ? "" : nsPrefix + " ";
+                return "@namespace " + nsHead + "url(\"" + nsUri.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\");";
             }
         }
     }
 
-    private static string NormalizeCssomKeyframeSelector(string prelude)
+    // Serializes an @import rule: url() always quoted (the
+    // measured shape), then the layer, supports() and media
+    // productions that survived the parse, space-joined.
+    private static string SerializeCssomImportRule(CssomRule rule)
     {
-        var parts = new List<string>();
-        foreach (var part in CssomSplitTopLevel(prelude, ','))
-        {
-            var slot = CssomCollapseWs(part.Trim()).ToLowerInvariant();
-            parts.Add(slot is "from" ? "0%" : slot is "to" ? "100%" : slot);
-        }
-        return string.Join(", ", parts);
+        var sb = new StringBuilder("@import url(\"");
+        sb.Append(rule.ImportHref.Replace("\\", "\\\\").Replace("\"", "\\\""));
+        sb.Append('"');
+        sb.Append(')');
+        if (rule.ImportLayer is not null) sb.Append(rule.ImportLayer.Length == 0 ? " layer" : " layer(" + rule.ImportLayer + ")");
+        if (rule.ImportSupports is not null) sb.Append(" supports(" + rule.ImportSupports + ")");
+        if (rule.ImportMedia.Length > 0) sb.Append(' ').Append(rule.ImportMedia);
+        sb.Append(';');
+        return sb.ToString();
     }
 
     private static int CssomRuleType(CssomRuleKind kind) => kind switch
     {
         CssomRuleKind.Style => 1,
+        CssomRuleKind.Import => 3,
         CssomRuleKind.Media => 4,
         CssomRuleKind.FontFace => 5,
         CssomRuleKind.Page => 6,
         CssomRuleKind.Keyframes => 7,
         CssomRuleKind.Keyframe => 8,
         CssomRuleKind.Namespace => 10,
-        _ => 12,
+        CssomRuleKind.CounterStyle => 11,
+        CssomRuleKind.Supports => 12,
+        CssomRuleKind.FontFeatureValues => 14,
+        _ => 0,
     };
 
     private static string CssomRuleInterfaceName(CssomRuleKind kind) => kind switch
@@ -510,6 +986,13 @@ internal sealed partial class DomBindings
         CssomRuleKind.Page => "CSSPageRule",
         CssomRuleKind.Keyframes => "CSSKeyframesRule",
         CssomRuleKind.Keyframe => "CSSKeyframeRule",
+        CssomRuleKind.Import => "CSSImportRule",
+        CssomRuleKind.Container => "CSSContainerRule",
+        CssomRuleKind.LayerBlock => "CSSLayerBlockRule",
+        CssomRuleKind.LayerStatement => "CSSLayerStatementRule",
+        CssomRuleKind.Scope => "CSSScopeRule",
+        CssomRuleKind.CounterStyle => "CSSCounterStyleRule",
+        CssomRuleKind.FontFeatureValues => "CSSFontFeatureValuesRule",
         _ => "CSSNamespaceRule",
     };
 
@@ -534,6 +1017,119 @@ internal sealed partial class DomBindings
     [
         ("replace", callCssReplace, 0),
         ("replaceSync", callCssReplaceSync, 0),
+        ("insertRule", callCssInsertRule, 0),
+        ("deleteRule", callCssDeleteRule, 0),
+    ];
+
+    // Grouping rules (media, supports, container, scope, layer
+    // block) carry the nested list and its mutation pair; the
+    // keyframes rule carries the same list plus its own keyed
+    // surface below.
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssGroupingRuleValues() =>
+    [
+        ("cssRules", getRuleChildren, null, 2),
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] CssGroupingRuleFunctions() =>
+    [
+        ("insertRule", callGroupingInsertRule, 0),
+        ("deleteRule", callGroupingDeleteRule, 0),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssStyleRuleValues() =>
+    [
+        ("selectorText", getStyleRuleSelector, setStyleRuleSelector, 0),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssKeyframeRuleValues() =>
+    [
+        ("keyText", getKeyframeKey, setKeyframeKey, 0),
+        // [PutForwards=cssText]: assigning the style forwards to
+        // the declaration block's cssText (measured).
+        ("style", getRuleStyle, setRuleStyleForward, 0),
+    ];
+
+    // The declaration object over a rule's block (keyframe
+    // `style`): named reads/writes map to the rule's
+    // declarations, cssText round-trips the whole block, and
+    // edits push the sheet override like any rule mutation.
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssRuleStyleValues() =>
+    [
+        ("cssText", getRuleStyleText, setRuleStyleText, 0),
+        ("length", getRuleStyleLength, null, 2),
+        ("parentRule", getRuleStyleParent, null, 2),
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] CssRuleStyleFunctions() =>
+    [
+        ("setProperty", callRuleStyleSetProperty, 0),
+        ("getPropertyValue", callRuleStyleGetPropertyValue, 0),
+        ("getPropertyPriority", callRuleStyleGetPropertyPriority, 0),
+        ("removeProperty", callRuleStyleRemoveProperty, 0),
+        ("item", callRuleStyleItem, 0),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssKeyframesRuleValues() =>
+    [
+        ("name", getKeyframesName, setKeyframesName, 0),
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] CssKeyframesRuleFunctions() =>
+    [
+        ("appendRule", callKeyframesAppendRule, 0),
+        ("findRule", callKeyframesFindRule, 0),
+        ("deleteRule", callKeyframesDeleteRule, 0),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssImportRuleValues() =>
+    [
+        ("href", getImportHref, null, 2),
+        ("layerName", getImportLayerName, null, 2),
+        ("media", getImportMedia, null, 2),
+        ("styleSheet", getImportSheet, null, 2),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssContainerRuleValues() =>
+    [
+        ("containerName", getContainerName, null, 2),
+        ("containerQuery", getContainerQuery, null, 2),
+        ("conditionText", getContainerCondition, null, 2),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssConditionRuleValues() =>
+    [
+        ("conditionText", getConditionCondition, null, 2),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssNamespaceRuleValues() =>
+    [
+        ("prefix", getNamespacePrefix, null, 2),
+        ("namespaceURI", getNamespaceUri, null, 2),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssFontFeatureValuesValues() =>
+    [
+        ("fontFamily", getFontFamily, setFontFamily, 0),
+        ("annotation", getFontMapAnnotation, null, 2),
+        ("styleset", getFontMapStyleset, null, 2),
+        ("stylistic", getFontMapStylistic, null, 2),
+        ("swash", getFontMapSwash, null, 2),
+        ("ornaments", getFontMapOrnaments, null, 2),
+        ("characterVariant", getFontMapCharacterVariant, null, 2),
+    ];
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssFontFeatureValuesMapValues() =>
+    [
+        ("size", getFontMapSize, null, 2),
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] CssFontFeatureValuesMapFunctions() =>
+    [
+        ("get", callFontMapGet, 0),
+        ("set", callFontMapSet, 0),
+        ("delete", callFontMapDelete, 0),
+        ("has", callFontMapHas, 0),
+        ("clear", callFontMapClear, 0),
     ];
 
     private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] CssRuleValues() =>
@@ -549,6 +1145,11 @@ internal sealed partial class DomBindings
     private (string, CallAsFunctionCallback, uint)[] CssRuleListFunctions() =>
     [
         ("item", callCssRuleListItem, 0),
+    ];
+
+    private (string, CallAsFunctionCallback, uint)[] CssChildRuleListFunctions() =>
+    [
+        ("item", callCssChildListItem, 0),
     ];
 
     private (string, CallAsFunctionCallback, uint)[] CssMediaListFunctions() =>
@@ -573,9 +1174,34 @@ internal sealed partial class DomBindings
         return JSClassCreate(ref definition);
     }
 
-    private IntPtr CreateCssomRuleSubclass(string name)
+    // Chains the nested-list class's prototype under the
+    // registered CSSRuleList interface prototype (see the
+    // install site): shared interface, distinct callbacks.
+    private void AdoptChildRuleListPrototype()
     {
-        var cls = CreateClass(name, [], [], cssRuleClass);
+        var probe = JSObjectMake(context, cssChildRuleListClass, IntPtr.Zero);
+        var childPrototype = JSObjectGetPrototype(context, probe);
+        JSObjectSetPrototype(context, childPrototype, cssRuleListPrototype);
+        RootSplicedClassPrototype(childPrototype);
+    }
+
+    private IntPtr CreateCssomRuleSubclass(string name,
+        (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] extraValues,
+        (string, CallAsFunctionCallback, uint)[] extraFunctions)
+    {
+        var cls = CreateClass(name, extraValues, extraFunctions, cssRuleClass);
+        MakeInterface(name, cssRulePrototype, InterfaceKind.Illegal);
+        AdoptClassPrototype(cls, name, cssRulePrototype);
+        return cls;
+    }
+
+    // Grouping subclasses add the nested list and its mutation
+    // pair (plus per-kind extras) to the inherited rule members;
+    // the base members ride the parent-class chain, as the plain
+    // subclasses' empty tables already rely on.
+    private IntPtr CreateCssomGroupingSubclass(string name, (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] extra)
+    {
+        var cls = CreateClass(name, [.. CssGroupingRuleValues(), .. extra], CssGroupingRuleFunctions(), cssRuleClass);
         MakeInterface(name, cssRulePrototype, InterfaceKind.Illegal);
         AdoptClassPrototype(cls, name, cssRulePrototype);
         return cls;
@@ -597,7 +1223,9 @@ internal sealed partial class DomBindings
         (string, double)[] consts =
         [
             ("STYLE_RULE", 1), ("CHARSET_RULE", 2), ("IMPORT_RULE", 3), ("MEDIA_RULE", 4),
-            ("FONT_FACE_RULE", 5), ("PAGE_RULE", 6), ("MARGIN_RULE", 9), ("NAMESPACE_RULE", 10),
+            ("FONT_FACE_RULE", 5), ("PAGE_RULE", 6), ("KEYFRAMES_RULE", 7), ("KEYFRAME_RULE", 8),
+            ("MARGIN_RULE", 9), ("NAMESPACE_RULE", 10), ("COUNTER_STYLE_RULE", 11), ("SUPPORTS_RULE", 12),
+            ("FONT_FEATURE_VALUES_RULE", 14),
         ];
         foreach (var (codeName, codeValue) in consts)
         {
@@ -605,17 +1233,54 @@ internal sealed partial class DomBindings
             SetProp(ruleCtor, codeName, value);
             SetProp(cssRulePrototype, codeName, value);
         }
-        cssStyleRuleClass = CreateCssomRuleSubclass("CSSStyleRule");
-        cssMediaRuleClass = CreateCssomRuleSubclass("CSSMediaRule");
-        cssSupportsRuleClass = CreateCssomRuleSubclass("CSSSupportsRule");
-        cssFontFaceRuleClass = CreateCssomRuleSubclass("CSSFontFaceRule");
-        cssPageRuleClass = CreateCssomRuleSubclass("CSSPageRule");
-        cssKeyframesRuleClass = CreateCssomRuleSubclass("CSSKeyframesRule");
-        cssKeyframeRuleClass = CreateCssomRuleSubclass("CSSKeyframeRule");
-        cssNamespaceRuleClass = CreateCssomRuleSubclass("CSSNamespaceRule");
+        cssStyleRuleClass = CreateCssomRuleSubclass("CSSStyleRule", CssStyleRuleValues(), []);
+        cssMediaRuleClass = CreateCssomGroupingSubclass("CSSMediaRule", CssConditionRuleValues());
+        cssSupportsRuleClass = CreateCssomGroupingSubclass("CSSSupportsRule", CssConditionRuleValues());
+        cssFontFaceRuleClass = CreateCssomRuleSubclass("CSSFontFaceRule", [], []);
+        cssPageRuleClass = CreateCssomRuleSubclass("CSSPageRule", [], []);
+        cssKeyframeRuleClass = CreateCssomRuleSubclass("CSSKeyframeRule", CssKeyframeRuleValues(), []);
+        cssNamespaceRuleClass = CreateCssomRuleSubclass("CSSNamespaceRule", CssNamespaceRuleValues(), []);
+        CreateCssomRuleSubclass("CSSConditionRule", [], []);
+        cssImportRuleClass = CreateCssomRuleSubclass("CSSImportRule", CssImportRuleValues(), []);
+        cssContainerRuleClass = CreateCssomGroupingSubclass("CSSContainerRule", CssContainerRuleValues());
+        cssLayerBlockRuleClass = CreateCssomGroupingSubclass("CSSLayerBlockRule", []);
+        cssLayerStatementRuleClass = CreateCssomRuleSubclass("CSSLayerStatementRule", [], []);
+        cssScopeRuleClass = CreateCssomGroupingSubclass("CSSScopeRule", []);
+        cssCounterStyleRuleClass = CreateCssomRuleSubclass("CSSCounterStyleRule", [], []);
+        cssFontFeatureValuesRuleClass = CreateCssomRuleSubclass("CSSFontFeatureValuesRule", CssFontFeatureValuesValues(), []);
+        cssFontFeatureValuesMapClass = CreateClass("CSSFontFeatureValuesMap", CssFontFeatureValuesMapValues(), CssFontFeatureValuesMapFunctions());
+        MakeInterface("CSSFontFeatureValuesMap", objectProto, InterfaceKind.Illegal);
+        AdoptClassPrototype(cssFontFeatureValuesMapClass, "CSSFontFeatureValuesMap", objectProto);
+        // The rule-declaration object (keyframe `style`) carries
+        // its own members; it answers the shared
+        // CSSStyleDeclaration interface (registered by the inline
+        // style installer) without re-registering it.
+        cssRuleStyleClass = CreateCssomIndexedClass("CSSRuleStyleDeclaration", CssRuleStyleValues(), CssRuleStyleFunctions(),
+            hasRuleStyleProperty, getRuleStyleProperty, setRuleStyleProperty);
+        // The keyframes rule is indexed (length plus the child
+        // positions) as well as a rule: its class carries the
+        // grouping list, the keyed functions and the indexed
+        // callbacks, then adopts the rule prototype.
+        cssKeyframesRuleClass = CreateCssomIndexedClass("CSSKeyframesRule",
+            [.. CssRuleValues(), .. CssGroupingRuleValues(), .. CssKeyframesRuleValues()], CssKeyframesRuleFunctions(),
+            hasKeyframesRuleProperty, getKeyframesRuleProperty);
+        MakeInterface("CSSKeyframesRule", cssRulePrototype, InterfaceKind.Illegal);
+        AdoptClassPrototype(cssKeyframesRuleClass, "CSSKeyframesRule", cssRulePrototype);
         cssRuleListClass = CreateCssomIndexedClass("CSSRuleList", [], CssRuleListFunctions(), hasCssRuleListProperty, getCssRuleListProperty);
         MakeInterface("CSSRuleList", objectProto, InterfaceKind.Illegal);
-        AdoptClassPrototype(cssRuleListClass, "CSSRuleList", objectProto);
+        cssRuleListPrototype = AdoptClassPrototype(cssRuleListClass, "CSSRuleList", objectProto);
+        // Nested lists share the CSSRuleList interface (one
+        // interface for sheet and grouping children); the class
+        // differs so the indexed callbacks read the parent. The
+        // child's prototype chains under the registered
+        // interface prototype WITHOUT re-registering it (a second
+        // AdoptClassPrototype would repoint CSSRuleList.prototype
+        // and break the 266 chain pin).
+        cssChildRuleListClass = CreateCssomIndexedClass("CSSChildRuleList", [], CssChildRuleListFunctions(), hasCssChildListProperty, getCssChildListProperty);
+        AdoptChildRuleListPrototype();
+        styleSheetListClass = CreateCssomIndexedClass("StyleSheetList", [], CssSheetListFunctions(), hasCssSheetListProperty, getCssSheetListProperty);
+        MakeInterface("StyleSheetList", objectProto, InterfaceKind.Illegal);
+        AdoptClassPrototype(styleSheetListClass, "StyleSheetList", objectProto);
         cssMediaListClass = CreateCssomIndexedClass("MediaList", CssMediaListValues(), CssMediaListFunctions(), hasCssMediaListProperty, getCssMediaListProperty, setCssMediaListProperty);
         MakeInterface("MediaList", objectProto, InterfaceKind.Illegal);
         AdoptClassPrototype(cssMediaListClass, "MediaList", objectProto);
@@ -666,11 +1331,25 @@ internal sealed partial class DomBindings
     // observable order matches the measured one: every call resolves, the
     // last call's text wins, and no NotAllowedError surfaces between two
     // back-to-back replaces (the review's Chrome 158 probes).
-    private static void InstallCssomRules(CssomSheetState state, string text)
+    // Drops every wrapper a reparse invalidates (rule, child
+    // list and font-map objects): the state object itself
+    // survives, so sheet identity is preserved across edits.
+    private static void UnprotectCssomStateWrappers(CssomSheetState state)
     {
         foreach (var old in state.RuleWrappers.Values) JSValueUnprotect(state.Bindings.context, old);
         state.RuleWrappers.Clear();
-        state.Rules = ParseCssomRules(text, null, keyframes: false);
+        foreach (var old in state.ChildListWrappers.Values) JSValueUnprotect(state.Bindings.context, old);
+        state.ChildListWrappers.Clear();
+        foreach (var old in state.FontMapWrappers.Values) JSValueUnprotect(state.Bindings.context, old);
+        state.FontMapWrappers.Clear();
+        foreach (var old in state.RuleStyleWrappers.Values) JSValueUnprotect(state.Bindings.context, old);
+        state.RuleStyleWrappers.Clear();
+    }
+
+    private static void InstallCssomRules(CssomSheetState state, string text)
+    {
+        UnprotectCssomStateWrappers(state);
+        state.Rules = ParseCssomRules(text, null, keyframes: false, keepImports: false);
         // 8.2: replace()/replaceSync() on an adopted sheet take
         // effect in the rendered cascade, so an install on an
         // adopted sheet invalidates like any adoption change.
@@ -750,15 +1429,17 @@ internal sealed partial class DomBindings
     private static IntPtr GetSheetOwnerNode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (CssomSheetOf(obj) is null) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
-        return JSValueMakeNull(ctx);
+        if (CssomSheetOf(obj) is not { } state) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (state.OwnerNode is null) return JSValueMakeNull(ctx);
+        return state.Bindings.WrapElement(state.OwnerNode);
     }
 
     private static IntPtr GetSheetParent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        if (CssomSheetOf(obj) is null) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
-        return JSValueMakeNull(ctx);
+        if (CssomSheetOf(obj) is not { } state) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (state.ParentSheet is null) return JSValueMakeNull(ctx);
+        return state.Bindings.GetCssomSheetWrapper(ctx, state.ParentSheet);
     }
 
     private static IntPtr GetSheetTitle(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -844,7 +1525,1051 @@ internal sealed partial class DomBindings
     {
         exception = IntPtr.Zero;
         if (CssomRuleHolderOf(obj) is not { } holder) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        // A removed rule is detached: its parentStyleSheet is
+        // null, while a kept rule answers its sheet even through
+        // a grouping parent (the sheet owns every rule in it).
+        if (!CssomRuleAttached(holder.Sheet, holder.Rule)) return JSValueMakeNull(ctx);
         return holder.Sheet.Self;
+    }
+
+    private static bool CssomRuleAttached(CssomSheetState sheet, CssomRule rule)
+    {
+        var root = rule;
+        while (root.Parent is not null) root = root.Parent;
+        return sheet.Rules.Contains(root);
+    }
+
+    private static CssomChildListHolder? CssomChildListHolderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as CssomChildListHolder;
+    }
+
+    private static CssomSheetListHolder? CssomSheetListHolderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as CssomSheetListHolder;
+    }
+
+    private (string, CallAsFunctionCallback, uint)[] CssSheetListFunctions() =>
+    [
+        ("item", callCssSheetListItem, 0),
+    ];
+
+    // ---- Document sheets (G2: the sheet model for <style>) ----
+
+    private readonly Dictionary<BrowserDocument.Node, CssomSheetState> documentSheetStates = new();
+    private readonly Dictionary<BrowserDocument, IntPtr> styleSheetListWrappers = new();
+
+    private IntPtr GetCssomSheetWrapper(IntPtr ctx, CssomSheetState state)
+    {
+        if (state.Self != IntPtr.Zero) return state.Self;
+        var obj = JSObjectMake(ctx, cssStyleSheetClass, GCHandle.ToIntPtr(GCHandle.Alloc(new CssomSheetHolder(state))));
+        JSValueProtect(ctx, obj);
+        state.Self = obj;
+        return obj;
+    }
+
+    // The live document order of <style> sheets: every connected
+    // style element contributes its parsed state (re-parsed when
+    // its text changes, which also drops a script override the
+    // new text supersedes).
+    private List<CssomSheetState> CollectDocumentSheets(BrowserDocument doc)
+    {
+        var list = new List<CssomSheetState>();
+        foreach (var node in doc.Descendants(doc.DocumentNode))
+        {
+            if (node.Kind != BrowserNodeKind.Element) continue;
+            if (!string.Equals(node.Name, "style", StringComparison.OrdinalIgnoreCase)) continue;
+            list.Add(GetDocumentSheetState(doc, node));
+        }
+        return list;
+    }
+
+    private CssomSheetState GetDocumentSheetState(BrowserDocument doc, BrowserDocument.Node node)
+    {
+        if (!documentSheetStates.TryGetValue(node, out var state))
+        {
+            state = new CssomSheetState(this) { Constructed = false, OwnerNode = node };
+            documentSheetStates[node] = state;
+        }
+        var text = TextContentOf(doc, node);
+        if (state.ParsedText != text)
+        {
+            UnprotectCssomStateWrappers(state);
+            if (state.HasOverride) { network?.SetDocumentSheetOverride(node.Id, null); styleOverrideText.Remove(node.Id); state.HasOverride = false; }
+            state.MediaQueries.Clear();
+            if (node.GetAttribute("media") is { } mediaAttr && mediaAttr.Trim().Length > 0)
+                state.MediaQueries.AddRange(SplitCssomMediaList(NormalizeCssomMediaPrelude(mediaAttr)));
+            state.Rules = ParseCssomRules(text, null, keyframes: false, keepImports: true);
+            FixupCssomImports(state);
+            state.ParsedText = text;
+        }
+        return state;
+    }
+
+    private void FixupCssomImports(CssomSheetState state)
+    {
+        foreach (var rule in state.Rules) FixupCssomImportRule(state, rule);
+    }
+
+    private void FixupCssomImportRule(CssomSheetState owner, CssomRule rule)
+    {
+        if (rule.Kind == CssomRuleKind.Import && rule.ImportSheet is { } child)
+        {
+            child.Bindings = owner.Bindings;
+            child.ParentSheet = owner;
+            foreach (var nested in child.Rules) FixupCssomImportRule(child, nested);
+        }
+        foreach (var kid in rule.Children) FixupCssomImportRule(owner, kid);
+    }
+
+    // A script mutation of a document sheet (insert/delete, a
+    // selector/name/media write) pushes the serialized sheet to
+    // the host as an override: the host swaps it into the cascade
+    // inputs synchronously, and the computed snapshot observes
+    // the mutation after the next style pass (checks relayout
+    // between the mutation and the read, as in 275).
+    // Import children push through their root document sheet.
+    private void NoteDocumentSheetMutation(CssomSheetState state)
+    {
+        var root = state;
+        while (root.ParentSheet is not null) root = root.ParentSheet;
+        if (root.OwnerNode is null) return;
+        var text = string.Join("\n", root.Rules.Select(SerializeCssomRule));
+        root.HasOverride = true;
+        styleOverrideText[root.OwnerNode.Id] = text;
+        network?.SetDocumentSheetOverride(root.OwnerNode.Id, text);
+    }
+
+    private static IntPtr GetStyleSheets(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = SafeTargetOf(obj);
+        if (target is null || !target.Bindings.Classify(target.Node).IsDocument)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return target.Bindings.GetStyleSheetsWrapper(ctx, target);
+    }
+
+    private IntPtr GetStyleSheetsWrapper(IntPtr ctx, Target target)
+    {
+        var doc = DocOf(target);
+        if (!styleSheetListWrappers.TryGetValue(doc, out var cached))
+        {
+            cached = JSObjectMake(ctx, styleSheetListClass, GCHandle.ToIntPtr(GCHandle.Alloc(new CssomSheetListHolder(this, doc))));
+            JSValueProtect(ctx, cached);
+            styleSheetListWrappers[doc] = cached;
+        }
+        return cached;
+    }
+
+    private static IntPtr GetStyleElementSheet(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = SafeTargetOf(obj);
+        if (target is null || target.Node.Kind != BrowserNodeKind.Element
+            || !string.Equals(target.Node.Name, "style", StringComparison.OrdinalIgnoreCase))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var bindings = target.Bindings;
+        var state = bindings.GetDocumentSheetState(bindings.DocOf(target), target.Node);
+        return bindings.GetCssomSheetWrapper(ctx, state);
+    }
+
+    private static bool CssSheetListHasProperty(IntPtr ctx, IntPtr obj, IntPtr name)
+    {
+        if (CssomSheetListHolderOf(obj) is not { } holder) return false;
+        var prop = FromName(name);
+        if (prop == "length") return true;
+        return IsCanonicalIndex(prop, out var index) && index < (uint)holder.Bindings.CollectDocumentSheets(holder.Doc).Count;
+    }
+
+    private static IntPtr CssSheetListGetProperty(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomSheetListHolderOf(obj) is not { } holder) return IntPtr.Zero;
+        var sheets = holder.Bindings.CollectDocumentSheets(holder.Doc);
+        var prop = FromName(name);
+        if (prop == "length") return JSValueMakeNumber(ctx, sheets.Count);
+        if (IsCanonicalIndex(prop, out var index) && index < (uint)sheets.Count)
+            return holder.Bindings.GetCssomSheetWrapper(ctx, sheets[(int)index]);
+        return IntPtr.Zero;
+    }
+
+    private static IntPtr CallCssSheetListItem(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomSheetListHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeNull(ctx);
+        var sheets = holder.Bindings.CollectDocumentSheets(holder.Doc);
+        var index = (int)JSValueToNumber(ctx, ReadArg(arguments, 0), out _);
+        return (uint)index < (uint)sheets.Count ? holder.Bindings.GetCssomSheetWrapper(ctx, sheets[index]) : JSValueMakeNull(ctx);
+    }
+
+    // WebIDL unsigned long conversion for rule indices
+    // (fractional truncation, NaN/Infinity/negative/out-of-range
+    // rejected): the caller raises IndexSizeError on false.
+    private static uint CssomRuleIndex(IntPtr ctx, IntPtr value, out bool ok)
+    {
+        var number = JSValueToNumber(ctx, value, out _);
+        if (double.IsNaN(number) || double.IsInfinity(number) || number < 0 || number > uint.MaxValue) { ok = false; return 0; }
+        ok = true;
+        return (uint)number;
+    }
+
+    // The unparsed remainder of an insertRule/appendRule candidate
+    // must be blank (comments aside): trailing garbage rejects.
+    private static bool CssomTailBlank(string text, int end)
+    {
+        var clean = CssomStripComments(text);
+        if (end > clean.Length) return false;
+        for (int i = end; i < clean.Length; i++)
+            if (!CssomIsWs(clean[i])) return false;
+        return true;
+    }
+
+    // Parses one rule for insertion: exactly one rule, nothing
+    // after it. Null with a SyntaxError when the candidate does
+    // not parse to a single rule.
+    private static CssomRule? CssomParseSingleRule(IntPtr ctx, string text, CssomRule? parent, bool keyframes, bool keepImports, out IntPtr error)
+    {
+        error = IntPtr.Zero;
+        var parsed = ParseCssomRulesCore(text, parent, keyframes, keepImports, out int end);
+        if (parsed.Count != 1 || !CssomTailBlank(text, end))
+        {
+            error = MakeCssomDOMException(ctx, "SyntaxError", "The rule text did not parse to a single rule.");
+            return null;
+        }
+        return parsed[0];
+    }
+
+    private static IntPtr CallCssInsertRule(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomSheetOf(thisObject) is not { } state)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'insertRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."); return JSValueMakeUndefined(ctx); }
+        // The index is optional (measured: a one-argument insert
+        // prepends).
+        uint index = 0;
+        if (count >= 2)
+        {
+            index = CssomRuleIndex(ctx, ReadArg(arguments, 1), out bool indexOk);
+            if (!indexOk || index > (uint)state.Rules.Count)
+            { exception = MakeCssomDOMException(ctx, "IndexSizeError", "The index is out of range."); return JSValueMakeUndefined(ctx); }
+        }
+        var rule = CssomParseSingleRule(ctx, ToManagedString(ctx, ReadArg(arguments, 0)), null, keyframes: false, keepImports: !state.Constructed, out var parseError);
+        if (rule is null) { exception = parseError; return JSValueMakeUndefined(ctx); }
+        if (rule.Kind == CssomRuleKind.Import && state.Rules.Any(r => r.Kind is not (CssomRuleKind.Import or CssomRuleKind.Namespace)))
+        { exception = MakeCssomDOMException(ctx, "HierarchyRequestError", "An @import rule must precede all other rules except @charset and @layer statements."); return JSValueMakeUndefined(ctx); }
+        rule.Parent = null;
+        state.Rules.Insert((int)index, rule);
+        state.Bindings.FixupCssomImports(state);
+        state.Bindings.NoteDocumentSheetMutation(state);
+        return JSValueMakeNumber(ctx, index);
+    }
+
+    private static IntPtr CallCssDeleteRule(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomSheetOf(thisObject) is not { } state)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'deleteRule' on 'CSSStyleSheet': 1 argument required, but only 0 present."); return JSValueMakeUndefined(ctx); }
+        var index = CssomRuleIndex(ctx, ReadArg(arguments, 0), out bool indexOk);
+        if (!indexOk || index >= (uint)state.Rules.Count)
+        { exception = MakeCssomDOMException(ctx, "IndexSizeError", "The index is out of range."); return JSValueMakeUndefined(ctx); }
+        var removed = state.Rules[(int)index];
+        state.Rules.RemoveAt((int)index);
+        removed.Parent = null;
+        state.Bindings.NoteDocumentSheetMutation(state);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static bool CssomIsGroupingKind(CssomRuleKind kind) => kind is CssomRuleKind.Media or CssomRuleKind.Supports or CssomRuleKind.Container or CssomRuleKind.Scope or CssomRuleKind.LayerBlock;
+
+    private static IntPtr CallGroupingInsertRule(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(thisObject) is not { } holder || !CssomIsGroupingKind(holder.Rule.Kind))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'insertRule' on 'CSSGroupingRule': 1 argument required, but only 0 present."); return JSValueMakeUndefined(ctx); }
+        // The index is optional (measured: a one-argument insert
+        // prepends).
+        uint index = 0;
+        if (count >= 2)
+        {
+            index = CssomRuleIndex(ctx, ReadArg(arguments, 1), out bool indexOk);
+            if (!indexOk || index > (uint)holder.Rule.Children.Count)
+            { exception = MakeCssomDOMException(ctx, "IndexSizeError", "The index is out of range."); return JSValueMakeUndefined(ctx); }
+        }
+        var rule = CssomParseSingleRule(ctx, ToManagedString(ctx, ReadArg(arguments, 0)), holder.Rule, keyframes: false, keepImports: false, out var parseError);
+        if (rule is null) { exception = parseError; return JSValueMakeUndefined(ctx); }
+        if (rule.Kind == CssomRuleKind.Import)
+        { exception = MakeCssomDOMException(ctx, "HierarchyRequestError", "An @import rule cannot be inserted into a grouping rule."); return JSValueMakeUndefined(ctx); }
+        holder.Rule.Children.Insert((int)index, rule);
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return JSValueMakeNumber(ctx, index);
+    }
+
+    private static IntPtr CallGroupingDeleteRule(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(thisObject) is not { } holder || !CssomIsGroupingKind(holder.Rule.Kind))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'deleteRule' on 'CSSGroupingRule': 1 argument required, but only 0 present."); return JSValueMakeUndefined(ctx); }
+        var index = CssomRuleIndex(ctx, ReadArg(arguments, 0), out bool indexOk);
+        if (!indexOk || index >= (uint)holder.Rule.Children.Count)
+        { exception = MakeCssomDOMException(ctx, "IndexSizeError", "The index is out of range."); return JSValueMakeUndefined(ctx); }
+        var removed = holder.Rule.Children[(int)index];
+        holder.Rule.Children.RemoveAt((int)index);
+        removed.Parent = null;
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallKeyframesAppendRule(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(thisObject) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframes)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'appendRule' on 'CSSKeyframesRule': 1 argument required, but only 0 present."); return JSValueMakeUndefined(ctx); }
+        // Invalid input is silently ignored (no throw, no
+        // append): anything but exactly one keyframe rule with a
+        // blank tail.
+        var text = ToManagedString(ctx, ReadArg(arguments, 0));
+        var parsed = ParseCssomRulesCore(text, holder.Rule, keyframes: true, keepImports: false, out int end);
+        if (parsed.Count != 1 || parsed[0].Kind != CssomRuleKind.Keyframe || !CssomTailBlank(text, end)) return JSValueMakeUndefined(ctx);
+        holder.Rule.Children.Add(parsed[0]);
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static string CssomNormalizeKey(string key)
+    {
+        var slot = key.Trim().ToLowerInvariant();
+        return slot is "from" ? "0%" : slot is "to" ? "100%" : slot;
+    }
+
+    private static IntPtr CallKeyframesFindRule(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(thisObject) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframes)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'findRule' on 'CSSKeyframesRule': 1 argument required, but only 0 present."); return JSValueMakeUndefined(ctx); }
+        var key = CssomNormalizeKey(ToManagedString(ctx, ReadArg(arguments, 0)));
+        // The last matching rule wins (measured).
+        for (int i = holder.Rule.Children.Count - 1; i >= 0; i--)
+        {
+            var child = holder.Rule.Children[i];
+            if (child.Kind == CssomRuleKind.Keyframe && NormalizeCssomKeyframeSelector(child.Prelude) == key)
+                return holder.Sheet.Bindings.GetCssomRuleWrapper(ctx, holder.Sheet, child);
+        }
+        return JSValueMakeNull(ctx);
+    }
+
+    private static IntPtr CallKeyframesDeleteRule(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(thisObject) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframes)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 1)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'deleteRule' on 'CSSKeyframesRule': 1 argument required, but only 0 present."); return JSValueMakeUndefined(ctx); }
+        var key = CssomNormalizeKey(ToManagedString(ctx, ReadArg(arguments, 0)));
+        for (int i = 0; i < holder.Rule.Children.Count; i++)
+        {
+            if (holder.Rule.Children[i].Kind == CssomRuleKind.Keyframe && NormalizeCssomKeyframeSelector(holder.Rule.Children[i].Prelude) == key)
+            {
+                var removed = holder.Rule.Children[i];
+                holder.Rule.Children.RemoveAt(i);
+                removed.Parent = null;
+                holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+                break;
+            }
+        }
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr GetRuleChildrenCssRules(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (holder.Rule.Kind != CssomRuleKind.Keyframes && !CssomIsGroupingKind(holder.Rule.Kind)) return JSValueMakeUndefined(ctx);
+        if (!holder.Sheet.ChildListWrappers.TryGetValue(holder.Rule, out var cached))
+        {
+            cached = JSObjectMake(ctx, holder.Sheet.Bindings.cssChildRuleListClass, GCHandle.ToIntPtr(GCHandle.Alloc(new CssomChildListHolder(holder.Sheet, holder.Rule))));
+            JSValueProtect(ctx, cached);
+            holder.Sheet.ChildListWrappers[holder.Rule] = cached;
+        }
+        return cached;
+    }
+
+    private static bool CssChildListHasProperty(IntPtr ctx, IntPtr obj, IntPtr name)
+    {
+        if (CssomChildListHolderOf(obj) is not { } holder) return false;
+        var prop = FromName(name);
+        if (prop == "length") return true;
+        return IsCanonicalIndex(prop, out var index) && index < (uint)holder.Parent.Children.Count;
+    }
+
+    private static IntPtr CssChildListGetProperty(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomChildListHolderOf(obj) is not { } holder) return IntPtr.Zero;
+        var prop = FromName(name);
+        if (prop == "length") return JSValueMakeNumber(ctx, holder.Parent.Children.Count);
+        if (IsCanonicalIndex(prop, out var index) && index < (uint)holder.Parent.Children.Count)
+            return holder.Sheet.Bindings.GetCssomRuleWrapper(ctx, holder.Sheet, holder.Parent.Children[(int)index]);
+        return IntPtr.Zero;
+    }
+
+    private static IntPtr CallCssChildListItem(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomChildListHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeNull(ctx);
+        var index = (int)JSValueToNumber(ctx, ReadArg(arguments, 0), out _);
+        return (uint)index < (uint)holder.Parent.Children.Count
+            ? holder.Sheet.Bindings.GetCssomRuleWrapper(ctx, holder.Sheet, holder.Parent.Children[index])
+            : JSValueMakeNull(ctx);
+    }
+
+    private static bool KeyframesRuleHasProperty(IntPtr ctx, IntPtr obj, IntPtr name)
+    {
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframes) return false;
+        var prop = FromName(name);
+        if (prop == "length") return true;
+        return IsCanonicalIndex(prop, out var index) && index < (uint)holder.Rule.Children.Count;
+    }
+
+    private static IntPtr KeyframesRuleGetProperty(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframes) return IntPtr.Zero;
+        var prop = FromName(name);
+        if (prop == "length") return JSValueMakeNumber(ctx, holder.Rule.Children.Count);
+        if (IsCanonicalIndex(prop, out var index) && index < (uint)holder.Rule.Children.Count)
+            return holder.Sheet.Bindings.GetCssomRuleWrapper(ctx, holder.Sheet, holder.Rule.Children[(int)index]);
+        return IntPtr.Zero;
+    }
+
+    private static IntPtr GetStyleRuleSelector(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Style)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, NormalizeCssomSelector(holder.Rule.Prelude));
+    }
+
+    private static bool SetStyleRuleSelector(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Style)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        // An invalid selector is silently ignored (measured:
+        // the lane's invalid sets change nothing and throw
+        // nothing).
+        var text = ToManagedString(ctx, value);
+        try { BrowserSelector.ParseList(text); }
+        catch { return true; }
+        holder.Rule.Prelude = NormalizeCssomSelector(text);
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return true;
+    }
+
+    private static IntPtr GetKeyframeKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframe)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, NormalizeCssomKeyframeSelector(holder.Rule.Prelude));
+    }
+
+    // Normalizes one keyframe selector list: from/to fold (ASCII
+    // case-insensitive) and every percentage parses as a number
+    // and re-serializes canonically (".5%" -> "0.5%", "1e1%" ->
+    // "10%", "100.0%" -> "100%"). Unparseable slots are kept
+    // verbatim (the getter never throws).
+    private static string NormalizeCssomKeyframeSelector(string prelude)
+    {
+        var parts = new List<string>();
+        foreach (var part in CssomSplitTopLevel(prelude, ','))
+        {
+            var slot = CssomCollapseWs(part.Trim()).ToLowerInvariant();
+            if (slot is "from") parts.Add("0%");
+            else if (slot is "to") parts.Add("100%");
+            else if (slot.EndsWith('%') && double.TryParse(slot[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var v))
+                parts.Add(CssomFormatKeyPercent(v));
+            else parts.Add(slot);
+        }
+        return string.Join(", ", parts);
+    }
+
+    private static string CssomFormatKeyPercent(double v)
+    {
+        if (double.IsNaN(v) || double.IsInfinity(v)) return v.ToString(CultureInfo.InvariantCulture) + "%";
+        if (v == Math.Truncate(v) && Math.Abs(v) < 1e15) return ((long)v).ToString(CultureInfo.InvariantCulture) + "%";
+        return v.ToString("G", CultureInfo.InvariantCulture) + "%";
+    }
+
+    // Validates a keyText assignment: a non-empty comma list of
+    // from/to (any case) or in-range percentages. Null when the
+    // value does not parse (the setter throws SyntaxError).
+    // The keyframes-name shape shared by the parse and the
+    // name setter: a plain custom-ident drops its quotes,
+    // reserved names (CSS-wide keywords plus the measured
+    // none/default) keep them.
+    private static bool CssomIsQuotedName(string name, out string bare)
+    {
+        bare = name;
+        var lower = name.ToLowerInvariant();
+        return IsCssomLayerName(name)
+            && lower is not ("initial" or "inherit" or "unset" or "revert" or "revert-layer" or "none" or "default");
+    }
+
+    private static string CssomNormalizeKeyframesName(string prelude)
+    {
+        var name = CssomUnquoteName(prelude);
+        return name != prelude.Trim() && CssomIsQuotedName(name, out _)
+            ? name
+            : prelude;
+    }
+
+    private static string? CssomValidateKeyText(string value)
+    {
+        var parts = new List<string>();
+        foreach (var part in CssomSplitTopLevel(value, ','))
+        {
+            var slot = CssomCollapseWs(part.Trim()).ToLowerInvariant();
+            if (slot is "from") parts.Add("0%");
+            else if (slot is "to") parts.Add("100%");
+            else if (slot.Length == 0) return null;
+            else if (slot.EndsWith('%') && double.TryParse(slot[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var v) && v >= 0 && v <= 100)
+                parts.Add(CssomFormatKeyPercent(v));
+            else return null;
+        }
+        return parts.Count == 0 ? null : string.Join(", ", parts);
+    }
+
+    private static bool SetKeyframeKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframe)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        var normalized = CssomValidateKeyText(ToManagedString(ctx, value));
+        if (normalized is null)
+        { exception = MakeCssomDOMException(ctx, "SyntaxError", "The keyText did not parse."); return false; }
+        holder.Rule.Prelude = normalized;
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return true;
+    }
+
+    private static string CssomUnquoteName(string prelude)
+    {
+        var name = prelude.Trim();
+        if (name.Length >= 2 && (name[0] == '"' || name[0] == '\'') && name[^1] == name[0])
+            return name[1..^1].Replace("\\" + name[0], name[0].ToString());
+        return name;
+    }
+
+    private static IntPtr GetKeyframesName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframes)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, CssomUnquoteName(holder.Rule.Prelude));
+    }
+
+    private static bool SetKeyframesName(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframes)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        var name = ToManagedString(ctx, value).Trim();
+        holder.Rule.Prelude = CssomIsQuotedName(name, out _)
+            ? name
+            : "\"" + name.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return true;
+    }
+
+    private static IntPtr GetImportHref(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Import)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, holder.Rule.ImportHref);
+    }
+
+    private static IntPtr GetImportLayerName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Import)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (holder.Rule.ImportLayer is null) return JSValueMakeNull(ctx);
+        return MakeString(ctx, holder.Rule.ImportLayer);
+    }
+
+    private static IntPtr GetImportMedia(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Import || holder.Rule.ImportSheet is null)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return holder.Sheet.Bindings.GetCssomMediaWrapper(ctx, holder.Rule.ImportSheet);
+    }
+
+    private static IntPtr GetImportSheet(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Import || holder.Rule.ImportSheet is null)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return holder.Sheet.Bindings.GetCssomSheetWrapper(ctx, holder.Rule.ImportSheet);
+    }
+
+    private static IntPtr GetContainerName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Container)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, holder.Rule.ContainerName);
+    }
+
+    private static IntPtr GetContainerQuery(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Container)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var query = holder.Rule.Prelude;
+        if (holder.Rule.ContainerName.Length > 0 && query.StartsWith(holder.Rule.ContainerName, StringComparison.Ordinal))
+            query = query[holder.Rule.ContainerName.Length..].TrimStart();
+        return MakeString(ctx, query);
+    }
+
+    private static IntPtr GetContainerCondition(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Container)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, holder.Rule.Prelude);
+    }
+
+    // Splits an @namespace prelude into its optional prefix
+    // and URI: `url(...)` (or a bare string) is the default
+    // namespace; otherwise the first token is the prefix.
+    private static void CssomSplitNamespace(string prelude, out string? prefix, out string uri)
+    {
+        prefix = null;
+        uri = "";
+        var rest = prelude.Trim();
+        if (rest.StartsWith("url(", StringComparison.OrdinalIgnoreCase))
+        {
+            var (content, _) = CssomExtractCall(rest, 0);
+            uri = CssomUnquote(content.Trim());
+            return;
+        }
+        if (rest.Length > 0 && (rest[0] == '"' || rest[0] == '\''))
+        {
+            uri = CssomUnquote(rest);
+            return;
+        }
+        int i = 0;
+        while (i < rest.Length && !CssomIsWs(rest[i])) i++;
+        prefix = rest[..i];
+        rest = rest[i..].Trim();
+        if (rest.StartsWith("url(", StringComparison.OrdinalIgnoreCase))
+        {
+            var (content, _) = CssomExtractCall(rest, 0);
+            uri = CssomUnquote(content.Trim());
+        }
+        else uri = CssomUnquote(rest);
+    }
+
+    private static IntPtr GetNamespacePrefix(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Namespace)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        CssomSplitNamespace(holder.Rule.Prelude, out var prefix, out _);
+        // The default namespace answers "" (measured), not null.
+        return MakeString(ctx, prefix ?? "");
+    }
+
+    private static IntPtr GetNamespaceUri(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Namespace)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        CssomSplitNamespace(holder.Rule.Prelude, out _, out var uri);
+        return MakeString(ctx, uri);
+    }
+
+    private static IntPtr GetConditionCondition(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder
+            || (holder.Rule.Kind != CssomRuleKind.Media && holder.Rule.Kind != CssomRuleKind.Supports))
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, holder.Rule.Kind == CssomRuleKind.Media ? holder.Rule.Prelude : CssomCollapseWs(holder.Rule.Prelude));
+    }
+
+    private static IntPtr GetFontFamily(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.FontFeatureValues)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, holder.Rule.FontFamily);
+    }
+
+    private static bool SetFontFamily(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.FontFeatureValues)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        var family = ToManagedString(ctx, value);
+        if (family.Trim().Length == 0)
+        { exception = MakeCssomDOMException(ctx, "SyntaxError", "The font family name is empty."); return false; }
+        holder.Rule.FontFamily = family;
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return true;
+    }
+
+    private static CssomFontMapHolder? CssomFontMapHolderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as CssomFontMapHolder;
+    }
+
+    // One callback serves the six map attributes: the accessed
+    // property name selects the map kind.
+    private static IntPtr GetFontMapByKind(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.FontFeatureValues)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var kind = CssomFontMapKinds.FirstOrDefault(k => k.Equals(FromName(propertyName), StringComparison.Ordinal));
+        if (kind is null)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var bindings = holder.Sheet.Bindings;
+        if (!holder.Sheet.FontMapWrappers.TryGetValue((holder.Rule, kind), out var cached))
+        {
+            cached = JSObjectMake(ctx, bindings.cssFontFeatureValuesMapClass, GCHandle.ToIntPtr(GCHandle.Alloc(new CssomFontMapHolder(holder.Sheet, holder.Rule, kind))));
+            JSValueProtect(ctx, cached);
+            holder.Sheet.FontMapWrappers[(holder.Rule, kind)] = cached;
+        }
+        return cached;
+    }
+
+    private static List<(string Name, List<int> Values)> CssomFontMapEntries(CssomFontMapHolder holder)
+    {
+        if (!holder.Rule.FontMaps.TryGetValue(holder.Map, out var entries))
+        {
+            entries = [];
+            holder.Rule.FontMaps[holder.Map] = entries;
+        }
+        return entries;
+    }
+
+    private static IntPtr GetFontMapSize(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomFontMapHolderOf(obj) is not { } holder) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return JSValueMakeNumber(ctx, CssomFontMapEntries(holder).Count);
+    }
+
+    private static IntPtr MakeNumberArray(IntPtr ctx, List<int> values)
+    {
+        var items = values.Select(v => JSValueMakeNumber(ctx, v)).ToArray();
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * Math.Max(items.Length, 1));
+        try
+        {
+            for (var i = 0; i < items.Length; i++) Marshal.WriteIntPtr(buffer, i * IntPtr.Size, items[i]);
+            var array = JSObjectMakeArray(ctx, (nuint)items.Length, buffer, out _);
+            return array == IntPtr.Zero ? JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _) : array;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static IntPtr CallFontMapGet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomFontMapHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeNull(ctx);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        foreach (var entry in CssomFontMapEntries(holder))
+            if (entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+                return MakeNumberArray(ctx, entry.Values);
+        return JSValueMakeNull(ctx);
+    }
+
+    private static List<int> CssomFontMapValues(IntPtr ctx, IntPtr value)
+    {
+        var values = new List<int>();
+        if (JSValueIsNumber(ctx, value)) { values.Add((int)JSValueToNumber(ctx, value, out _)); return values; }
+        var lengthObj = GetNamedProp(ctx, value, "length");
+        if (lengthObj == IntPtr.Zero) return values;
+        var length = (int)JSValueToNumber(ctx, lengthObj, out _);
+        for (int i = 0; i < length && i < 1024; i++)
+        {
+            var item = JSObjectGetPropertyAtIndex(ctx, value, (uint)i, out _);
+            if (item != IntPtr.Zero) values.Add((int)JSValueToNumber(ctx, item, out _));
+        }
+        return values;
+    }
+
+    private static IntPtr CallFontMapSet(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomFontMapHolderOf(thisObject) is not { } holder)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 2)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'set' on 'CSSFontFeatureValuesMap': 2 arguments required."); return JSValueMakeUndefined(ctx); }
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        var values = CssomFontMapValues(ctx, ReadArg(arguments, 1));
+        var entries = CssomFontMapEntries(holder);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                entries[i] = (entries[i].Name, values);
+                holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+                return JSValueMakeUndefined(ctx);
+            }
+        }
+        entries.Add((name, values));
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallFontMapDelete(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomFontMapHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeBoolean(ctx, false);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        var entries = CssomFontMapEntries(holder);
+        for (int i = 0; i < entries.Count; i++)
+        {
+            if (entries[i].Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            {
+                entries.RemoveAt(i);
+                holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+                return JSValueMakeBoolean(ctx, true);
+            }
+        }
+        return JSValueMakeBoolean(ctx, false);
+    }
+
+    private static IntPtr CallFontMapHas(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomFontMapHolderOf(thisObject) is not { } holder || count < 1) return JSValueMakeBoolean(ctx, false);
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        foreach (var entry in CssomFontMapEntries(holder))
+            if (entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) return JSValueMakeBoolean(ctx, true);
+        return JSValueMakeBoolean(ctx, false);
+    }
+
+    private static CssomRuleDeclarationHolder? CssomRuleDeclarationHolderOf(IntPtr obj)
+    {
+        var priv = JSObjectGetPrivate(obj);
+        if (priv == IntPtr.Zero || !IsLivePrivateData(obj, priv)) return null;
+        return GCHandle.FromIntPtr(priv).Target as CssomRuleDeclarationHolder;
+    }
+
+    private static IntPtr GetRuleStyle(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframe)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        var bindings = holder.Sheet.Bindings;
+        if (!holder.Sheet.RuleStyleWrappers.TryGetValue(holder.Rule, out var cached))
+        {
+            cached = JSObjectMake(ctx, bindings.cssRuleStyleClass, GCHandle.ToIntPtr(GCHandle.Alloc(new CssomRuleDeclarationHolder(holder.Sheet, holder.Rule))));
+            JSValueProtect(ctx, cached);
+            holder.Sheet.RuleStyleWrappers[holder.Rule] = cached;
+        }
+        return cached;
+    }
+
+    private static string CssomRuleStyleKebab(string name) => CamelToKebab(name);
+
+    private static bool SetRuleStyleForward(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleHolderOf(obj) is not { } holder || holder.Rule.Kind != CssomRuleKind.Keyframe)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        var bindings = holder.Sheet.Bindings;
+        if (!holder.Sheet.RuleStyleWrappers.TryGetValue(holder.Rule, out var styleObject))
+        {
+            styleObject = JSObjectMake(ctx, bindings.cssRuleStyleClass, GCHandle.ToIntPtr(GCHandle.Alloc(new CssomRuleDeclarationHolder(holder.Sheet, holder.Rule))));
+            JSValueProtect(ctx, styleObject);
+            holder.Sheet.RuleStyleWrappers[holder.Rule] = styleObject;
+        }
+        return SetRuleStyleText(ctx, styleObject, propertyName, value, out exception);
+    }
+
+    private static IntPtr GetRuleStyleText(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(obj) is not { } holder) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return MakeString(ctx, SerializeCssomDeclarations(holder.Rule.Declarations));
+    }
+
+    private static bool SetRuleStyleText(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(obj) is not { } holder) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return false; }
+        holder.Rule.Declarations = [.. CssStylesheet.ParseDeclarations(ToManagedString(ctx, value))];
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return true;
+    }
+
+    private static IntPtr GetRuleStyleLength(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(obj) is not { } holder) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return JSValueMakeNumber(ctx, holder.Rule.Declarations.Count);
+    }
+
+    private static IntPtr GetRuleStyleParent(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(obj) is not { } holder) { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        return holder.Sheet.Bindings.GetCssomRuleWrapper(ctx, holder.Sheet, holder.Rule);
+    }
+
+    private static bool RuleStyleHasProperty(IntPtr ctx, IntPtr obj, IntPtr name)
+    {
+        if (CssomRuleDeclarationHolderOf(obj) is not { } holder) return false;
+        var prop = FromName(name);
+        if (prop is "cssText" or "length" or "parentRule") return true;
+        if (IsCanonicalIndex(prop, out var index)) return index < (uint)holder.Rule.Declarations.Count;
+        return true;
+    }
+
+    private static IntPtr RuleStyleGetProperty(IntPtr ctx, IntPtr obj, IntPtr name, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(obj) is not { } holder) return IntPtr.Zero;
+        var prop = FromName(name);
+        if (prop is "cssText" or "length" or "parentRule") return IntPtr.Zero;
+        if (prop is "setProperty" or "getPropertyValue" or "getPropertyPriority" or "removeProperty" or "item") return IntPtr.Zero;
+        if (IsCanonicalIndex(prop, out var index) && index < (uint)holder.Rule.Declarations.Count)
+            return MakeString(ctx, holder.Rule.Declarations[(int)index].Property);
+        var kebab = CssomRuleStyleKebab(prop);
+        foreach (var declaration in holder.Rule.Declarations)
+            if (declaration.Property.Equals(kebab, StringComparison.OrdinalIgnoreCase))
+                return MakeString(ctx, declaration.Value);
+        return MakeString(ctx, "");
+    }
+
+    private static bool RuleStyleSetProperty(IntPtr ctx, IntPtr obj, IntPtr name, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(obj) is not { } holder) return false;
+        var prop = FromName(name);
+        if (prop is "setProperty" or "getPropertyValue" or "getPropertyPriority" or "removeProperty" or "item" or "length" or "parentRule") return false;
+        if (prop == "cssText")
+        {
+            holder.Rule.Declarations = [.. CssStylesheet.ParseDeclarations(ToManagedString(ctx, value))];
+            holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+            return true;
+        }
+        CssomRuleStyleSet(holder, CssomRuleStyleKebab(prop), ToManagedString(ctx, value), "");
+        return true;
+    }
+
+    private static void CssomRuleStyleSet(CssomRuleDeclarationHolder holder, string kebab, string value, string priority)
+    {
+        var important = priority.Equals("important", StringComparison.OrdinalIgnoreCase);
+        for (int i = 0; i < holder.Rule.Declarations.Count; i++)
+        {
+            if (holder.Rule.Declarations[i].Property.Equals(kebab, StringComparison.OrdinalIgnoreCase))
+            {
+                if (value.Length == 0) holder.Rule.Declarations.RemoveAt(i);
+                else holder.Rule.Declarations[i] = holder.Rule.Declarations[i] with { Value = value, Important = important };
+                holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+                return;
+            }
+        }
+        if (value.Length > 0)
+        {
+            holder.Rule.Declarations.Add(new CssDeclaration(kebab, value, important));
+            holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        }
+    }
+
+    private static IntPtr CallRuleStyleSetProperty(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(thisObject) is not { } holder)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        if (count < 2)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Failed to execute 'setProperty' on 'CSSStyleDeclaration': 2 arguments required."); return JSValueMakeUndefined(ctx); }
+        var priority = count >= 3 ? ToManagedString(ctx, ReadArg(arguments, 2)) : "";
+        CssomRuleStyleSet(holder, ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant(), ToManagedString(ctx, ReadArg(arguments, 1)), priority);
+        return JSValueMakeUndefined(ctx);
+    }
+
+    private static IntPtr CallRuleStyleGetPropertyValue(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(thisObject) is not { } holder || count < 1) return MakeString(ctx, "");
+        var kebab = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
+        foreach (var declaration in holder.Rule.Declarations)
+            if (declaration.Property.Equals(kebab, StringComparison.OrdinalIgnoreCase))
+                return MakeString(ctx, declaration.Value);
+        return MakeString(ctx, "");
+    }
+
+    private static IntPtr CallRuleStyleGetPropertyPriority(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(thisObject) is not { } holder || count < 1) return MakeString(ctx, "");
+        var kebab = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
+        foreach (var declaration in holder.Rule.Declarations)
+            if (declaration.Property.Equals(kebab, StringComparison.OrdinalIgnoreCase))
+                return MakeString(ctx, declaration.Important ? "important" : "");
+        return MakeString(ctx, "");
+    }
+
+    private static IntPtr CallRuleStyleRemoveProperty(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(thisObject) is not { } holder || count < 1) return MakeString(ctx, "");
+        var kebab = ToManagedString(ctx, ReadArg(arguments, 0)).ToLowerInvariant();
+        for (int i = 0; i < holder.Rule.Declarations.Count; i++)
+        {
+            if (holder.Rule.Declarations[i].Property.Equals(kebab, StringComparison.OrdinalIgnoreCase))
+            {
+                var old = holder.Rule.Declarations[i].Value;
+                holder.Rule.Declarations.RemoveAt(i);
+                holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+                return MakeString(ctx, old);
+            }
+        }
+        return MakeString(ctx, "");
+    }
+
+    private static IntPtr CallRuleStyleItem(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomRuleDeclarationHolderOf(thisObject) is not { } holder || count < 1) return MakeString(ctx, "");
+        var index = (int)JSValueToNumber(ctx, ReadArg(arguments, 0), out _);
+        return (uint)index < (uint)holder.Rule.Declarations.Count ? MakeString(ctx, holder.Rule.Declarations[index].Property) : MakeString(ctx, "");
+    }
+
+    private static IntPtr CallFontMapClear(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (CssomFontMapHolderOf(thisObject) is not { } holder)
+        { exception = MakeNamedErrorStatic(ctx, "TypeError", "Illegal invocation."); return JSValueMakeUndefined(ctx); }
+        CssomFontMapEntries(holder).Clear();
+        holder.Sheet.Bindings.NoteDocumentSheetMutation(holder.Sheet);
+        return JSValueMakeUndefined(ctx);
     }
 
     private static IntPtr GetRuleType(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -942,6 +2667,13 @@ internal sealed partial class DomBindings
             CssomRuleKind.Page => cssPageRuleClass,
             CssomRuleKind.Keyframes => cssKeyframesRuleClass,
             CssomRuleKind.Keyframe => cssKeyframeRuleClass,
+            CssomRuleKind.Import => cssImportRuleClass,
+            CssomRuleKind.Container => cssContainerRuleClass,
+            CssomRuleKind.LayerBlock => cssLayerBlockRuleClass,
+            CssomRuleKind.LayerStatement => cssLayerStatementRuleClass,
+            CssomRuleKind.Scope => cssScopeRuleClass,
+            CssomRuleKind.CounterStyle => cssCounterStyleRuleClass,
+            CssomRuleKind.FontFeatureValues => cssFontFeatureValuesRuleClass,
             _ => cssNamespaceRuleClass,
         };
         var obj = JSObjectMake(ctx, cls, GCHandle.ToIntPtr(GCHandle.Alloc(new CssomRuleHolder(state, rule))));

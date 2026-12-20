@@ -469,14 +469,14 @@ if (JavaScriptCoreEngine.IsAvailable)
         "266: @font-face installs a typed rule with its interface name");
     Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@keyframes spin { from { opacity: 0 } to { opacity: 1 } }'); return s.cssRules[0].type + '|' + s.cssRules[0].constructor.name + '|' + s.cssRules[0].cssText; })()") == "7|CSSKeyframesRule|@keyframes spin {\n  0% { opacity: 0; }\n  100% { opacity: 1; }\n}",
         "266: @keyframes installs a typed rule with normalized keyframe selectors");
-    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@keyframes spin { from { opacity: 0 } to { opacity: 1 } }'); var k = s.cssRules[0]; return (k.cssRules === undefined && true) ? 'yes' : 'no'; })()"),
-        "266: keyframe grouping keeps the slice surface (no nested cssRules yet)");
+    Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@keyframes spin { from { opacity: 0 } to { opacity: 1 } }'); var k = s.cssRules[0]; return ((k.cssRules instanceof CSSRuleList) && k.cssRules.length === 2 && k.length === 2 && k[0].keyText === '0%' && k[1] === k.cssRules[1]) ? 'yes' : 'no'; })()"),
+        "266: keyframe grouping carries the nested list (G2: the slice surface now nests; the lane needs keyframes cssRules)");
     Check(B266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@page { color: red }'); var p = s.cssRules[0]; return (p.type === 6 && (p instanceof CSSPageRule) && p.cssText.indexOf('@page') === 0) ? 'yes' : 'no'; })()"),
         "266: @page installs a typed rule");
     Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@media !!! { div{color:red} }'); return s.cssRules[0].cssText; })()") == "@media not all {\n  div { color: red; }\n}",
         "266: an unparseable @media prelude normalizes to not all");
-    Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@namespace url(http://www.w3.org/1999/xhtml); div{color:red}'); return s.cssRules.length + '|' + s.cssRules[0].type + '|' + s.cssRules[0].cssText; })()") == "2|10|@namespace url(http://www.w3.org/1999/xhtml);",
-        "266: @namespace survives as a typed rule ahead of the style rule");
+    Check(S266("(function(){ var s = new CSSStyleSheet(); s.replaceSync('@namespace url(http://www.w3.org/1999/xhtml); div{color:red}'); return s.cssRules.length + '|' + s.cssRules[0].type + '|' + s.cssRules[0].cssText; })()") == "2|10|@namespace url(\"http://www.w3.org/1999/xhtml\");",
+        "266: @namespace survives as a typed rule ahead of the style rule (G2: the URL serializes quoted, per the lane)");
     view266.Evaluate("window.__l266 = new CSSStyleSheet(); window.__list266 = window.__l266.cssRules; window.__l266.replaceSync('div{color:red}');");
     Check(B266("(function(){ return (window.__list266.length === 1 && window.__list266 === window.__l266.cssRules && window.__list266[0].cssText === 'div { color: red; }') ? 'yes' : 'no'; })()"),
         "266: the cssRules list is live: a pre-replace reference sees the installed rules (ED 6.1.2 note)");
@@ -1101,5 +1101,145 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
     Console.WriteLine("Browser property-tail checks passed");
 }
 else Console.WriteLine("293: skipped (no Lexbor/JSC)");
+    }
+
+    // 373: document sheets (G2, the sheet-model tranche). The
+    // <style> sheet surface the CSSOM lane measures: a live
+    // document-ordered document.styleSheets (StyleSheetList,
+    // same object every read), element.sheet identity (same
+    // object as the list entry, stable across text edits that
+    // reparse underneath), and the nested rule list with its
+    // mutation pair on grouping rules. New rule kinds (import,
+    // container, layer block/statement, scope, counter-style,
+    // font-feature-values with its value maps) serialize in the
+    // measured shape; insertRule takes an optional index
+    // (a one-argument insert prepends), parses a single rule
+    // with EOF tolerance for the missing ';', and rejects the
+    // @import-after-style window; appendRule appends exactly
+    // one clean keyframe rule and ignores the rest; keyText
+    // validates and normalizes numerically; selectorText sets
+    // validate and ignore the invalid silently; a dynamic
+    // <style> with @import settles load through the host once
+    // its imports resolve. Expected values come from the lane
+    // files and the rig probes (see the G2 report); the two
+    // remaining lane gaps stay out: CSS.supports is absent by
+    // contract, and namespace selectors apply in no cascade
+    // (the engine parser has no namespace syntax; its gitlink
+    // stays pinned this round).
+    internal static async Task Section373()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var view373 = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    await view373.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<style id=\"a\">@namespace svg url(http://s);"
+        + "@import url(\"data:text/css,\") layer(foo) screen;"
+        + "div { color: green; }"
+        + "@media screen { p { x: y; } }"
+        + "@supports (display: grid) { span { z: w; } }"
+        + "@keyframes kf { from { opacity: 0; } }"
+        + "@font-face { font-family: f; }"
+        + "@page { color: red; }"
+        + "@container side (min-width: 1px) { b { q: v; } }"
+        + "@layer a, b;"
+        + "@layer l1 { i { j: k; } }"
+        + "@scope (div) { u { v: w; } }"
+        + "@counter-style cs { system: cyclic; }"
+        + "@font-feature-values ff { @annotation { x: 1 2; } }</style>"
+        + "<div id=\"t\">t</div>"));
+    await view373.RunScriptsAsync();
+    string S373(string s) => view373.Evaluate(s) as string ?? "";
+    bool B373(string s) => S373(s) == "yes";
+    async Task<bool> WaitFor373(Func<bool> condition)
+    {
+        // The 155 shape: drain queued host tasks (the import
+        // expansion completion) every poll, so the wait holds
+        // in every regime, owner pump or not.
+        for (var i = 0; i < 200; i++)
+        {
+            view373.PumpScriptTasks();
+            if (condition()) return true;
+            await Task.Delay(10);
+        }
+        view373.PumpScriptTasks();
+        return condition();
+    }
+    view373.Relayout(1280, 1600);
+    Check(S373("document.styleSheets.length + \"\"") == "1",
+        "373: document.styleSheets lists the document's style element");
+    Check(B373("(function(){ var s = document.styleSheets; return (s instanceof StyleSheetList) && (s === document.styleSheets) && (typeof s.item === 'function') && (s.item(0) === s[0]) ? 'yes' : 'no'; })()"),
+        "373: the list is a live StyleSheetList, same object every read, item() matches indexing");
+    Check(B373("(function(){ var el = document.getElementById('a'); return (document.styleSheets[0] === el.sheet && el.sheet === el.sheet) ? 'yes' : 'no'; })()"),
+        "373: element.sheet is the list entry, stable across reads");
+    Check(B373("(function(){ var s = document.createElement('style'); s.textContent = 'div{color:green}'; document.head.appendChild(s); var a = s.sheet; s.textContent = 'p{color:red}'; var r = (a === s.sheet && s.sheet.cssRules.length === 1); s.remove(); return r ? 'yes' : 'no'; })()"),
+        "373: the sheet object survives a text edit that reparses underneath");
+    Check(S373("(function(){ var s = document.getElementById('a').sheet; var t = []; for (var i = 0; i < s.cssRules.length; i++) t.push(s.cssRules[i].type); return t.join(','); })()") == "10,3,1,4,12,7,5,6,0,0,0,0,11,14",
+        "373: every rule kind carries its type (namespace 10, import 3, supports 12, keyframes 7, keyframe 8, counter-style 11, font-feature-values 14, layer/scope/container 0)");
+    Check(B373("(function(){ var r = document.getElementById('a').sheet.cssRules; return (r[0] instanceof CSSNamespaceRule) && (r[1] instanceof CSSImportRule) && (r[2] instanceof CSSStyleRule) && (r[3] instanceof CSSMediaRule) && (r[4] instanceof CSSSupportsRule) && (r[5] instanceof CSSKeyframesRule) && (r[6] instanceof CSSFontFaceRule) && (r[7] instanceof CSSPageRule) && (r[8] instanceof CSSContainerRule) && (r[9] instanceof CSSLayerStatementRule) && (r[10] instanceof CSSLayerBlockRule) && (r[11] instanceof CSSScopeRule) && (r[12] instanceof CSSCounterStyleRule) && (r[13] instanceof CSSFontFeatureValuesRule) ? 'yes' : 'no'; })()"),
+        "373: every rule answers its interface, each an instanceof CSSRule");
+    Check(B373("(function(){ var r = document.getElementById('a').sheet.cssRules; return (r[3] instanceof CSSConditionRule) && (r[4] instanceof CSSConditionRule) && (r[8] instanceof CSSConditionRule) && (r[3] instanceof CSSRule) ? 'yes' : 'no'; })()"),
+        "373: media, supports and container answer the abstract CSSConditionRule");
+    Check(S373("(function(){ return document.getElementById('a').sheet.cssRules[1].cssText; })()") == "@import url(\"data:text/css,\") layer(foo) screen;",
+        "373: @import serializes url-quoted with its layer and media");
+    Check(S373("(function(){ var r = document.getElementById('a').sheet.cssRules[1]; return r.layerName + '|' + (r.media === r.styleSheet.media) + ':' + r.media.mediaText; })()") == "foo|true:screen",
+        "373: layerName reads, and rule.media is the imported sheet's media object");
+    Check(B373("(function(){ return document.getElementById('a').sheet.ownerNode === document.getElementById('a') ? 'yes' : 'no'; })()"),
+        "373: a document sheet's ownerNode is its style element");
+    Check(S373("(function(){ var m = document.getElementById('a').sheet.cssRules[3]; return m.conditionText + '|' + m.cssRules.length + '|' + m.cssRules[0].cssText; })()") == "screen|1|p { x: y; }",
+        "373: grouping rules carry a nested CSSRuleList with the children");
+    Check(B373("(function(){ var m = document.getElementById('a').sheet.cssRules[3]; return (m.cssRules instanceof CSSRuleList) && (m.cssRules.item(0) === m.cssRules[0]) ? 'yes' : 'no'; })()"),
+        "373: the nested list is a CSSRuleList with a working item()");
+    Check(S373("(function(){ var k = document.getElementById('a').sheet.cssRules[5]; return k.name + '|' + k.cssRules.length + '|' + k.cssRules[0].keyText + '|' + k.cssRules[0].style.opacity; })()") == "kf|1|0%|0",
+        "373: keyframes name, children, keyText and the keyframe style declaration read");
+    Check(S373("(function(){ var c = document.getElementById('a').sheet.cssRules[8]; return c.containerName + '|' + c.containerQuery + '|' + c.conditionText; })()") == "side|(min-width: 1px)|side (min-width: 1px)",
+        "373: container name, query and condition read");
+    Check(S373("(function(){ var f = document.getElementById('a').sheet.cssRules[13]; return f.type + '|' + f.fontFamily + '|' + f.annotation.size + '|' + f.annotation.get('x'); })()") == "14|ff|1|1,2",
+        "373: font-feature-values type, family and value maps read");
+    Check(S373("(function(){ var f = document.getElementById('a').sheet.cssRules[13]; f.annotation.set('y', [3, 4]); var a = '' + f.annotation.get('y'); var h = f.annotation.has('y'); f.annotation.delete('y'); var h2 = f.annotation.has('y'); f.annotation.clear(); return a + '|' + h + '|' + h2 + '|' + f.annotation.size; })()") == "3,4|true|false|0",
+        "373: value maps set, get, has, delete and clear live");
+    Check(S373("(function(){ var s = document.getElementById('a').sheet; return s.cssRules[9].cssText + '|' + s.cssRules[12].cssText; })()") == "@layer a, b;|@counter-style cs { system: cyclic; }",
+        "373: layer statements and counter-style rules serialize");
+    Check(S373("(function(){ var r = document.getElementById('a').sheet.cssRules; return (r[0].prefix + '|' + r[0].namespaceURI + '|' + r[0].cssText); })()") == "svg|http://s|@namespace svg url(\"http://s\");",
+        "373: namespace prefix, URI and quoted-URL serialization read");
+    Check(S373("'' + [CSSRule.SUPPORTS_RULE, CSSRule.KEYFRAMES_RULE, CSSRule.KEYFRAME_RULE, CSSRule.COUNTER_STYLE_RULE, CSSRule.FONT_FEATURE_VALUES_RULE].join(',')") == "12,7,8,11,14",
+        "373: the CSSRule constants cover the new kinds");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = 'div{}'; document.head.appendChild(s); var i = s.sheet.insertRule('p { color: red; }'); var n = s.sheet.cssRules.length; var kill = (function(){ s.remove(); return 'x'; })(); return i + ':' + n; })()") == "0:2",
+        "373: insertRule with no index prepends");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = ''; document.head.appendChild(s); try { s.sheet.insertRule('@import \"data:text/css,\"', 0); var c = s.sheet.cssRules[0].cssText; var p = (s.sheet.cssRules[0].styleSheet.parentStyleSheet === s.sheet); s.remove(); return c + '|' + p; } catch (e) { s.remove(); return 'THROW ' + e.name; } })()") == "@import url(\"data:text/css,\");|true",
+        "373: insertRule tolerates the missing semicolon; the imported sheet links parentStyleSheet");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = 'div{}'; document.head.appendChild(s); var o = ''; try { s.sheet.insertRule('@import \"u\"', 1); } catch (e) { o += e.name + ';'; } try { s.sheet.insertRule('!!!'); } catch (e) { o += e.name + ';'; } try { s.sheet.deleteRule(9); } catch (e) { o += e.name; } s.remove(); return o; })()") == "HierarchyRequestError;SyntaxError;IndexSizeError",
+        "373: insertRule/deleteRule reject the import window, garbage and range");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = '@media screen{div{color:green}}'; document.head.appendChild(s); var m = s.sheet.cssRules[0]; m.insertRule('p{color:red}'); m.deleteRule(0); var r = m.cssRules.length + ':' + m.cssRules[0].cssText; s.remove(); return r; })()") == "1:div { color: green; }",
+        "373: grouping insertRule/deleteRule mutate the nested list");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = '@keyframes t{from{opacity:0}}'; document.head.appendChild(s); var k = s.sheet.cssRules[0]; k.appendRule('50%{opacity:.5}'); var f = k.findRule('50%').cssText; var l = k.length + ':' + k[0].keyText + ':' + k[1].keyText; k.deleteRule('50%'); var d = k.length; s.remove(); return f + '|' + l + '|' + d; })()") == "50% { opacity: .5; }|2:0%:50%|1",
+        "373: keyframes appendRule, indexed access, last-match findRule and keyed deleteRule");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = '@keyframes t{from{opacity:0}}'; document.head.appendChild(s); var k = s.sheet.cssRules[0]; k.appendRule('from { opacity: 0 } garbage'); k.appendRule('from{x:y}to{a:b}'); var r = k.length; s.remove(); return '' + r; })()") == "1",
+        "373: appendRule silently ignores trailing garbage and multi-rule input");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = 'div{color:green}'; document.head.appendChild(s); var r = s.sheet.cssRules[0]; var a = r.selectorText; r.selectorText = 'p.q  '; var b = r.selectorText; r.selectorText = '!!!'; var c = r.selectorText; s.remove(); return a + '|' + b + '|' + c; })()") == "div|p.q|p.q",
+        "373: selectorText reads, sets normalized, and ignores the invalid silently");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = 'p{color:rgb(7, 7, 7)}'; document.head.appendChild(s); window.__r373 = s.sheet.cssRules[0]; window.__s373 = s; return getComputedStyle(document.getElementById('t')).color; })()") == "green",
+        "373: the paragraph-only rule leaves the div #t on the fixture green");
+    view373.Evaluate("window.__r373.selectorText = '#t'; 'ok';");
+    view373.Relayout(1280, 1600);
+    Check(S373("(function(){ var c = getComputedStyle(document.getElementById('t')).color; window.__s373.remove(); window.__r373 = null; window.__s373 = null; return c; })()") == "rgb(7, 7, 7)",
+        "373: a selectorText write reaches the cascade at the next style pass (relayout between, as in 275)");
+    view373.Evaluate("(function(){ var st = document.createElement('style'); st.textContent = '@media all{#t{color:rgb(1,2,3)}}'; document.head.appendChild(st); var m = st.sheet.cssRules[0]; m.insertRule('#t{color:rgb(9, 9, 9)}', 1); window.__st373 = st; return 'ok'; })();");
+    view373.Relayout(1280, 1600);
+    Check(S373("(function(){ var c = getComputedStyle(document.getElementById('t')).color; window.__st373.remove(); window.__st373 = null; return c; })()") == "rgb(9, 9, 9)",
+        "373: a grouping insertRule reaches the cascade at the next style pass (relayout between, as in 275)");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = '@keyframes t{from{opacity:0}to{opacity:1}}'; document.head.appendChild(s); var k0 = s.sheet.cssRules[0].cssRules[0]; var k1 = s.sheet.cssRules[0].cssRules[1]; var r = (typeof k0.style) + ':' + (k0.style instanceof CSSStyleDeclaration) + ':' + k0.style.opacity; k0.style.opacity = '0.5'; k1.style = 'opacity: 0.9'; var o = k0.style.opacity + ':' + k1.style.opacity; s.remove(); return r + '|' + o; })()") == "object:true:0|0.5:0.9",
+        "373: keyframe style reads, writes and putforward-forwards cssText");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = '@keyframes q{from{a:b}}'; document.head.appendChild(s); var k = s.sheet.cssRules[0].cssRules[0]; var o = ''; try { k.keyText = '10%'; o += k.keyText + ';'; } catch (e) { o += 'THROW;'; } try { k.keyText = 'invalid'; o += 'nothrow;'; } catch (e) { o += e.name + ';'; } o += k.keyText; try { k.keyText = '.5%, To'; o += '|' + k.keyText; } catch (e) { o += '|THROW'; } s.remove(); return o; })()") == "10%;SyntaxError;10%|0.5%, 100%",
+        "373: keyText sets validate and normalize, invalid sets throw and keep");
+    Check(S373("(function(){ var s = document.createElement('style'); s.textContent = '@keyframes q{from{a:b}}'; document.head.appendChild(s); var k = s.sheet.cssRules[0]; var nb = (k.name = 'nb'); var ib = (k.name = 'initial'); s.remove(); return nb + '|' + ib + '|' + k.cssText; })()") == "nb|initial|@keyframes \"initial\" {\n  0% { a: b; }\n}",
+        "373: keyframes names serialize bare, reserved names quoted");
+    Check(B373("(function(){ var s = document.createElement('style'); s.textContent = '@import \"data:text/css,\" layer;'; window.__imp373 = 'no'; s.onload = function(){ window.__imp373 = 'load'; }; s.onerror = function(){ window.__imp373 = 'err'; }; document.head.appendChild(s); return 'yes'; })()")
+        && await WaitFor373(() => S373("window.__imp373") == "load"),
+        "373: a dynamic style with @import settles load once its imports resolve");
+    Check(B373("(function(){ var s = document.createElement('style'); s.textContent = 'div{}'; document.head.appendChild(s); try { s.sheet.insertRule('@import \"u\"', 1); } catch (e) { } s.remove(); var t = document.createElement('style'); t.textContent = '@keyframes t{from{opacity:0}to{opacity:1}}'; document.head.appendChild(t); var k = t.sheet.cssRules[0]; var f1 = k.findRule('0%'); var f2 = k.findRule('0%'); t.remove(); return (f1 === f2 && f1.cssText === '0% { opacity: 0; }') ? 'yes' : 'no'; })()"),
+        "373: findRule returns the last match with a stable wrapper");
+    Console.WriteLine("document sheet checks passed");
+}
+else Console.WriteLine("373: skipped (no Lexbor/JSC)");
     }
 }

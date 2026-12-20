@@ -460,6 +460,41 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
         }
     }
 
+    /// <summary>Settles a dynamic style element's @import fetch
+    /// (the view's dynamic-stylesheet path calls this when the
+    /// element's imports resolve): the bindings deliver the
+    /// element's load or error event on the page scheduler.
+    /// Mirrors NotifyLinkSettled (same scheduler, same
+    /// once-per-source dedupe, same detached/changed-text
+    /// guards).</summary>
+    public void NotifyStyleSettled(BrowserDocument.Node node, string text, bool success)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(text);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.NotifyStyleSettled(node, text, success);
+        }
+    }
+
+    /// <summary>Opens a new load cycle for a style element's text
+    /// (the host's dynamic-stylesheet path calls this when it
+    /// starts an import expansion): the bindings' delivered
+    /// record for the (element, text) pair is cleared, so the new
+    /// cycle's settle fires its own event. Mirrors
+    /// ResetLinkLoad.</summary>
+    public void ResetStyleLoad(BrowserDocument.Node node, string text)
+    {
+        ArgumentNullException.ThrowIfNull(node);
+        ArgumentNullException.ThrowIfNull(text);
+        lock (gate)
+        {
+            if (disposed) return;
+            dom?.ResetStyleLoad(node, text);
+        }
+    }
+
     /// <summary>Settles an img's current-source load (the view's
     /// image collection calls this once per settled node): the
     /// bindings deliver the element's load or error event on the

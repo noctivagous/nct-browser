@@ -771,6 +771,41 @@ internal sealed partial class DomBindings
         linkLoadsDelivered.Remove(node.Id + "\n" + href);
     }
 
+    // ---- style load/error delivery (G2: dynamic <style> @import) ----
+    // A dynamic style element whose text carries @import settles
+    // through the engine once its imports resolve: the bindings
+    // deliver the element's load or error event on the page
+    // scheduler, once per (element, text), like the link path.
+    // A text edit mid-flight retires the cycle (the completion
+    // revalidates the text), and an override change revalidates
+    // against the override.
+    private readonly HashSet<string> styleLoadsDelivered = new(StringComparer.Ordinal);
+
+    public void NotifyStyleSettled(BrowserDocument.Node node, string text, bool success)
+    {
+        scheduler.Post(() =>
+        {
+            if (disposed) return;
+            if (!ReferenceEquals(document.GetById(node.Id), node)) return;
+            string current;
+            if (styleOverrideText.TryGetValue(node.Id, out var overridden)) current = overridden;
+            else current = TextContentOf(document, node);
+            if (!string.Equals(current, text, StringComparison.Ordinal)) return;
+            if (!styleLoadsDelivered.Add(node.Id + "\n" + text)) return;
+            DispatchScriptEvent(node, success ? "load" : "error");
+        });
+    }
+
+    internal void ResetStyleLoad(BrowserDocument.Node node, string text)
+    {
+        styleLoadsDelivered.Remove(node.Id + "\n" + text);
+    }
+
+    // The script-override texts the host applied (mirrors the
+    // host's override map for settle validation): set alongside
+    // every bridge push, cleared with it.
+    private readonly Dictionary<string, string> styleOverrideText = new(StringComparer.Ordinal);
+
     /// <summary>Opens a new load cycle for (element, src): the
     /// host's image collection calls this when a source change
     /// sends the node back to fetch, clearing the pair's delivered
@@ -1728,6 +1763,14 @@ internal sealed partial class DomBindings
         }
         if (JSValueToBoolean(ctx, GetNamedProp(ctx, obj, "__nctDetachedDocument")))
             return JSValueMakeBoolean(ctx, name is "EventTarget" or "Node" or "Document");
+        // Rule declaration objects carry a rule holder, not a
+        // Target: they answer CSSStyleDeclaration here, before the
+        // Target-based arms below (which they never reach).
+        if (name == "CSSStyleDeclaration")
+        {
+            try { if (CssomRuleDeclarationHolderOf(obj) is not null) return JSValueMakeBoolean(ctx, true); }
+            catch (InvalidCastException) { }
+        }
         // Node wrappers carry a Target in their private data and
         // event objects an EventState; SafeTargetOf (not the blind
         // TargetOf: it AVs on stale private data, which no catch
@@ -1855,18 +1898,35 @@ internal sealed partial class DomBindings
             try { return JSValueMakeBoolean(ctx, CssomSheetOf(obj) is not null); }
             catch (InvalidCastException) { return JSValueMakeBoolean(ctx, false); }
         }
-        if (name is "CSSRule" or "CSSStyleRule" or "CSSMediaRule" or "CSSSupportsRule" or "CSSFontFaceRule" or "CSSPageRule" or "CSSKeyframesRule" or "CSSKeyframeRule" or "CSSNamespaceRule")
+        if (name is "CSSRule" or "CSSStyleRule" or "CSSMediaRule" or "CSSSupportsRule" or "CSSFontFaceRule" or "CSSPageRule" or "CSSKeyframesRule" or "CSSKeyframeRule" or "CSSNamespaceRule"
+            or "CSSImportRule" or "CSSContainerRule" or "CSSLayerBlockRule" or "CSSLayerStatementRule" or "CSSScopeRule" or "CSSCounterStyleRule" or "CSSConditionRule"
+            or "CSSFontFeatureValuesRule")
         {
             CssomRuleHolder? ruleHolder;
             try { ruleHolder = CssomRuleHolderOf(obj); }
             catch (InvalidCastException) { return JSValueMakeBoolean(ctx, false); }
             if (ruleHolder is null) return JSValueMakeBoolean(ctx, false);
             if (name == "CSSRule") return JSValueMakeBoolean(ctx, true);
+            // CSSConditionRule is the abstract grouping parent
+            // (media, supports, container): no rule carries the
+            // name directly.
+            if (name == "CSSConditionRule")
+                return JSValueMakeBoolean(ctx, ruleHolder.Rule.Kind is CssomRuleKind.Media or CssomRuleKind.Supports or CssomRuleKind.Container);
             return JSValueMakeBoolean(ctx, CssomRuleInterfaceName(ruleHolder.Rule.Kind) == name);
         }
         if (name == "CSSRuleList")
         {
-            try { return JSValueMakeBoolean(ctx, CssomRuleListHolderOf(obj) is not null); }
+            try { return JSValueMakeBoolean(ctx, CssomRuleListHolderOf(obj) is not null || CssomChildListHolderOf(obj) is not null); }
+            catch (InvalidCastException) { return JSValueMakeBoolean(ctx, false); }
+        }
+        if (name == "StyleSheetList")
+        {
+            try { return JSValueMakeBoolean(ctx, CssomSheetListHolderOf(obj) is not null); }
+            catch (InvalidCastException) { return JSValueMakeBoolean(ctx, false); }
+        }
+        if (name == "CSSFontFeatureValuesMap")
+        {
+            try { return JSValueMakeBoolean(ctx, CssomFontMapHolderOf(obj) is not null); }
             catch (InvalidCastException) { return JSValueMakeBoolean(ctx, false); }
         }
         if (name == "MediaList")

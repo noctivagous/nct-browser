@@ -173,4 +173,14 @@ public interface IPageNetworkBridge
     /// ignores the notification: a host with no cascade of its own
     /// has nothing to refresh.</summary>
     void AdoptedStyleSheetsChanged() { }
+
+    /// <summary>Pushes a script-mutated document sheet's serialized
+    /// text to the host (G2): a CSSOM insertRule/deleteRule or
+    /// selector/name/media write on a &lt;style&gt; sheet. The host
+    /// stores it as the element's override and applies it to the
+    /// cascade synchronously, so the next computed-style read
+    /// observes the mutation; a null text clears the override
+    /// (the element's text changed, superseding script edits).
+    /// The default ignores the notification.</summary>
+    void SetDocumentSheetOverride(string nodeId, string? cssText) { }
 }
