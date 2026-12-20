@@ -540,6 +540,9 @@ internal sealed partial class DomBindings
             "responseStaticJson" => bindings.ResponseStaticJson(ctx, host, args),
             "collectionItem" => bindings.CollectionItemCall(ctx, host, args),
             "collectionNamedItem" => bindings.CollectionNamedItemCall(ctx, host, args),
+            "collectionItemProto" => bindings.CollectionItemCallProto(ctx, thisObject, args),
+            "collectionNamedItemProto" => bindings.CollectionNamedItemCallProto(ctx, thisObject, args),
+            "collectionLengthProtoGet" => bindings.CollectionLengthGetProto(ctx, thisObject),
             "namedNodeMapItem" => bindings.NamedNodeMapItemCall(ctx, host, args),
             "classListAdd" => bindings.ClassListAddCall(ctx, host, args),
             "classListRemove" => bindings.ClassListRemoveCall(ctx, host, args),
@@ -1497,11 +1500,54 @@ internal sealed partial class DomBindings
         DefineSymbolProperty(htmlCollectionPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
         DefineSymbolProperty(htmlAllCollectionPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
         DefineSymbolProperty(namedNodeMapPrototype, "Symbol.iterator", arrayValuesIntrinsic, writable: true, enumerable: false);
+        InstallCollectionNamedSurface();
         DefineSymbolProperty(domTokenListPrototype, "Symbol.toStringTag", MakeString(context, "DOMTokenList"), writable: false, enumerable: false);
         DefineSymbolProperty(nodeListPrototype, "Symbol.toStringTag", MakeString(context, "NodeList"), writable: false, enumerable: false);
         DefineSymbolProperty(htmlCollectionPrototype, "Symbol.toStringTag", MakeString(context, "HTMLCollection"), writable: false, enumerable: false);
         DefineSymbolProperty(htmlAllCollectionPrototype, "Symbol.toStringTag", MakeString(context, "HTMLAllCollection"), writable: false, enumerable: false);
         DefineSymbolProperty(namedNodeMapPrototype, "Symbol.toStringTag", MakeString(context, "NamedNodeMap"), writable: false, enumerable: false);
+    }
+
+    // G5: the HTMLCollection named surface on the prototype.
+    // item / namedItem ride the prototype as enumerable methods
+    // and length as an enumerable accessor, so for-in sees exactly
+    // indices plus the interface members while getOwnPropertyNames
+    // stays indices plus the supported names (LegacyUnenumerable
+    // NamedProperties). Reads still resolve through the instance
+    // class callbacks first, so behavior is unchanged; the
+    // prototype members are enumeration filler plus fallback. The
+    // constructor is demoted to non-enumerable on this prototype
+    // only (other interface prototypes keep today's shape) so it
+    // does not leak into the legacy for-in order.
+    private void InstallCollectionNamedSurface()
+    {
+        if (collectionStoreHelper == IntPtr.Zero)
+            collectionStoreHelper = EvaluateFunction("((function (o, n, v) { Object.defineProperty(o, n, { value: v, writable: true, enumerable: true, configurable: true }); }))");
+        if (collectionSyncHelper == IntPtr.Zero)
+            collectionSyncHelper = EvaluateFunction("((function (o, n, v) { Object.defineProperty(o, n, { value: v, writable: false, enumerable: false, configurable: true }); }))");
+        if (collectionNeutralizeHelper == IntPtr.Zero)
+            collectionNeutralizeHelper = EvaluateFunction("((function (o, n, v) { Object.defineProperty(o, n, { value: v }); }))");
+        SetProp(htmlCollectionPrototype, "item", MakeHostFunction("collectionItemProto"));
+        SetProp(htmlCollectionPrototype, "namedItem", MakeHostFunction("collectionNamedItemProto"));
+        DefineAccessor(htmlCollectionPrototype, "length", MakeHostFunction("collectionLengthProtoGet"), IntPtr.Zero);
+        MakeNonEnumerable(htmlCollectionPrototype, "constructor");
+    }
+
+    private void MakeNonEnumerable(IntPtr obj, string name)
+    {
+        // The C API put never changes attributes on an existing
+        // property, so redefining needs delete + define. The sync
+        // shape ({writable:false, enumerable:false,
+        // configurable:true}) is close enough for an interface
+        // constructor (only enumerability is observed anywhere).
+        var jsName = JSStringCreateWithUTF8CString(name);
+        try
+        {
+            var current = JSObjectGetProperty(context, obj, jsName, out _);
+            if (JSObjectDeleteProperty(context, obj, jsName, out _))
+                CallStoreHelper(collectionSyncHelper, obj, name, current);
+        }
+        finally { JSStringRelease(jsName); }
     }
 
     private void DefineSymbolProperty(IntPtr obj, string symbolExpression, IntPtr value, bool writable, bool enumerable)
@@ -2746,6 +2792,7 @@ internal sealed partial class DomBindings
             ("createAttributeNS", CallCreateAttributeNS, 2),
             ("getElementsByTagName", CallGetElementsByTagName, 1),
             ("getElementsByClassName", CallGetElementsByClassName, 1),
+            ("getElementsByName", CallGetElementsByName, 1),
             ("getElementsByTagNameNS", CallGetElementsByTagNameNS, 2),
             ("getAnimations", CallDocumentGetAnimations, 0),
             ("adoptNode", CallAdoptNode, 1),

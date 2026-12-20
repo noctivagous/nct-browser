@@ -711,6 +711,8 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callDetachedReplaceChild = CallDetachedReplaceChild;
     private static readonly SetPropertyCallback setDetachedBody = SetDetachedBody;
     private static readonly GetPropertyCallback getDocumentScripts = GetDocumentScripts;
+    private static readonly GetPropertyCallback getDocumentImages = GetDocumentImages;
+    private static readonly GetPropertyCallback getDocumentForms = GetDocumentForms;
     private static readonly GetPropertyCallback getDocumentReadyState = GetDocumentReadyState;
     private static readonly GetPropertyCallback getDocumentVisibilityState = GetDocumentVisibilityState;
     private static readonly CallAsFunctionCallback callDocumentHasFocus = CallDocumentHasFocus;
@@ -727,6 +729,9 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callGetElementsByClassName = CallGetElementsByClassName;
     private static readonly GetPropertyCallback getCollectionProperty = CollectionGetProperty;
     private static readonly HasPropertyCallback hasCollectionProperty = CollectionHasProperty;
+    private static readonly SetPropertyCallback setCollectionProperty = CollectionSetProperty;
+    private static readonly DeletePropertyCallback deleteCollectionProperty = CollectionDeleteProperty;
+    private static readonly GetPropertyNamesCallback getCollectionPropertyNames = CollectionGetPropertyNames;
     private static readonly GetPropertyCallback getNamedNodeMapProperty = NamedNodeMapGetProperty;
     private static readonly HasPropertyCallback hasNamedNodeMapProperty = NamedNodeMapHasProperty;
     private static readonly HasPropertyCallback hasClassListProperty = ClassListHasProperty;
@@ -1334,6 +1339,16 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr arrayForEachIntrinsic;
     private IntPtr symbolDefineHelper;
     private IntPtr accessorDefineHelper;
+    // G5: the collection storage writers, captured at realm init
+    // before page script can patch Object.defineProperty. The
+    // store shape defines plain data properties (writable,
+    // enumerable, configurable: the default-put shape); the sync
+    // shape defines legacy named properties (readonly,
+    // non-enumerable, configurable); the neutralize shape updates
+    // only the value, keeping whatever attributes storage holds.
+    private IntPtr collectionStoreHelper;
+    private IntPtr collectionSyncHelper;
+    private IntPtr collectionNeutralizeHelper;
     // Rooting for the A3.3 registry adapters: every adapter
     // delegate handed to JSObjectMakeFunctionWithCallback is held
     // here for the bindings' lifetime (the same discipline as
@@ -3491,6 +3506,17 @@ internal sealed partial class DomBindings : IDisposable
         public string Query = query;
         public IntPtr ItemFn;
         public IntPtr NamedItemFn;
+        // G5: names this reconciler has mirrored into object
+        // storage (tag/class/htmlimg kinds). Reads always resolve
+        // live; the sets exist so access can tell a mirrored name
+        // (serve live, refuse delete) from a user-owned name (fall
+        // through to storage, converge on delete). PutNames holds
+        // names the emulated put stored (defineProperty expandos
+        // are invisible to native code, so absence from both sets
+        // with a supported name means user-defined-by-define).
+        public readonly HashSet<string> SyncedNames = new(StringComparer.Ordinal);
+        public readonly HashSet<string> PutNames = new(StringComparer.Ordinal);
+        public readonly HashSet<string> ShadowedNames = new(StringComparer.Ordinal);
 
         public IReadOnlyList<BrowserDocument.Node> Current()
         {
@@ -3516,6 +3542,14 @@ internal sealed partial class DomBindings : IDisposable
                 if (Query == "*") return all.ToArray();
                 return all.Where(n => string.Equals(n.Name, Query,
                     n.Namespace is null or "http://www.w3.org/1999/xhtml" ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)).ToArray();
+            }
+            if (Kind == "htmlimg")
+            {
+                // G5: document.images -- HTML img elements only (a
+                // foreign-namespace img or an input[type=image] is
+                // not a member).
+                return all.Where(n => string.Equals(n.Name, "img", StringComparison.OrdinalIgnoreCase)
+                    && (n.Namespace is null or "" or "http://www.w3.org/1999/xhtml")).ToArray();
             }
             if (Kind == "tagns")
             {
@@ -5828,8 +5862,11 @@ internal sealed partial class DomBindings : IDisposable
         public BrowserDocument.Node? Scope;
         public IntPtr[]? Items;
         public IntPtr ItemFn;
-        public int Count => Items is not null ? Items.Length : Scope!.Children.Count;
-        public IntPtr ValueAt(int index) => Items is not null ? Items[index] : Bindings.WrapNode(Scope!.Children[index]);
+        // G5: an optional live query backing getElementsByName
+        // (re-evaluated on every access, so the list stays live).
+        public Func<IReadOnlyList<BrowserDocument.Node>>? LiveQuery;
+        public int Count => LiveQuery is not null ? LiveQuery().Count : Items is not null ? Items.Length : Scope!.Children.Count;
+        public IntPtr ValueAt(int index) => LiveQuery is not null ? Bindings.WrapNode(LiveQuery()[index]) : Items is not null ? Items[index] : Bindings.WrapNode(Scope!.Children[index]);
     }
 
 
@@ -7905,6 +7942,7 @@ internal sealed partial class DomBindings : IDisposable
     // functions, with no read of the page-visible Promise global.
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeDeferredPromise(IntPtr ctx, out IntPtr resolve, out IntPtr reject, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSObjectDeleteProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectGetPropertyAtIndex(IntPtr ctx, IntPtr obj, uint index, out IntPtr exception);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] private static extern IntPtr JSObjectMakeConstructor(IntPtr ctx, IntPtr jsClass, CallAsConstructorCallback constructor);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)] [return: MarshalAs(UnmanagedType.I1)] private static extern bool JSValueIsNumber(IntPtr ctx, IntPtr value);

@@ -300,4 +300,74 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("159: skipped (no Lexbor/JSC)");
     }
+
+    // ---- 376. document named-getter surface (G5 tranche) ----
+    // document.getElementsByName was absent (a TypeError on every
+    // lane subtest) and document.images / document.forms did not
+    // exist; HTMLCollections additionally had no named surface at
+    // all (getOwnPropertyNames was empty, for-in yielded only the
+    // prototype constructor). One mechanism now serves them all:
+    // live tree-order matching by id/name over HTML-namespace
+    // elements only, empties excluded; supported names are mirrored
+    // into storage as non-enumerable readonly configurables (so
+    // getOwnPropertyNames lists them while for-in skips them),
+    // while reads always resolve live. Parked, with reasons in the
+    // G5 report: Object.defineProperty over an existing supported
+    // name silently keeps the live value instead of throwing (the
+    // C API exposes no define hook), and a defineProperty-created
+    // expando shadowed by a later-appearing same-named element
+    // converges to the element instead of keeping the user value
+    // (defines are invisible to native code, so the reconciler
+    // cannot tell user-owned from unseen).
+    internal static async Task Section376()
+    {
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server376 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok376"));
+    server376.SetRoot("""
+        <html><head><title>376</title></head><body>
+        <form id="form1" name="form1"></form>
+        <form id="form2" name="form2"></form>
+        <form></form>
+        <img id="x"><img name="y"><img id="z1" name="z2"><img id="a"><img id="a"><img name="b"><img name="b"><img id=""><img name="">
+        <section name="s376">one</section>
+        <p name="shared376">t</p><math name="shared376"><mi>t</mi></math>
+        <span id="sp1" name="nm1">a</span><span id="sp2">b</span>
+        </body></html>
+        """);
+    var fetcher376 = new PageFetcher();
+    using var view376 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher376), fetcher376, networkGrant);
+    await view376.NavigateAsync(new Uri($"http://127.0.0.1:{server376.Port}/"));
+    await view376.RunScriptsAsync();
+    string S376(string s) => view376.Evaluate(s) as string ?? "";
+    bool B376(string s) => S376(s) == "yes";
+    Check(B376("typeof document.getElementsByName === 'function' && document.getElementsByName('s376') instanceof NodeList && !(document.getElementsByName('s376') instanceof HTMLCollection) && Object.prototype.toString.call(document.getElementsByName('s376')) === '[object NodeList]' ? 'yes' : 'no'"),
+        "376: getElementsByName exists and returns a live NodeList (origin: interface lane)");
+    Check(B376("(function(){ var a = document.getElementsByName('s376'); var same = document.getElementsByName('s376') === a; var n0 = a.length; var d = document.createElement('section'); d.setAttribute('name', 's376'); document.body.appendChild(d); var grew = a.length === n0 + 1 && a[n0] === d; document.body.removeChild(d); return (same && grew && a.length === n0) ? 'yes' : 'no'; })()"),
+        "376: the NodeList is stable and live across insertion and removal (origin: liveness lane)");
+    Check(B376("document.getElementsByName('S376').length === 0 && document.getElementsByName('s376')[0].textContent === 'one' && document.getElementsByName('null').length === 0 && document.getElementsByName(null).length === 0 && document.getElementsByName(undefined).length === 0 ? 'yes' : 'no'"),
+        "376: matching is case-sensitive on the name attribute only, null/undefined stringify (origin: case/id/null-undef lanes)");
+    Check(B376("document.getElementsByName('shared376').length === 1 && document.getElementsByTagName('math').length === 1 ? 'yes' : 'no'"),
+        "376: foreign-namespace elements never match by name but stay indexed by tag (origin: namespace lane)");
+    Check(B376("(function(){ var c = document.images; return (c.length === 10 && c.x.id === 'x' && c.namedItem('y') === c[1] && c.z2 === c[2] && c.a === c[4] && c.b === c[6] && c.c === undefined && c.namedItem('') === null && !('' in c) && !('f' in c)) ? 'yes' : 'no'; })()"),
+        "376: images is an HTMLCollection with id/name named access, first-in-tree duplicates, empty/unknown excluded (origin: images lane)");
+    Check(B376("(function(){ var c = document.images; var ok = c instanceof HTMLCollection; var n0 = c.length; var i = document.createElement('img'); document.body.appendChild(i); var grew = c.length === n0 + 1; document.body.removeChild(i); return (ok && grew && c.length === n0) ? 'yes' : 'no'; })()"),
+        "376: images is a live HTMLCollection (origin: images lane)");
+    Check(B376("(function(){ var f = document.forms; return (f.length === 3 && f[0].id === 'form1' && f.form1 === f[0] && f.item(0) === f[0] && f.item('form1') === f[0] && f.namedItem('form2') === f[1] && f.namedItem('') === null && !('' in f) && ('form1' in f) && !('zz' in f)) ? 'yes' : 'no'; })()"),
+        "376: forms basics incl. string item() and empty-name exclusion (origin: forms lane)");
+    Check(B376("(function(){ var r = []; for (var p in document.forms) r.push(p); return r.join(','); })()") == "0,1,2,item,namedItem,length",
+        "376: for-in yields indices plus the interface members, never the named properties (origin: forms lane)");
+    Check(B376("Object.getOwnPropertyNames(document.forms).join(',')") == "0,1,2,form1,form2",
+        "376: getOwnPropertyNames yields indices plus the supported names (origin: forms lane)");
+    Check(B376("(function(){ var els = document.getElementsByTagName('span'); var names = Object.getOwnPropertyNames(els).join(','); var d = Object.getOwnPropertyDescriptor(els, 'nm1'); var descOk = d.value === document.getElementById('sp1') && d.enumerable === false && d.configurable === true && d.writable === false; return (names === '0,1,sp1,nm1,sp2' && descOk) ? 'yes' : 'no'; })()"),
+        "376: tag collections list indices plus id/name members with legacy named-property descriptors (origin: supported-property-names lane)");
+    Check(B376("(function(){ var els = document.getElementsByTagName('span'); els.extra376 = 'v'; var listed = Object.getOwnPropertyNames(els).join(','); var kept = els.extra376; els.nm1 = 5; var still = els.nm1 === document.getElementById('sp1'); var strictThrow = (function(){ 'use strict'; try { els.nm1 = 5; return 'no'; } catch (e) { return e.name; } })(); var strictDel = (function(){ 'use strict'; try { delete els.nm1; return 'no'; } catch (e) { return e.name; } })(); return (listed === '0,1,sp1,nm1,sp2,extra376' && kept === 'v' && still && strictThrow === 'TypeError' && strictDel === 'TypeError' && els.nm1 === document.getElementById('sp1')) ? 'yes' : 'no'; })()"),
+        "376: expandos stick, named assignment keeps with strict TypeError, named delete refuses with strict TypeError (origin: supported-property-names lane)");
+    Check(B376("(function(){ var els = document.getElementsByTagName('span'); els['late376'] = 5; var d = document.createElement('span'); d.id = 'late376'; document.body.appendChild(d); var shadow = els['late376']; var item = els.namedItem('late376'); delete els['late376']; var revealed = els['late376']; document.body.removeChild(d); return (shadow === 5 && item === d && revealed === d) ? 'yes' : 'no'; })()"),
+        "376: an expando shadows a later-appearing named property until delete reveals it (origin: supported-property-names lane)");
+    view376.Dispose();
+    Console.WriteLine("document named surface checks passed");
+}
+else Console.WriteLine("376: skipped (no Lexbor/JSC)");
+    }
 }

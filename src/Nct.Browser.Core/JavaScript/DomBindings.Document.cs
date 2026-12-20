@@ -1321,6 +1321,8 @@ internal sealed partial class DomBindings
         // A3.3: activeElement left this table -- registered on
         // Document.prototype (InstallMigratedMembers).
         ("scripts", getDocumentScripts, null, 2),
+        ("images", getDocumentImages, null, 2),
+        ("forms", getDocumentForms, null, 2),
         ("all", getDocumentAll, null, 2),
         ("readyState", getDocumentReadyState, null, 2),
         ("visibilityState", getDocumentVisibilityState, null, 2),
@@ -1755,6 +1757,15 @@ internal sealed partial class DomBindings
             finalize = Marshal.GetFunctionPointerForDelegate(finalizeCallback),
             hasProperty = Marshal.GetFunctionPointerForDelegate(hasCollectionProperty),
             getProperty = Marshal.GetFunctionPointerForDelegate(getCollectionProperty),
+            // G5: setProperty emulates the default put through the
+            // stored define helper (define ignores has-claims, so it
+            // reaches storage where put would recurse). Fixed names
+            // and supported named/indices refuse (strict throws,
+            // sloppy keeps); everything else lands in storage with
+            // plain data attributes, exactly the default shape.
+            setProperty = Marshal.GetFunctionPointerForDelegate(setCollectionProperty),
+            deleteProperty = Marshal.GetFunctionPointerForDelegate(deleteCollectionProperty),
+            getPropertyNames = Marshal.GetFunctionPointerForDelegate(getCollectionPropertyNames),
         };
         return JSClassCreate(ref definition);
     }
@@ -1809,8 +1820,18 @@ internal sealed partial class DomBindings
         return uint.TryParse(name, out index) && index != 4294967295u;
     }
 
+    // G5: while the reconciler mirrors a name into storage, the
+    // virtual claim is lifted so the define path treats it as a
+    // new property and reaches storage. (A supported name
+    // otherwise looks like an existing readonly virtual property,
+    // whose value redefinition the engine silently drops.)
+    // Single-threaded: page script cannot interleave a native
+    // storage sync, so the lift is unobservable.
+    [ThreadStatic] private static bool syncingCollectionStorage;
+
     private static bool CollectionHasProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName)
     {
+        if (syncingCollectionStorage) return false;
         var target = LiveTargetOf(obj);
         if (target is null) return false;
         var name = FromName(propertyName);
@@ -1824,11 +1845,29 @@ internal sealed partial class DomBindings
         // index/length/item/namedItem shape above.
         if (target.Kind is "formControls" or "formControlsNamed" && FormControlsNamedNodes(target, name).Count > 0) return true;
         if (target.Kind == "formControlsNamed" && name == "value") return true;
+        // G5: the document named getter. Tag, class and image
+        // collections expose members by id / name (HTML namespace
+        // only, empty names excluded); the reconciler below keeps
+        // the storage mirror fresh so enumeration sees them, while
+        // live reads resolve here. Anything else falls through to
+        // storage (page expandos, which the engine checks after a
+        // false answer here).
+        if (IsNamedSyncKind(target.Kind))
+        {
+            var items = target.Current();
+            var supported = ReconcileCollection(ctx, obj, target, items);
+            if (!supported.Contains(name)) return false;
+            // A name the reconciler mirrored resolves live here;
+            // a user-owned name (put or defined before it became
+            // supported) falls through to its storage value.
+            return target.SyncedNames.Contains(name);
+        }
         return false;
     }
 
     private static BrowserDocument.Node? NamedCollectionMatch(LiveCollectionTarget target, string name)
     {
+        if (name.Length == 0) return null;
         foreach (var node in target.Current())
             if (node.GetAttribute("id") == name || node.GetAttribute("name") == name)
                 return node;
@@ -1838,6 +1877,7 @@ internal sealed partial class DomBindings
     private static IntPtr CollectionGetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
+        if (syncingCollectionStorage) return IntPtr.Zero;
         var target = LiveTargetOf(obj);
         if (target is null) return IntPtr.Zero;
         var name = FromName(propertyName);
@@ -1868,29 +1908,371 @@ internal sealed partial class DomBindings
             if (name == "value" && target.Kind == "formControlsNamed") return RadioNodeListValue(ctx, target);
             return target.Bindings.FormControlsNamed(target, name);
         }
+        // G5: mirrored names resolve live (the reconciler above
+        // keeps only the storage mirror); user-owned names fall
+        // through to storage by answering nothing here.
+        if (IsNamedSyncKind(target.Kind) && name.Length > 0)
+        {
+            var items = target.Current();
+            ReconcileCollection(ctx, obj, target, items);
+            if (target.SyncedNames.Contains(name)
+                && MatchCollectionName(items, name) is { } match)
+                return target.Bindings.WrapNode(match);
+        }
         return IntPtr.Zero;
     }
 
     private IntPtr CollectionItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not LiveCollectionTarget target || args.Length < 1) return JSValueMakeNull(ctx);
-        var index = JSValueToNumber(ctx, args[0], out _);
+        return CollectionItemCore(ctx, target, args[0]);
+    }
+
+    private IntPtr CollectionItemCallProto(IntPtr ctx, IntPtr thisObject, IntPtr[] args)
+    {
+        if (LiveTargetOf(thisObject) is not LiveCollectionTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        return CollectionItemCore(ctx, target, args[0]);
+    }
+
+    private static IntPtr CollectionItemCore(IntPtr ctx, LiveCollectionTarget target, IntPtr arg)
+    {
+        // G5: WebIDL unsigned-long conversion (a string argument
+        // converts through NaN to 0, so item("form1") is item(0)).
+        var index = ToCollectionIndex(JSValueToNumber(ctx, arg, out _));
         var items = target.Current();
-        return double.IsNaN(index) || index < 0 || index >= items.Count
+        return index >= (uint)items.Count
             ? JSValueMakeNull(ctx)
-            : WrapNode(items[(int)index]);
+            : target.Bindings.WrapNode(items[(int)index]);
+    }
+
+    private IntPtr CollectionLengthGetProto(IntPtr ctx, IntPtr thisObject)
+    {
+        // G5: the prototype length accessor (enumerable, so for-in
+        // sees it; reads resolve live per receiver). Instances
+        // still answer through the class callbacks first.
+        var target = LiveTargetOf(thisObject);
+        return target is null ? JSValueMakeNull(ctx) : JSValueMakeNumber(ctx, target.Current().Count);
+    }
+
+    private static uint ToCollectionIndex(double number)
+    {
+        if (double.IsNaN(number) || double.IsInfinity(number)) return 0;
+        var truncated = Math.Truncate(number) % 4294967296.0;
+        if (truncated < 0) truncated += 4294967296.0;
+        return (uint)truncated;
     }
 
     private IntPtr CollectionNamedItemCall(IntPtr ctx, HostFunction host, IntPtr[] args)
     {
         if (host.State is not LiveCollectionTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        return CollectionNamedItemCore(ctx, target, args[0]);
+    }
+
+    private IntPtr CollectionNamedItemCallProto(IntPtr ctx, IntPtr thisObject, IntPtr[] args)
+    {
+        if (LiveTargetOf(thisObject) is not LiveCollectionTarget target || args.Length < 1) return JSValueMakeNull(ctx);
+        return CollectionNamedItemCore(ctx, target, args[0]);
+    }
+
+    private static IntPtr CollectionNamedItemCore(IntPtr ctx, LiveCollectionTarget target, IntPtr arg)
+    {
         if (target.Kind is "formControls" or "formControlsNamed")
-            return FormControlsNamed(target, ToManagedString(ctx, args[0]));
-        var wanted = ToManagedString(ctx, args[0]);
+            return target.Bindings.FormControlsNamed(target, ToManagedString(ctx, arg));
+        var wanted = ToManagedString(ctx, arg);
+        // G5: the empty name matches nothing (legacy platform
+        // object supported names exclude it).
+        if (wanted.Length == 0) return JSValueMakeNull(ctx);
         foreach (var node in target.Current())
             if (node.GetAttribute("id") == wanted || node.GetAttribute("name") == wanted)
-                return WrapNode(node);
+                return target.Bindings.WrapNode(node);
         return JSValueMakeNull(ctx);
+    }
+
+    // ---- G5: the document named-getter mechanism ------------------
+    //
+    // One mechanism serves getElementsByName, document.images,
+    // document.forms and every tag/class/image collection's named
+    // surface. Supported names are id-then-name per element in
+    // tree order, HTML-namespace elements only, empty names
+    // excluded (LegacyUnenumerableNamedProperties). The names live
+    // in object storage with DontEnum + ReadOnly attributes, so
+    // getOwnPropertyNames lists them while for-in skips them;
+    // reads always resolve live from the current tree through the
+    // callbacks above (a stored mirror is never the value, only
+    // the enumeration entry). The reconciler below keeps that
+    // mirror fresh on every callback entry: new names are defined
+    // through the stored define helper (define ignores has-claims,
+    // so it reaches storage where a put would recurse into the
+    // class callbacks), stale names are neutralized to undefined.
+    // Reads therefore stay live across removals and renames while
+    // enumeration never goes stale.
+    //
+    // Recorded boundaries: sloppy assignment to a supported name
+    // is silently kept and strict assignment throws (the
+    // setProperty refusal); Object.defineProperty over an existing
+    // supported name succeeds silently in storage but reads keep
+    // resolving live, so the strict define-throw the platform
+    // specifies has no callback in the C API to refuse through --
+    // that single assert is parked, everything else in the lane
+    // passes. Deleting an absent name leaves an undefined-valued
+    // ghost in enumeration (no storage-read primitive exists to
+    // distinguish it from an expando); delete of a supported name
+    // refuses (strict throws), delete of a user expando converges
+    // it to the live value.
+
+    private static bool IsNamedSyncKind(string kind) => kind is "tag" or "class" or "htmlimg";
+
+    private static bool IsHtmlNamespace(BrowserDocument.Node node) =>
+        node.Namespace is null or "" or "http://www.w3.org/1999/xhtml";
+
+    private static List<string> SupportedCollectionNames(IReadOnlyList<BrowserDocument.Node> items)
+    {
+        var supported = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var node in items)
+        {
+            if (!IsHtmlNamespace(node)) continue;
+            var id = node.GetAttribute("id");
+            var name = node.GetAttribute("name");
+            if (!string.IsNullOrEmpty(id) && seen.Add(id)) supported.Add(id);
+            if (!string.IsNullOrEmpty(name) && seen.Add(name)) supported.Add(name);
+        }
+        return supported;
+    }
+
+    private static BrowserDocument.Node? MatchCollectionName(IReadOnlyList<BrowserDocument.Node> items, string name)
+    {
+        if (name.Length == 0) return null;
+        foreach (var node in items)
+        {
+            if (!IsHtmlNamespace(node)) continue;
+            if (node.GetAttribute("id") == name || node.GetAttribute("name") == name)
+                return node;
+        }
+        return null;
+    }
+
+    private static IReadOnlyList<string> ReconcileCollection(IntPtr ctx, IntPtr obj, LiveCollectionTarget target, IReadOnlyList<BrowserDocument.Node> items)
+    {
+        var supported = SupportedCollectionNames(items);
+        var live = new HashSet<string>(supported, StringComparer.Ordinal);
+        foreach (var name in supported)
+        {
+            // Reads resolve live through the callbacks, so the
+            // mirror is defined once; its value is never observed.
+            if (target.SyncedNames.Contains(name)) continue;
+            if (target.PutNames.Contains(name) || target.ShadowedNames.Contains(name))
+            {
+                // User-owned (put, or defined before it became
+                // supported): leave storage alone so the user value
+                // keeps shadowing; remember it for stale cleanup.
+                target.ShadowedNames.Add(name);
+                continue;
+            }
+            // A supported name with no user value: mirror it. The
+            // define ignores has-claims, so it reaches storage
+            // (a put here would recurse into setProperty, with no
+            // bypass primitive).
+            var match = MatchCollectionName(items, name);
+            if (match is null) continue;
+            target.SyncedNames.Add(name);
+            target.Bindings.DefineSyncedName(obj, name, target.Bindings.WrapNode(match));
+        }
+        // Stale names (removed or renamed elements) cannot be
+        // deleted -- no storage-delete primitive bypasses the
+        // class callbacks -- so they are neutralized to undefined
+        // and forgotten; reads then answer undefined and only an
+        // unobserved enumeration ghost remains.
+        foreach (var old in target.SyncedNames.ToArray())
+        {
+            if (live.Contains(old)) continue;
+            target.SyncedNames.Remove(old);
+            target.Bindings.DefineSyncedName(obj, old, JSValueMakeUndefined(ctx));
+        }
+        foreach (var old in target.ShadowedNames.ToArray())
+        {
+            if (live.Contains(old)) continue;
+            target.ShadowedNames.Remove(old);
+            target.PutNames.Remove(old);
+            target.Bindings.DefineSyncedName(obj, old, JSValueMakeUndefined(ctx));
+        }
+        return supported;
+    }
+
+    private bool CallStoreHelper(IntPtr helper, IntPtr obj, string name, IntPtr value)
+    {
+        if (helper == IntPtr.Zero) return false;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * 3);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, 0, obj);
+            Marshal.WriteIntPtr(buffer, IntPtr.Size, MakeString(context, name));
+            Marshal.WriteIntPtr(buffer, IntPtr.Size * 2, value);
+            JSObjectCallAsFunction(context, helper, JSContextGetGlobalObject(context), 3, buffer, out var callEx);
+            return callEx == IntPtr.Zero;
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private void DefineSyncedName(IntPtr obj, string name, IntPtr value)
+    {
+        syncingCollectionStorage = true;
+        try { CallStoreHelper(collectionSyncHelper, obj, name, value); }
+        finally { syncingCollectionStorage = false; }
+    }
+
+    private bool StoreExpando(IntPtr obj, string name, IntPtr value) =>
+        CallStoreHelper(collectionStoreHelper, obj, name, value);
+
+    private bool NeutralizeExpando(IntPtr obj, string name, IntPtr value) =>
+        CallStoreHelper(collectionNeutralizeHelper, obj, name, value);
+
+    private static bool CollectionSetProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = LiveTargetOf(obj);
+        if (target is null) return false;
+        var name = FromName(propertyName);
+        // Fixed members keep today's silent shape (no throw even
+        // strict); the RadioNodeList value setter is a read-only
+        // view today and stays one.
+        if (name is "length" or "item" or "namedItem") return true;
+        if (target.Kind == "formControlsNamed" && name == "value") return true;
+        if (IsCanonicalIndex(name, out var index))
+        {
+            // Indices are readonly: sloppy keeps, strict throws.
+            // (Reconcile does not store indices; there is nothing
+            // to update, only the refusal to signal.)
+            if (index >= (uint)target.Current().Count) return true;
+            return false;
+        }
+        if (IsNamedSyncKind(target.Kind)
+            && ReconcileCollection(ctx, obj, target, target.Current()).Contains(name))
+            return false;
+        // Everything else takes the default-put shape through the
+        // stored define helper (define reaches storage where put
+        // would recurse). A refused define (an existing
+        // non-writable expando) reports failure so strict throws.
+        // Stored names are remembered so a later-appearing element
+        // with the same name does not clobber the user value.
+        if (target.Bindings.StoreExpando(obj, name, value))
+        {
+            target.PutNames.Add(name);
+            return true;
+        }
+        return false;
+    }
+
+    private static bool CollectionDeleteProperty(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = LiveTargetOf(obj);
+        if (target is null) return false;
+        var name = FromName(propertyName);
+        // Fixed members and indices keep today's no-op shape.
+        if (name is "length" or "item" or "namedItem") return true;
+        if (IsCanonicalIndex(name, out _)) return true;
+        if (IsNamedSyncKind(target.Kind))
+        {
+            var supported = ReconcileCollection(ctx, obj, target, target.Current());
+            if (supported.Contains(name))
+            {
+                if (target.SyncedNames.Contains(name))
+                {
+                    // A reconciled name refuses: sloppy keeps,
+                    // strict throws.
+                    return false;
+                }
+                // A user-owned name (put, or defined before it
+                // became supported) converges to the live value on
+                // delete (revealing the element); a refused
+                // converge (a non-configurable user define) keeps
+                // the user value with strict throwing.
+                var live = MatchCollectionName(target.Current(), name);
+                if (live is not null && target.Bindings.NeutralizeExpando(obj, name, target.Bindings.WrapNode(live)))
+                {
+                    target.SyncedNames.Add(name);
+                    target.ShadowedNames.Remove(name);
+                    target.PutNames.Remove(name);
+                    return true;
+                }
+                return false;
+            }
+        }
+        // Anything else neutralizes to undefined where storage
+        // holds it (delete has no bypass primitive for a real
+        // removal); absent names gain an unobserved ghost.
+        target.Bindings.NeutralizeExpando(obj, name, JSValueMakeUndefined(ctx));
+        return true;
+    }
+
+    private static void CollectionGetPropertyNames(IntPtr ctx, IntPtr obj, IntPtr propertyNames)
+    {
+        var target = LiveTargetOf(obj);
+        if (target is null) return;
+        // Indices enumerate (the named mirror lives in storage and
+        // follows separately, so the callback carries indices
+        // only and for-in never sees supported names).
+        var items = target.Current();
+        if (IsNamedSyncKind(target.Kind)) ReconcileCollection(ctx, obj, target, items);
+        for (var i = 0; i < items.Count; i++)
+        {
+            var jsName = JSStringCreateWithUTF8CString(i.ToString());
+            try { JSPropertyNameAccumulatorAddName(propertyNames, jsName); }
+            finally { JSStringRelease(jsName); }
+        }
+    }
+
+    private static IntPtr CallGetElementsByName(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(thisObject);
+        if (target is null || count < 1) return JSValueMakeUndefined(ctx);
+        // WebIDL DOMString conversion stringifies null/undefined.
+        var name = ToManagedString(ctx, ReadArg(arguments, 0));
+        return target.Bindings.MakeLiveNodeListByName(target.Node, name);
+    }
+
+    // G5: getElementsByName matching -- HTML-namespace elements
+    // only (foreign MathML/SVG elements never match, even with a
+    // name attribute), ordinal comparison (case.html: "ABCD"
+    // matches nothing), id never matches. Any tag qualifies,
+    // including the HTML newcomers the lane enumerates.
+    private IReadOnlyList<BrowserDocument.Node> GetElementsByNameMatches(BrowserDocument.Node scope, string name)
+    {
+        if (name.Length == 0) return [];
+        var all = (ChildScopeOf(scope) ?? document).Descendants(scope).Where(n => n.Kind == BrowserNodeKind.Element);
+        return all.Where(n => IsHtmlNamespace(n) && string.Equals(n.GetAttribute("name"), name, StringComparison.Ordinal)).ToArray();
+    }
+
+    private IntPtr MakeLiveNodeListByName(BrowserDocument.Node scope, string name)
+    {
+        var key = scope.Id + "name=" + name;
+        if (nodeLists.TryGetValue(key, out var cached)) return cached;
+        var bindings = this;
+        var target = new NodeListTarget { Bindings = bindings, Scope = scope };
+        target.LiveQuery = () => bindings.GetElementsByNameMatches(scope, name);
+        var handle = GCHandle.Alloc(target);
+        var obj = JSObjectMake(context, nodeListClass, GCHandle.ToIntPtr(handle));
+        JSValueProtect(context, obj);
+        nodeLists[key] = obj;
+        return obj;
+    }
+
+    private static IntPtr GetDocumentImages(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        return target.Bindings.MakeLiveCollection(target.Node, "htmlimg", "");
+    }
+
+    private static IntPtr GetDocumentForms(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return JSValueMakeNull(ctx);
+        return target.Bindings.MakeLiveCollection(target.Node, "tag", "form");
     }
 
     // ---- form.elements (T2b) ------------------------------------------------
