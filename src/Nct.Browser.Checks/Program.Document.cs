@@ -329,7 +329,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         <form id="form1" name="form1"></form>
         <form id="form2" name="form2"></form>
         <form></form>
-        <img id="x"><img name="y"><img id="z1" name="z2"><img id="a"><img id="a"><img name="b"><img name="b"><img id=""><img name="">
+        <img><img id="x"><img name="y"><img id="z1" name="z2"><img id="a"><img id="a"><img name="b"><img name="b"><img id=""><img name="">
         <section name="s376">one</section>
         <p name="shared376">t</p><math name="shared376"><mi>t</mi></math>
         <span id="sp1" name="nm1">a</span><span id="sp2">b</span>
@@ -349,7 +349,7 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "376: matching is case-sensitive on the name attribute only, null/undefined stringify (origin: case/id/null-undef lanes)");
     Check(B376("document.getElementsByName('shared376').length === 1 && document.getElementsByTagName('math').length === 1 ? 'yes' : 'no'"),
         "376: foreign-namespace elements never match by name but stay indexed by tag (origin: namespace lane)");
-    Check(B376("(function(){ var c = document.images; return (c.length === 10 && c.x.id === 'x' && c.namedItem('y') === c[1] && c.z2 === c[2] && c.a === c[4] && c.b === c[6] && c.c === undefined && c.namedItem('') === null && !('' in c) && !('f' in c)) ? 'yes' : 'no'; })()"),
+    Check(B376("(function(){ var c = document.images; return (c.length === 10 && c.x.id === 'x' && c.namedItem('y') === c[2] && c.z2 === c[3] && c.a === c[4] && c.b === c[6] && c.c === undefined && c.namedItem('') === null && !('' in c) && !('f' in c)) ? 'yes' : 'no'; })()"),
         "376: images is an HTMLCollection with id/name named access, first-in-tree duplicates, empty/unknown excluded (origin: images lane)");
     Check(B376("(function(){ var c = document.images; var ok = c instanceof HTMLCollection; var n0 = c.length; var i = document.createElement('img'); document.body.appendChild(i); var grew = c.length === n0 + 1; document.body.removeChild(i); return (ok && grew && c.length === n0) ? 'yes' : 'no'; })()"),
         "376: images is a live HTMLCollection (origin: images lane)");
