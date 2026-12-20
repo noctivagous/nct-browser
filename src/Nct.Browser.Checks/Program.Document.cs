@@ -355,9 +355,9 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "376: images is a live HTMLCollection (origin: images lane)");
     Check(B376("(function(){ var f = document.forms; return (f.length === 3 && f[0].id === 'form1' && f.form1 === f[0] && f.item(0) === f[0] && f.item('form1') === f[0] && f.namedItem('form2') === f[1] && f.namedItem('') === null && !('' in f) && ('form1' in f) && !('zz' in f)) ? 'yes' : 'no'; })()"),
         "376: forms basics incl. string item() and empty-name exclusion (origin: forms lane)");
-    Check(B376("(function(){ var r = []; for (var p in document.forms) r.push(p); return r.join(','); })()") == "0,1,2,item,namedItem,length",
+    Check(S376("(function(){ var r = []; for (var p in document.forms) r.push(p); return r.join(','); })()") == "0,1,2,item,namedItem,length",
         "376: for-in yields indices plus the interface members, never the named properties (origin: forms lane)");
-    Check(B376("Object.getOwnPropertyNames(document.forms).join(',')") == "0,1,2,form1,form2",
+    Check(S376("Object.getOwnPropertyNames(document.forms).join(',')") == "0,1,2,form1,form2",
         "376: getOwnPropertyNames yields indices plus the supported names (origin: forms lane)");
     Check(B376("(function(){ var els = document.getElementsByTagName('span'); var names = Object.getOwnPropertyNames(els).join(','); var d = Object.getOwnPropertyDescriptor(els, 'nm1'); var descOk = d.value === document.getElementById('sp1') && d.enumerable === false && d.configurable === true && d.writable === false; return (names === '0,1,sp1,nm1,sp2' && descOk) ? 'yes' : 'no'; })()"),
         "376: tag collections list indices plus id/name members with legacy named-property descriptors (origin: supported-property-names lane)");
