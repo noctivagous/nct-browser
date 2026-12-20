@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NCT Browser — front info</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         max-width: 1200px; margin: 0 auto; padding: 24px; }
+  header p { color: #666; }
+  #tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+           gap: 12px; margin: 16px 0 32px; }
+  .tier { border: 1px solid #ccc; border-radius: 8px; padding: 12px 16px; }
+  .tier h3 { margin: 0 0 4px; font-size: 1rem; }
+  .tier .status { font-weight: bold; }
+  .status.baselining { color: #8a6d00; } .status.tests-collected { color: #0b6e4f; }
+  .status.not-started { color: #888; }
+  .tier small { color: #666; } .tier .updated { display:block; margin-top:8px; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+          gap: 16px; }
+  .card { border: 1px solid #ccc; border-radius: 8px; overflow: hidden; }
+  .card img { width: 100%; aspect-ratio: 8/5; object-fit: cover; display: block;
+              background: #eee; }
+  .card .body { padding: 10px 12px; }
+  .card h3 { margin: 0 0 4px; font-size: 1rem; }
+  .card h3 a { color: inherit; }
+  .card .meta { font-size: .85rem; color: #555; }
+  .card .err { color: #a00; } .card .ok { color: #0b6e4f; }
+  .card ul { margin: 6px 0 0; padding-left: 18px; font-size: .8rem; }
+  footer { margin-top: 32px; color: #666; font-size: .85rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>NCT Browser — front info</h1>
+  <p>Headless captures of the top 25 sites (webp screenshots, load times,
+  request errors) plus the WPT tier status. Data: <code>results.json</code>
+  (see <code>capture.py</code>), tiers: <code>tiers.json</code> (hand-edited).</p>
+</header>
+<h2>Tiers</h2>
+<div id="tiers"><p>Loading…</p></div>
+<h2>Sites</h2>
+<div id="grid"><p>Loading…</p></div>
+<footer id="stamp"></footer>
+<script>
+async function load(f) { const r = await fetch(f); return r.json(); }
+function ms(v) { return (v === null || v === undefined) ? '—' : Math.round(v) + ' ms'; }
+(async () => {
+  const [tiers, results] = await Promise.all([load('tiers.json'), load('results.json')]);
+  let nctBySlug = {};
+  try { nctBySlug = Object.fromEntries((await load('results-nct.json')).map(r => [r.slug, r])); }
+  catch (e) { /* NCT capture not published yet */ }
+  document.getElementById('tiers').innerHTML = tiers.tiers.map(t =>
+    `<div class="tier"><h3>${t.name}</h3><div class="status ${t.status.replace(/[^a-z-]/g, '')}">${t.status}</div><small>${t.detail || ''}</small><small class="updated">tiers.json, ${tiers.updated || ''}</small></div>`).join('');
+  let latest = '';
+  document.getElementById('grid').innerHTML = results.map(r => {
+    if (r.capturedAt && r.capturedAt > latest) latest = r.capturedAt;
+    const fails = (r.failedRequests || []).slice(0, 5).map(f =>
+      `<li>${(f.url || f.requestId || '?')} ${f.status ? '(' + f.status + ')' : ''} ${f.error || ''}</li>`).join('');
+    const more = (r.failedRequests || []).length > 5
+      ? `<li>…${r.failedRequests.length - 5} more</li>` : '';
+    const shot = r.shot
+      ? `<img loading="lazy" src="${r.shot}" alt="${r.name} screenshot (Chrome)">`
+      : `<img alt="no screenshot">`;
+    const n = nctBySlug[r.slug];
+    let nct = '';
+    if (n) {
+      const lc = n.layoutCompare;
+      const cmp = lc ? `layout vs Chrome: ${lc.intersecting ?? '—'}/${lc.compared ?? '?'} intersecting`
+        + `, ${lc.beyondtolerance ?? '—'} beyond tol, NCT-only ${lc.onlyinnct ?? '—'}, Chrome-only ${lc.onlyinchrome ?? '—'}` : 'no layout comparison';
+      nct = `<div class="meta ${n.ok ? 'ok' : 'err'}">NCT: ${n.ok ? 'rendered' : 'FAILED: ' + (n.error || '')}`
+        + ` · load ${ms(n.loadTimeMs)} · ${cmp}</div>`
+        + (n.shot ? `<img loading="lazy" src="${n.shot}" alt="${r.name} screenshot (NCT)">` : '');
+    }
+    return `<div class="card">${shot}<div class="body"><h3><a href="${r.url}">${r.name}</a></h3>` +
+      `<div class="meta ${r.ok ? 'ok' : 'err'}">Chrome: ${r.ok ? 'loaded' : 'FAILED: ' + (r.error || '')}</div>` +
+      `<div class="meta">load ${ms(r.loadTimeMs)} · dom ${ms(r.domTimeMs)} · failed reqs ${(r.failedRequests || []).length}</div>` +
+      (fails ? `<ul>${fails}${more}</ul>` : '') + nct + `</div></div>`;
+  }).join('');
+  document.getElementById('stamp').textContent =
+    `Captures newest at ${latest || '—'}. Screenshots are 1280px headless renders for information only.`;
+})();
+</script>
+</body>
+</html>
