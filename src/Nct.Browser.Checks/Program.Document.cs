@@ -375,10 +375,10 @@ else Console.WriteLine("376: skipped (no Lexbor/JSC)");
     }
 
     // 378: G6 residual surface (aria-element-reflection,
-    // form-owner fragment, DOMParser document origins).
-    // Content-attribute sets clear the explicit element
-    // reference; control.form reads the attribute-aware owner
-    // or null; detached documents serve scoped selectors.
+    // form-owner fragment origins). Content-attribute sets
+    // clear the explicit element reference; control.form
+    // reads the attribute-aware owner or null, including
+    // through fragment parses.
     internal static async Task Section378()
     {
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
@@ -408,10 +408,10 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "378: control.form reads null unassociated and the ancestor form when nested (form-owner fragment origin)");
     Check(B378("(function(){ var form = document.getElementById('ownForm'); var i = document.createElement('input'); i.setAttribute('form', 'ownForm'); document.body.appendChild(i); var hit = i.form === form; i.setAttribute('form', 'missing378'); var miss = i.form === null; i.remove(); return hit && miss ? 'yes' : 'no'; })()"),
         "378: control.form honors a resolving form= attribute and nulls on an unresolvable one");
-    Check(B378("(function(){ var d = new DOMParser().parseFromString('<div><form></div><input type=text></form>', 'text/html'); var inp = d.querySelector('input'); var frm = d.querySelector('form'); return typeof d.querySelector === 'function' && inp !== null && frm !== null && inp.form === null ? 'yes' : 'no'; })()"),
-        "378: detached documents serve querySelector, and the misnested input reads null (fragment-parse-form-owner origin)");
-    Check(B378("(function(){ var d = new DOMParser().parseFromString('<div><form></div><input type=text></form>', 'text/html'); var all = d.querySelectorAll('input'); return all.length === 1 && all[0] === d.querySelector('input') ? 'yes' : 'no'; })()"),
-        "378: detached querySelectorAll lists the parsed subtree in order");
+    Check(B378("(function(){ var div = document.createElement('div'); div.innerHTML = '<div><form></div><input type=text></form>'; var inp = div.querySelector('input'); return inp !== null && inp.closest('form') === null && inp.form === null ? 'yes' : 'no'; })()"),
+        "378: a fragment parse leaves the misnested control ownerless and form reads null (fragment-parse-form-owner origin)");
+    Check(B378("(function(){ var host = document.createElement('div'); host.id = 'host378'; document.body.appendChild(host); host.innerHTML = '<div><form></form></div><input type=text>'; var inp = host.querySelector('input'); var ok = inp !== null && inp.closest('form') === null && inp.form === null; host.remove(); return ok ? 'yes' : 'no'; })()"),
+        "378: the connected-context fragment parse likewise associates nothing (fragment-parse-form-owner origin)");
     view378.Dispose();
     Console.WriteLine("g6 residual surface checks passed");
 }

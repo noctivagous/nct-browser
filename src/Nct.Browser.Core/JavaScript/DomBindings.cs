@@ -705,8 +705,6 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callDetachedImportNode = CallDetachedImportNode;
     private static readonly CallAsFunctionCallback callDetachedAdoptNode = CallDetachedAdoptNode;
     private static readonly CallAsFunctionCallback callDetachedGetElementById = CallDetachedGetElementById;
-    private static readonly CallAsFunctionCallback callDetachedQuerySelector = CallDetachedQuerySelector;
-    private static readonly CallAsFunctionCallback callDetachedQuerySelectorAll = CallDetachedQuerySelectorAll;
     private static readonly CallAsFunctionCallback callDetachedAppendChild = CallDetachedAppendChild;
     private static readonly CallAsFunctionCallback callDetachedRemoveChild = CallDetachedRemoveChild;
     private static readonly CallAsFunctionCallback callDetachedInsertBefore = CallDetachedInsertBefore;
