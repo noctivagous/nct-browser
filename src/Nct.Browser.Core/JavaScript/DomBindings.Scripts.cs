@@ -442,6 +442,21 @@ internal sealed partial class DomBindings
     /// ineligible response -- is a resource failure: the
     /// caller makes the error event the terminal delivery and
     /// the bytes never execute.</summary>
+    /// <summary>The classic-script MIME block (G4, v7
+    /// block-mime lane): an audio, video or image essence, or
+    /// text/csv, in the response Content-Type. A missing or
+    /// unlisted type keeps the existing load behavior
+    /// (JavaScript types, text/html, text/plain all load).</summary>
+    private static bool IsBlockedScriptMime(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType)) return false;
+        var essence = contentType.Split(';')[0].Trim().ToLowerInvariant();
+        var slash = essence.IndexOf('/');
+        if (slash <= 0) return false;
+        return essence[..slash] is "audio" or "video" or "image"
+            || essence == "text/csv";
+    }
+
     private bool VerifyScriptIntegrity(ScriptState state, PageScriptFetchResult result, out bool ineligible)
     {
         ineligible = false;
@@ -595,6 +610,19 @@ internal sealed partial class DomBindings
                 ? "the response is not eligible for integrity verification (a cross-origin response the page cannot read); the source was not used"
                 : "the response's bytes do not match the element's integrity metadata (SRI); the source was not used";
             BrowserDebugLog.Log("script", $"dynamic script integrity failure: {state.RequestUrl}");
+        }
+        else if (IsBlockedScriptMime(result.ContentType))
+        {
+            // G4: the classic-script MIME block (v7 block-mime
+            // lane): audio/video/image essences and text/csv
+            // never execute -- the terminal delivery is the
+            // element error event, exactly like a resource
+            // failure. Everything else keeps the existing
+            // behavior (JavaScript types, text/html and
+            // text/plain load).
+            state.FetchState = ScriptFetchState.Failed;
+            state.FetchError = $"the response MIME type '{result.ContentType}' is blocked for classic scripts; the source was not used";
+            BrowserDebugLog.Log("script", $"dynamic script MIME-blocked: {state.RequestUrl}: {result.ContentType}");
         }
         else
         {

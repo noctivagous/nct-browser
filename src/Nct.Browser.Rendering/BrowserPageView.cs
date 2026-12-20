@@ -7445,7 +7445,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                             credentialedGrant: request.CorsMode == PageScriptCorsMode.UseCredentials,
                             context.Token);
                     view.QueueScriptFetchCompletion(context, completion,
-                        new PageScriptFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.Bytes, fetched.CharacterSet), null);
+                        new PageScriptFetchResult(fetched.StatusCode, fetched.FinalUri.OriginalString, fetched.Bytes, fetched.CharacterSet, fetched.ContentType), null);
                 }
                 catch (Exception ex)
                 {

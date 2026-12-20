@@ -156,6 +156,41 @@ sealed class Dom8Fetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
+/// <summary>The G4 section's fetcher (375): serves one script
+/// fixture page plus per-path script bodies under the response
+/// MIME the block-mime-as-script lane varies (blocked essences,
+/// the two allowed legacy types, and a JavaScript control).
+/// Blocked bodies plant a ran-flag they must never execute.</summary>
+sealed class G4ScriptMimeFetcher : PageFetcher
+{
+    private const string Html = "<html><head></head><body>"
+        + "<div id=\"g4\">scripts</div>"
+        + "</body></html>";
+
+    private static FetchedPage Script(string mime, string body, Uri uri) =>
+        new(uri, 200, mime, "utf-8", Encoding.UTF8.GetBytes(body));
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(uri.AbsolutePath switch
+        {
+            "/g4/blocked-csv.js" => Script("text/csv", "window.__g4ran_csv = true;", uri),
+            "/g4/blocked-audio.js" => Script("audio/midi", "window.__g4ran_audio = true;", uri),
+            "/g4/blocked-video.js" => Script("video/avi", "window.__g4ran_video = true;", uri),
+            "/g4/blocked-image.js" => Script("image/jpeg", "window.__g4ran_image = true;", uri),
+            "/g4/blocked-empty.js" => Script("text/csv", "", uri),
+            "/g4/allowed-html.js" => Script("text/html", "window.__g4ran_html = true;", uri),
+            "/g4/allowed-plain.js" => Script("text/plain", "window.__g4ran_plain = true;", uri),
+            "/g4/allowed-js.js" => Script("text/javascript", "window.__g4ran_js = true;", uri),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        });
+    }
+}
+
 /// <summary>The K3 sections' fetcher (180 onward): serves one
 /// fixture page per k3-NNN.test host, plus a viewBox-only SVG
 /// logo (200x90) for the replaced-element sections. Every

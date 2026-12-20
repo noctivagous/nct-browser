@@ -26,7 +26,7 @@ public sealed record PageFetchFailure(string Message);
 /// arrives as a PageFetchFailure instead. The bindings decode
 /// the bytes through the shared text-decoding boundary, exactly
 /// as the navigation pass does for its own script fetches.</summary>
-public sealed record PageScriptFetchResult(int Status, string FinalUrl, byte[] Bytes, string? CharacterSet);
+public sealed record PageScriptFetchResult(int Status, string FinalUrl, byte[] Bytes, string? CharacterSet, string? ContentType);
 
 /// <summary>The CORS mode a dynamic classic script's fetch
 /// resolves through (DS4): the element's crossorigin state,

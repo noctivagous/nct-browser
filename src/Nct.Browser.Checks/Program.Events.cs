@@ -241,4 +241,54 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("374: skipped (no Lexbor/JSC)");
     }
+
+    // 375: classic-script MIME blocking (fetch block-mime-as-script
+    // lane origin). Blocked essences fire error and never execute;
+    // the two allowed legacy types and JavaScript load and execute.
+    internal static async Task Section375()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var g4Fetch = new G4ScriptMimeFetcher();
+    using var g4View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), g4Fetch), g4Fetch, pageCapabilities: networkGrant);
+    await g4View.NavigateAsync(new Uri("https://g4.test/g4/scripts"));
+    await g4View.RunScriptsAsync();
+    string G4(string s) => g4View.Evaluate(s) as string ?? "";
+    async Task<bool> WaitFor375(Func<bool> condition)
+    {
+        // The 373 shape: drain queued host tasks (the script
+        // fetch completions) every poll, so the wait holds in
+        // every regime, owner pump or not.
+        for (var i = 0; i < 200; i++)
+        {
+            g4View.PumpScriptTasks();
+            if (condition()) return true;
+            await Task.Delay(10);
+        }
+        g4View.PumpScriptTasks();
+        return condition();
+    }
+    Check(G4("(function(){ window.__g4 = {}; function t(name, src){ var s = document.createElement('script'); s.onload = function(){ window.__g4[name] = 'load:' + (window['__g4ran_' + name] ? 'ran' : 'norun'); }; s.onerror = function(){ window.__g4[name] = 'error:' + (window['__g4ran_' + name] ? 'ran' : 'norun'); }; s.src = src; document.head.appendChild(s); } t('csv', '/g4/blocked-csv.js'); t('audio', '/g4/blocked-audio.js'); t('video', '/g4/blocked-video.js'); t('image', '/g4/blocked-image.js'); t('empty', '/g4/blocked-empty.js'); t('html', '/g4/allowed-html.js'); t('plain', '/g4/allowed-plain.js'); t('js', '/g4/allowed-js.js'); return 'yes'; })()") == "yes"
+        && await WaitFor375(() => G4("Object.keys(window.__g4).length") == "8"),
+        "375: all eight MIME-probe scripts settle exactly one event each (block-mime-as-script lane origin)");
+    Check(G4("window.__g4.csv") == "error:norun",
+        "375: text/csv errors and never executes");
+    Check(G4("window.__g4.audio") == "error:norun",
+        "375: audio/* errors and never executes");
+    Check(G4("window.__g4.video") == "error:norun",
+        "375: video/* errors and never executes");
+    Check(G4("window.__g4.image") == "error:norun",
+        "375: image/* errors and never executes");
+    Check(G4("window.__g4.empty") == "error:norun",
+        "375: an empty blocked body still errors without executing");
+    Check(G4("window.__g4.html") == "load:ran",
+        "375: text/html loads and executes (the lane's allowed legacy type)");
+    Check(G4("window.__g4.plain") == "load:ran",
+        "375: text/plain loads and executes (the lane's allowed legacy type)");
+    Check(G4("window.__g4.js") == "load:ran",
+        "375: text/javascript loads and executes (predicate regression guard)");
+    g4View.Dispose();
+}
+else Console.WriteLine("375: skipped (no Lexbor/JSC)");
+    }
 }
