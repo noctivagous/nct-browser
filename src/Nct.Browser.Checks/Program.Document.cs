@@ -373,4 +373,48 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("376: skipped (no Lexbor/JSC)");
     }
+
+    // 378: G6 residual surface (aria-element-reflection,
+    // form-owner fragment, DOMParser document origins).
+    // Content-attribute sets clear the explicit element
+    // reference; control.form reads the attribute-aware owner
+    // or null; detached documents serve scoped selectors.
+    internal static async Task Section378()
+    {
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var server378 = new MiniHttpServer(_ => (200, "Content-Type: text/plain", "ok378"));
+    server378.SetRoot("""
+        <html><head><title>378</title></head><body>
+        <div id="errHost"><span id="errTarget">x</span></div>
+        <div id="descHost" aria-describedby="descTarget"><div id="descTarget">y</div></div>
+        <form id="ownForm"><input id="ownInput" name="n" value="v"></form>
+        <input id="loneInput">
+        </body></html>
+        """);
+    var fetcher378 = new PageFetcher();
+    using var view378 = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), fetcher378), fetcher378, networkGrant);
+    await view378.NavigateAsync(new Uri($"http://127.0.0.1:{server378.Port}/"));
+    await view378.RunScriptsAsync();
+    string S378(string s) => view378.Evaluate(s) as string ?? "";
+    bool B378(string s) => S378(s) == "yes";
+    Check(B378("(function(){ var h = document.getElementById('errHost'); var t = document.getElementById('errTarget'); h.ariaErrorMessageElements = [t]; var a = h.ariaErrorMessageElements.length; h.setAttribute('aria-errormessage', 'errTarget'); var b = h.ariaErrorMessageElements; return a === 1 && b.length === 1 && b[0] === t ? 'yes' : 'no'; })()"),
+        "378: setting the content attribute clears the explicit array reference and resolves from content (aria-element-reflection origin)");
+    Check(B378("(function(){ var h = document.getElementById('errHost'); var t = document.getElementById('errTarget'); h.ariaErrorMessageElements = []; h.setAttribute('aria-errormessage', 'errTarget'); var b = h.ariaErrorMessageElements; h.removeAttribute('aria-errormessage'); return b.length === 1 && b[0] === t && h.ariaErrorMessageElements === null ? 'yes' : 'no'; })()"),
+        "378: an emptied explicit slot still yields to a later content set, and removal reads null");
+    Check(B378("(function(){ var h = document.getElementById('descHost'); var t = document.getElementById('descTarget'); h.ariaDescribedByElements = []; h.setAttribute('aria-describedby', 'descTarget'); var b = h.ariaDescribedByElements; return b.length === 1 && b[0] === t ? 'yes' : 'no'; })()"),
+        "378: the content-wins rule holds for the describedby array (aria-element-reflection origin)");
+    Check(B378("(function(){ var lone = document.getElementById('loneInput'); var own = document.getElementById('ownInput'); var form = document.getElementById('ownForm'); var fresh = document.createElement('input'); return lone.form === null && fresh.form === null && own.form === form ? 'yes' : 'no'; })()"),
+        "378: control.form reads null unassociated and the ancestor form when nested (form-owner fragment origin)");
+    Check(B378("(function(){ var form = document.getElementById('ownForm'); var i = document.createElement('input'); i.setAttribute('form', 'ownForm'); document.body.appendChild(i); var hit = i.form === form; i.setAttribute('form', 'missing378'); var miss = i.form === null; i.remove(); return hit && miss ? 'yes' : 'no'; })()"),
+        "378: control.form honors a resolving form= attribute and nulls on an unresolvable one");
+    Check(B378("(function(){ var d = new DOMParser().parseFromString('<div><form></div><input type=text></form>', 'text/html'); var inp = d.querySelector('input'); var frm = d.querySelector('form'); return typeof d.querySelector === 'function' && inp !== null && frm !== null && inp.form === null ? 'yes' : 'no'; })()"),
+        "378: detached documents serve querySelector, and the misnested input reads null (fragment-parse-form-owner origin)");
+    Check(B378("(function(){ var d = new DOMParser().parseFromString('<div><form></div><input type=text></form>', 'text/html'); var all = d.querySelectorAll('input'); return all.length === 1 && all[0] === d.querySelector('input') ? 'yes' : 'no'; })()"),
+        "378: detached querySelectorAll lists the parsed subtree in order");
+    view378.Dispose();
+    Console.WriteLine("g6 residual surface checks passed");
+}
+else Console.WriteLine("378: skipped (no Lexbor/JSC)");
+    }
 }

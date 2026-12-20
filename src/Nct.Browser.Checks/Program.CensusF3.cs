@@ -327,4 +327,36 @@ internal partial class Program
 
         Console.WriteLine("Browser F3 blob/file/formdata checks passed");
     }
+
+    // ---- 379. FormData filename gate + formdata event (G6) ----
+    // Transcribed from xhr/formdata/append-formelement.html,
+    // set-formelement.html (the filename option is Blob-only)
+    // and xhr/formdata.html (construction and submission fire
+    // formdata; reentrant construction throws).
+    internal static async Task Section379()
+    {
+        var fetch379 = new RecordingScriptFetcher();
+        using var view379 = new BrowserPageView(new BrowserSession(new FakeParser(), fetch379), fetch379, pageCapabilities: networkGrant);
+        await view379.LoadBytesAsync(Encoding.UTF8.GetBytes("text:page"));
+        await view379.RunScriptsAsync();
+        string F379(string s) => view379.Evaluate(s) as string ?? "";
+        bool B379(string s) => F379(s) == "yes";
+        Check(B379("(function(){ var fd = new FormData(); try { fd.append('a', 'b', 'c'); return 'no'; } catch (e) { return e.name === 'TypeError' && !fd.has('a') ? 'yes' : 'no:' + e.name; } })()"),
+            "379: append with a string value and a filename throws TypeError and adds nothing (append-formelement origin)");
+        Check(B379("(function(){ var fd = new FormData(); try { fd.set('a', 'b', 'c'); return 'no'; } catch (e) { return e.name === 'TypeError' && !fd.has('a') ? 'yes' : 'no:' + e.name; } })()"),
+            "379: set with a string value and a filename throws TypeError and adds nothing (set-formelement origin)");
+        Check(B379("(function(){ var fd = new FormData(); var t = ''; try { fd.append('a', new URLSearchParams(), 'c'); t = 'no'; } catch (e) { t = e.name; } fd.append('b', new Blob(['v'], { type: 'text/plain' }), 'f.txt'); fd.append('c', 'plain'); return t === 'TypeError' && fd.get('b') instanceof Blob && fd.get('c') === 'plain' ? 'yes' : 'no:' + t; })()"),
+            "379: a platform-object value with a filename throws, while Blob-with-filename and plain appends work");
+        Check(B379("(function(){ var form = document.createElement('form'); form.innerHTML = '<input name=n1 value=v1>'; document.body.appendChild(form); var seen = null, during = null, type = null; form.addEventListener('formdata', function(e){ e.formData.append('h1', 'vh1'); seen = e.formData; during = e.formData.get('h1'); type = e.type; }); var fd = new FormData(form); var ok = type === 'formdata' && during === 'vh1' && fd.get('h1') === 'vh1' && fd.get('n1') === 'v1'; form.remove(); return ok ? 'yes' : 'no'; })()"),
+            "379: construction fires formdata with a shared entry list (formdata.html origin)");
+        Check(B379("(function(){ var form = document.createElement('form'); form.innerHTML = '<input name=n1 value=v1>'; document.body.appendChild(form); var seen = null; form.addEventListener('formdata', function(e){ seen = e.formData; }); var fd = new FormData(form); var diff = fd !== seen; seen.append('later-key', 'later-value'); var diverged = !fd.has('later-key'); form.remove(); return diff && diverged ? 'yes' : 'no'; })()"),
+            "379: the event's formData is a different object that diverges after dispatch");
+        Check(B379("(function(){ var form = document.createElement('form'); form.innerHTML = '<input name=n11 value=v11>'; document.body.appendChild(form); var counter = 0, err = null; form.addEventListener('formdata', function(e){ counter++; try { new FormData(e.target); } catch (ex) { err = ex.name; } }); new FormData(form); var ok = counter === 1 && err === 'InvalidStateError'; form.remove(); return ok ? 'yes' : 'no'; })()"),
+            "379: reentrant construction in the handler throws InvalidStateError and fires exactly once");
+        Check(B379("(function(){ var fd = new FormData(); var fired = 0; var form = document.createElement('form'); form.innerHTML = '<input name=n value=v>'; document.body.appendChild(form); form.addEventListener('formdata', function(){ fired++; }); new FormData(); var ok = fired === 0 && fd.entries().length === 0; form.remove(); return ok ? 'yes' : 'no'; })()"),
+            "379: constructing without a form fires no event and stays empty");
+        Check(B379("(function(){ var form = document.createElement('form'); form.innerHTML = '<input name=n11 value=v11>'; document.body.appendChild(form); var counter = 0; form.addEventListener('formdata', function(){ counter++; }); new FormData(form); form.submit(); return counter === 2 ? 'yes' : 'no:' + counter; })()"),
+            "379: form.submit() constructs the entry list and fires formdata");
+        Console.WriteLine("Browser G6 formdata checks passed");
+    }
 }

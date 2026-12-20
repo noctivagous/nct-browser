@@ -291,4 +291,28 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("375: skipped (no Lexbor/JSC)");
     }
+
+    // 377: initCustomEvent legacy semantics (CustomEvent.html
+    // origin). The type parameter is mandatory; an absent
+    // detail defaults to null everywhere a CustomEvent detail
+    // surfaces (legacy init, fresh createEvent, constructor).
+    internal static async Task Section377()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var g6Fetch = new Dom8Fetcher();
+    using var g6View = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), g6Fetch), g6Fetch, pageCapabilities: networkGrant);
+    await g6View.NavigateAsync(new Uri("https://dom8.test/events"));
+    await g6View.RunScriptsAsync();
+    string G6(string s) => g6View.Evaluate(s) as string ?? "";
+    bool G6B(string s) => G6(s) == "yes";
+    Check(G6B("(function(){ var e = document.createEvent('CustomEvent'); try { e.initCustomEvent(); return 'no'; } catch (err) { return err.name === 'TypeError' ? 'yes' : 'no:' + err.name; } })()"), "377: initCustomEvent with no arguments throws TypeError (CustomEvent.html origin)");
+    Check(G6B("(function(){ var e = document.createEvent('CustomEvent'); e.initCustomEvent('foo'); return e.type === 'foo' && e.bubbles === false && e.cancelable === false && e.detail === null ? 'yes' : 'no'; })()"), "377: initCustomEvent defaults are type-only with null detail (CustomEvent.html origin)");
+    Check(G6B("(function(){ var e = document.createEvent('CustomEvent'); e.initCustomEvent('b', true, true, 7); return e.type === 'b' && e.bubbles === true && e.cancelable === true && e.detail === 7 ? 'yes' : 'no'; })()"), "377: initCustomEvent carries all four arguments including detail");
+    Check(G6B("document.createEvent('CustomEvent').detail === null ? 'yes' : 'no'"), "377: a fresh createEvent CustomEvent reads detail null, not undefined");
+    Check(G6B("(function(){ var a = new CustomEvent('x'); var b = new CustomEvent('y', { detail: 5 }); var c = new CustomEvent('z', {}); return a.detail === null && b.detail === 5 && c.detail === null ? 'yes' : 'no'; })()"), "377: the CustomEvent constructor defaults a missing or undefined detail to null");
+    g6View.Dispose();
+}
+else Console.WriteLine("377: skipped (no Lexbor/JSC)");
+    }
 }
