@@ -19,3 +19,11 @@ src/Nct.Browser.Core/JavaScript/native/win-x64/*.dll
 
 # Local comparison scratch pages - never commit (swept in once by a broad git add; see the programme closure record)
 tools/compare/testpages-local/
+# front-info capture runtime (regenerable; results.json + shots ARE committed)
+front-info/.chrome-profile/
+front-info/__pycache__/
+
+# Local scratch and probe output (never commit)
+.scratch-*/
+shadow-*.log
+whatwg-probe/
