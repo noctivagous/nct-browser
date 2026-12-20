@@ -314,11 +314,14 @@ else Console.WriteLine("159: skipped (no Lexbor/JSC)");
     // while reads always resolve live. Parked, with reasons in the
     // G5 report: Object.defineProperty over an existing supported
     // name silently keeps the live value instead of throwing (the
-    // C API exposes no define hook), and a defineProperty-created
-    // expando shadowed by a later-appearing same-named element
-    // converges to the element instead of keeping the user value
-    // (defines are invisible to native code, so the reconciler
-    // cannot tell user-owned from unseen).
+    // C API exposes no define hook); strict delete of a supported
+    // name silently keeps instead of throwing (this engine never
+    // throws on deleteProperty-false and the callback gets no
+    // strictness signal); and a defineProperty-created expando
+    // shadowed by a later-appearing same-named element converges
+    // to the element instead of keeping the user value (defines
+    // are invisible to native code, so the reconciler cannot tell
+    // user-owned from unseen).
     internal static async Task Section376()
     {
 if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
@@ -361,8 +364,8 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         "376: getOwnPropertyNames yields indices plus the supported names (origin: forms lane)");
     Check(B376("(function(){ var els = document.getElementsByTagName('span'); var names = Object.getOwnPropertyNames(els).join(','); var d = Object.getOwnPropertyDescriptor(els, 'nm1'); var descOk = d.value === document.getElementById('sp1') && d.enumerable === false && d.configurable === true && d.writable === false; return (names === '0,1,sp1,nm1,sp2' && descOk) ? 'yes' : 'no'; })()"),
         "376: tag collections list indices plus id/name members with legacy named-property descriptors (origin: supported-property-names lane)");
-    Check(B376("(function(){ var els = document.getElementsByTagName('span'); els.extra376 = 'v'; var listed = Object.getOwnPropertyNames(els).join(','); var kept = els.extra376; els.nm1 = 5; var still = els.nm1 === document.getElementById('sp1'); var strictThrow = (function(){ 'use strict'; try { els.nm1 = 5; return 'no'; } catch (e) { return e.name; } })(); var strictDel = (function(){ 'use strict'; try { delete els.nm1; return 'no'; } catch (e) { return e.name; } })(); return (listed === '0,1,sp1,nm1,sp2,extra376' && kept === 'v' && still && strictThrow === 'TypeError' && strictDel === 'TypeError' && els.nm1 === document.getElementById('sp1')) ? 'yes' : 'no'; })()"),
-        "376: expandos stick, named assignment keeps with strict TypeError, named delete refuses with strict TypeError (origin: supported-property-names lane)");
+    Check(B376("(function(){ var els = document.getElementsByTagName('span'); els.extra376 = 'v'; var listed = Object.getOwnPropertyNames(els).join(','); var kept = els.extra376; els.nm1 = 5; var still = els.nm1 === document.getElementById('sp1'); var strictThrow = (function(){ 'use strict'; try { els.nm1 = 5; return 'no'; } catch (e) { return e.name; } })(); delete els.nm1; var keptAfterDelete = els.nm1 === document.getElementById('sp1'); return (listed === '0,1,sp1,nm1,sp2,extra376' && kept === 'v' && still && strictThrow === 'TypeError' && keptAfterDelete) ? 'yes' : 'no'; })()"),
+        "376: expandos stick, named assignment keeps (sloppy silent, strict TypeError), named delete keeps the value (origin: supported-property-names lane; strict-delete throw parked: this engine never throws on deleteProperty-false)");
     Check(B376("(function(){ var els = document.getElementsByTagName('span'); els['late376'] = 5; var d = document.createElement('span'); d.id = 'late376'; document.body.appendChild(d); var shadow = els['late376']; var item = els.namedItem('late376'); delete els['late376']; var revealed = els['late376']; document.body.removeChild(d); return (shadow === 5 && item === d && revealed === d) ? 'yes' : 'no'; })()"),
         "376: an expando shadows a later-appearing named property until delete reveals it (origin: supported-property-names lane)");
     view376.Dispose();
