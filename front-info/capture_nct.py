@@ -387,6 +387,13 @@ def child_env(live_path):
     debug line to NCT_BROWSER_LOG as it runs, so a killed load
     still leaves its pipeline stages behind for the phase split.
     A fresh path per attempt keeps attribution exact."""
+    try:
+        # Truncate, never append: the browser only appends, so a
+        # stale file from an earlier attempt would merge two runs.
+        if os.path.exists(live_path):
+            os.remove(live_path)
+    except OSError:
+        pass
     env = dict(os.environ)
     env['NCT_BROWSER_LOG'] = live_path
     return env
