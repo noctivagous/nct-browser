@@ -1095,6 +1095,19 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (friendly.Item1 is not null) ReportProgress(context, friendly.Item1, friendly.Item2);
     }
 
+    /// <summary>Capture-pipeline boundary marker (Tranche P
+    /// instrument): records a navigation stage boundary for the
+    /// current context, timed from its clock. Measurement only:
+    /// the same log + trace + progress path every other stage
+    /// uses; no fetch, layout, paint or settle behaviour change.
+    /// Public because the headless capture host (App) calls it;
+    /// there is no InternalsVisibleTo grant.</summary>
+    public void LogCaptureStage(string stage)
+    {
+        var context = current;
+        if (context is not null) Stage(context, stage);
+    }
+
     /// <summary>A checked fetch for a page context: the per-hop
     /// policy check (capability, scheme, mixed content) composed
     /// with the private-network address gate, whose vetted address

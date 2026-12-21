@@ -101,6 +101,7 @@ internal static class Program
             // the picture paints.
             var captureSettle = LayoutCompare.SettleOptions.From(options.SettleMode, options.SettleTimeoutSeconds, options.SettleMarker);
             await LayoutCompare.SettleNctAsync(view, captureSettle, options.Width, options.Height);
+            view.LogCaptureStage("settled");
             layout = view.Relayout(options.Width, options.Height) ?? layout;
             height = Math.Max(1, (int)Math.Ceiling(Math.Max(layout.ContentHeight, view.LastViewportHeight)));
             using var picture = view.RecordPicture(options.Width);
@@ -156,6 +157,7 @@ internal static class Program
                     shotData = fullData;
                 }
                 await File.WriteAllBytesAsync(screenshot, shotData);
+                view.LogCaptureStage("shot");
             }
         }
         if (options.Report is { } report) await File.WriteAllTextAsync(report, DebugInfo.CaptureJson(view, options.Url, extraDiagnostics.Count == 0 ? diagnostics : diagnostics.Concat(extraDiagnostics).ToArray()));

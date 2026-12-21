@@ -39,6 +39,14 @@ mode present only when at least two attempts succeeded). The entry's
 loadTimeMs stays what it always was -- the wall-clock of the whole
 capture subprocess -- and is NOT the metric.
 
+Tranche P appends the phase split as entry['phaseMs']: absolute
+context-clock offsets {fetch, parse, styles, images, scripts,
+settled, shot} plus layout {passes, totalMs, maxMs} for the main
+generation (see parse_phase_split for the pinned shape). The
+browser logs settled/shot itself; each attempt also redirects its
+incremental debug log (NCT_BROWSER_LOG) to a per-run file so a
+killed load still yields a partial split.
+
 A page load is budgeted per site (user ruling, 2026-12-08): all of
 a site's load attempts together get LOAD_BUDGET_SEC (120 s) of wall
 clock, measured from the first attempt's start. Each attempt's
@@ -211,6 +219,74 @@ def final_url_from_log(log_path):
     return published[max(done)]
 
 
+NAV_LAYOUT = re.compile(r'phase timings gen=(\d+):.*?total=(\d+)ms')
+
+
+# Pinned export shape for the per-load phase split (Tranche P).
+# Absolute context-clock offsets (ms from navigation start), NOT
+# deltas: pipeline stages overlap (images re-run after scripts
+# start), so differencing misleads. Null when the stage never
+# logged. scripts IS the load event (see parse_load_event_ms).
+# layout counts every [layout] phase-timings line for the main
+# generation and sums their totals -- a very large document
+# re-lays-out once per pass, so the pass count carries that
+# diagnosis. partial=True marks splits read from the incremental
+# live log after the run was killed (settled/shot cannot exist
+# there); success-path splits come from the --log file.
+# fetch covers the top-level document fetch; subresource fetches
+# fold into the styles/images/scripts stages that await them.
+def parse_phase_split(log_text, final_url, partial=False):
+    published = {}
+    stages = {}
+    layouts = {}
+    for line in log_text.splitlines():
+        m = NAV_PUBLISHED.search(line)
+        if m:
+            published[int(m.group(1))] = m.group(2)
+        m = NAV_STAGE.search(line)
+        if m:
+            stages.setdefault(int(m.group(2)), {})[m.group(1)] = \
+                int(m.group(3))
+        m = NAV_LAYOUT.search(line)
+        if m:
+            layouts.setdefault(int(m.group(1)), []).append(int(m.group(2)))
+    if not stages:
+        return None
+    done = [g for g, st in stages.items() if 'scripts' in st]
+    gen = None
+    if final_url:
+        for g in done:
+            if published.get(g) == final_url:
+                gen = g
+                break
+    if gen is None:
+        gen = min(done) if done else min(stages)
+    st = stages[gen]
+    lays = layouts.get(gen, [])
+    return {
+        'gen': gen,
+        'partial': partial,
+        'fetch': st.get('fetch'),
+        'parse': st.get('parse'),
+        'styles': st.get('styles'),
+        'images': st.get('images'),
+        'scripts': st.get('scripts'),
+        'settled': st.get('settled'),
+        'shot': st.get('shot'),
+        'layout': ({'passes': len(lays),
+                    'totalMs': sum(lays),
+                    'maxMs': max(lays)} if lays else None),
+    }
+
+
+def read_text(path):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
 # The browser's --diagnostics text carries the same five
 # diagnostic lists the --report JSON used to embed, under these
 # section headers (the dashes are U+2014, written as escapes so
@@ -306,7 +382,18 @@ def median_ms(values, min_successes=2):
     return (vals[mid - 1] + vals[mid]) / 2
 
 
-def timing_attempt(exe, url, timeout, log_path, final_url):
+def child_env(live_path):
+    """Per-attempt incremental debug log: the browser appends every
+    debug line to NCT_BROWSER_LOG as it runs, so a killed load
+    still leaves its pipeline stages behind for the phase split.
+    A fresh path per attempt keeps attribution exact."""
+    env = dict(os.environ)
+    env['NCT_BROWSER_LOG'] = live_path
+    return env
+
+
+def timing_attempt(exe, url, timeout, log_path, final_url,
+                   live_path=None):
     """Timing-only load: a fresh headless process navigates and
     writes its --log output; the load metric is parsed from the
     log. No screenshot, no report, no layout outputs. Returns int
@@ -319,7 +406,8 @@ def timing_attempt(exe, url, timeout, log_path, final_url):
            '--log', log_path]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
-                           timeout=timeout)
+                           timeout=timeout,
+                           env=child_env(live_path) if live_path else None)
     except subprocess.TimeoutExpired:
         return None
     if p.returncode != 0:
@@ -415,7 +503,9 @@ def main(argv=None):
         chrome_layout = os.path.join(HERE, f'chrome-layout-{slug}.json')
         compare = os.path.join(HERE, f'layout-compare-{slug}.json')
         log1 = os.path.join(HERE, f'nct-log-{slug}.txt')
+        live1 = os.path.join(HERE, f'nct-livelog-{slug}.txt')
         attempt1 = None
+        attempt_logs = []
         t0 = time.time()
         try:
             cmd = [args.exe, '--headless', '--url', site['url'],
@@ -432,7 +522,7 @@ def main(argv=None):
             attempt_timeout = min(args.timeout, LOAD_BUDGET_SEC)
             p = subprocess.run(
                 cmd, capture_output=True, text=True,
-                timeout=attempt_timeout)
+                timeout=attempt_timeout, env=child_env(live1))
             entry['loadTimeMs'] = int((time.time() - t0) * 1000)
             entry['exitCode'] = p.returncode
             compared = False
@@ -478,6 +568,7 @@ def main(argv=None):
             if entry['ok']:
                 attempt1 = parse_load_event_ms(
                     log1, entry.get('finalUrl'))
+            attempt_logs.append((log1, live1, attempt1 is not None))
         except subprocess.TimeoutExpired:
             entry['ok'] = False
             entry['loadTimeMs'] = int((time.time() - t0) * 1000)
@@ -498,10 +589,29 @@ def main(argv=None):
             if remaining <= 0:
                 attempts.append(None)
                 continue
-            attempts.append(timing_attempt(
+            logn = os.path.join(HERE, f'nct-log-{slug}-a{n}.txt')
+            liven = os.path.join(HERE, f'nct-livelog-{slug}-a{n}.txt')
+            val = timing_attempt(
                 args.exe, site['url'], min(args.timeout, remaining),
-                os.path.join(HERE, f'nct-log-{slug}-a{n}.txt'),
-                entry.get('finalUrl')))
+                logn, entry.get('finalUrl'), liven)
+            attempts.append(val)
+            attempt_logs.append((logn, liven, val is not None))
+        # Phase split (Tranche P): first completed attempt's --log,
+        # else the killed first attempt's incremental live log
+        # (partial: how far the pipeline got before the budget).
+        entry['phaseMs'] = None
+        for (lp, _, done) in attempt_logs:
+            if done:
+                text = read_text(lp)
+                if text:
+                    entry['phaseMs'] = parse_phase_split(
+                        text, entry.get('finalUrl'))
+                    break
+        if entry['phaseMs'] is None:
+            live_text = read_text(live1)
+            if live_text:
+                entry['phaseMs'] = parse_phase_split(
+                    live_text, entry.get('finalUrl'), partial=True)
         entry['loadMsAttempts'] = attempts
         entry['loadMsMedian'] = median_ms(
             attempts, min_successes=1 if args.load_attempts == 1 else 2)
