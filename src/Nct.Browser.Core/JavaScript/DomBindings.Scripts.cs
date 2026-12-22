@@ -14,6 +14,15 @@ internal sealed partial class DomBindings
 
     
 
+    /// <summary>P2 fetch-queue trace (pipeline visibility goal):
+    /// flag-gated per-entry timestamps for the ordered dynamic-script
+    /// queue: fetch requested / fetch complete (outcome) / head-blocked
+    /// identity / delivery posted. Off = no recording: zero new log
+    /// lines, no behaviour or timing change. Timestamps come from the
+    /// debug log's own line clock. Measurement only.</summary>
+    private static readonly bool FetchQueueTraceEnabled =
+        Environment.GetEnvironmentVariable("NCT_FETCH_QUEUE_TRACE") == "1";
+
     private void HoldLoadDelay(ScriptState state)
     {
         if (state.LoadDelayHeld) return;
@@ -305,6 +314,7 @@ internal sealed partial class DomBindings
             state.CorsMode = CrossOriginModeOf(node);
             state.Integrity = node.GetAttribute("integrity");
             state.FetchState = ScriptFetchState.Fetching;
+            if (FetchQueueTraceEnabled) BrowserDebugLog.Log("script", $"fetch-queue fetch-requested seq={state.Sequence} url={state.RequestUrl} scheduling={state.Scheduling}");
             if (state.Scheduling == ScriptScheduling.Ordered)
                 orderedScriptQueue.Add((node, state));
             HoldLoadDelay(state);
@@ -631,6 +641,7 @@ internal sealed partial class DomBindings
             state.FetchedSource = TextDecoding.DecodeBytes(result.Bytes, result.CharacterSet);
             BrowserDebugLog.Log("script", $"dynamic script fetched: {state.RequestUrl} -> {result.FinalUrl} ({result.Bytes.Length} bytes)");
         }
+        if (FetchQueueTraceEnabled) BrowserDebugLog.Log("script", $"fetch-queue fetch-complete seq={state.Sequence} url={state.RequestUrl} outcome={state.FetchState}");
         if (state.Scheduling == ScriptScheduling.Ordered) DrainOrderedScriptQueue();
         else if (state.FetchState == ScriptFetchState.Fetched)
             scheduler.Post(() => ExecuteDynamicExternalScript(node, state));
@@ -653,10 +664,19 @@ internal sealed partial class DomBindings
         while (orderedScriptQueue.Count > 0)
         {
             var (node, state) = orderedScriptQueue[0];
-            if (state.FetchState == ScriptFetchState.Fetching) break;
-            if (OrderedCrossQueueBlocked(state)) break;
+            if (state.FetchState == ScriptFetchState.Fetching)
+            {
+                if (FetchQueueTraceEnabled) BrowserDebugLog.Log("script", $"fetch-queue head-blocked seq={state.Sequence} url={state.RequestUrl} behind={orderedScriptQueue.Count - 1}");
+                break;
+            }
+            if (OrderedCrossQueueBlocked(state))
+            {
+                if (FetchQueueTraceEnabled) BrowserDebugLog.Log("script", $"fetch-queue cross-blocked seq={state.Sequence} url={state.RequestUrl} behind={orderedScriptQueue.Count - 1}");
+                break;
+            }
             orderedScriptQueue.RemoveAt(0);
             progressed = true;
+            if (FetchQueueTraceEnabled) BrowserDebugLog.Log("script", $"fetch-queue delivered seq={state.Sequence} url={state.RequestUrl} outcome={state.FetchState}");
             if (state.FetchState == ScriptFetchState.Fetched)
                 scheduler.Post(() => ExecuteDynamicExternalScript(node, state));
             else if (state.FetchState == ScriptFetchState.Failed)
