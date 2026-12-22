@@ -1079,9 +1079,22 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// also raise a NavigationProgress report under the stage's
     /// user-facing name, so the shell's status line names the work
     /// actually in flight.</summary>
+    /// <summary>P5/P6 per-stage retained memory (pipeline visibility
+    /// goal): flag-gated whole-process memory line at every navigation
+    /// stage boundary, tagged with the stage name so the sweep can carry
+    /// a memory column per stage instead of one DomComplete line. Off =
+    /// no recording: zero new log lines, no behaviour or timing change.
+    /// On (NCT_STAGE_MEMORY=1) = one extra "memory" line per Stage() call
+    /// in the same shape as LogNavigationMemory. Whole-process numbers
+    /// (not per-allocation attribution); fetch included under the same
+    /// scheme, which is P6's whole job. Measurement only.</summary>
+    public static readonly bool StageMemoryEnabled =
+        Environment.GetEnvironmentVariable("NCT_STAGE_MEMORY") == "1";
+
     private void Stage(PageContext context, string stage)
     {
         BrowserDebugLog.Log("nav", $"stage {stage} gen={context.Generation} elapsed={context.Clock.ElapsedMilliseconds}ms");
+        if (StageMemoryEnabled) BrowserDebugLog.Log("memory", $"stage-mem stage={stage} gen={context.Generation} elapsed={context.Clock.ElapsedMilliseconds}ms managed={System.GC.GetTotalMemory(false)} working={System.Diagnostics.Process.GetCurrentProcess().WorkingSet64}");
         lock (context.TraceStages)
         {
             if (stage.EndsWith("-start", StringComparison.Ordinal))
