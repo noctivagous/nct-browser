@@ -1,3 +1,4 @@
+using Nct.Browser.Core.Debug;
 using SkiaSharp;
 
 namespace Nct.Browser.Rendering;
@@ -64,13 +65,20 @@ public static class PageScreenshot
     public static byte[] EncodeViewport(
         SKPicture picture, int width, int viewportHeight, SKEncodedImageFormat format, int quality)
     {
+        var rasterWatch = System.Diagnostics.Stopwatch.StartNew();
         using var bitmap = new SKBitmap(width, Math.Max(1, viewportHeight));
         using var canvas = new SKCanvas(bitmap);
         canvas.DrawPicture(picture);
+        rasterWatch.Stop();
+        BrowserDebugLog.Log("layout", $"[shot] stage raster elapsed={rasterWatch.ElapsedMilliseconds}ms {width}x{Math.Max(1, viewportHeight)}");
+        var encodeWatch = System.Diagnostics.Stopwatch.StartNew();
         using var image = SKImage.FromBitmap(bitmap);
         using var data = image.Encode(format, quality)
             ?? throw new InvalidOperationException($"Could not encode {format} image.");
-        return data.ToArray();
+        var bytes = data.ToArray();
+        encodeWatch.Stop();
+        BrowserDebugLog.Log("layout", $"[shot] stage encode elapsed={encodeWatch.ElapsedMilliseconds}ms bytes={bytes.Length}");
+        return bytes;
     }
 
     /// <summary>Encodes a GPU-surface readback bitmap (G1): the bitmap

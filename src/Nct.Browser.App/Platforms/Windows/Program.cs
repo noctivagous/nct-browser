@@ -104,7 +104,15 @@ internal static class Program
             view.LogCaptureStage("settled");
             layout = view.Relayout(options.Width, options.Height) ?? layout;
             height = Math.Max(1, (int)Math.Ceiling(Math.Max(layout.ContentHeight, view.LastViewportHeight)));
-            using var picture = view.RecordPicture(options.Width);
+            // Viewport screenshots rasterize only the visible region
+            // (EncodeViewport replays the picture into a viewport-sized
+            // bitmap): when the picture serves nothing else (no --picture
+            // export, no PDF), record only the viewport's fragments. The
+            // cull is exact — clipped-away fragments contribute no
+            // pixels, shadows/filters are never culled, order unchanged.
+            var cull = options.ScreenshotMode == ScreenshotMode.Viewport && options.Picture is null && options.Pdf is null
+                ? new SkiaSharp.SKRect(0, 0, options.Width, options.Height) : (SkiaSharp.SKRect?)null;
+            using var picture = view.RecordPicture(options.Width, cull);
             if (options.Picture is { } skp)
             {
                 using var data = picture.Serialize() ?? throw new InvalidOperationException("Could not serialize the Skia picture.");

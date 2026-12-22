@@ -10332,8 +10332,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
     }
 
-    /// <summary>Record the page paint operations for replay or export. The caller owns the picture.</summary>
-    public SKPicture RecordPicture(double viewportWidth)
+    /// <summary>Record the page paint operations for replay or export. The caller owns the picture.
+    /// A cull rect limits recording to intersecting fragments (an exact
+    /// subset for replay clipped to that rect: box-shadow/filter
+    /// fragments are never culled and paint order is unchanged); null
+    /// records everything, as exporters need.</summary>
+    public SKPicture RecordPicture(double viewportWidth, SKRect? cullRect = null)
     {
         // The recorded paint enumerates the live document (the
         // painter reads Descendants, e.g. for fieldset legends),
@@ -10344,21 +10348,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // BrowserDocument.Descendants, "Collection was
         // modified"), escaping the headless capture before the
         // compare walk is ever reached.
-        return WithEngineGate(() => RecordPictureCore(viewportWidth));
+        return WithEngineGate(() => RecordPictureCore(viewportWidth, cullRect));
     }
 
-    private SKPicture RecordPictureCore(double viewportWidth)
+    private SKPicture RecordPictureCore(double viewportWidth, SKRect? cullRect = null)
     {
         var layout = RelayoutPreserveHeight(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
         var height = Math.Max(1, Math.Ceiling(Math.Max(layout.ContentHeight, LastViewportHeight)));
+        var paintWatch = System.Diagnostics.Stopwatch.StartNew();
         using var recorder = new SKPictureRecorder();
         var canvas = recorder.BeginRecording(new SKRect(0, 0, (float)viewportWidth, (float)height));
         FragmentPainter.Paint(canvas, layout, context.Styles!, images: ImageLookupFor(context), backgroundImages: ImageLookupFor(context),
             background: PageBackground(), svgRoots: context.SvgRoots, document: context.Document,
-            controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
+            controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context), cullRect: cullRect);
         PaintChildFrames(canvas, context);
-        return recorder.EndRecording();
+        var picture = recorder.EndRecording();
+        paintWatch.Stop();
+        BrowserDebugLog.Log("layout", $"[shot] stage paint elapsed={paintWatch.ElapsedMilliseconds}ms fragments={layout.Fragments.Count} height={height} culled={cullRect is not null}");
+        return picture;
     }
 
     /// <summary>If the point hits a fragment whose node is inside an anchor with
