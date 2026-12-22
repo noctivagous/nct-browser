@@ -146,8 +146,10 @@ public static class DebugInfo
         foreach (var node in document.Descendants(document.DocumentNode))
         {
             if (node.Kind != BrowserNodeKind.Element) continue;
-            if (!styles.TryGetValue(node.Id, out var style) || style.Values.Count == 0) continue;
-            b.AppendLine($"<{node.Name}> [{node.Id}]: " + string.Join("; ", style.Values.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}")));
+            if (!styles.TryGetValue(node.Id, out var style)) continue;
+            var effective = style.ToEffectiveDictionary();
+            if (effective.Count == 0) continue;
+            b.AppendLine($"<{node.Name}> [{node.Id}]: " + string.Join("; ", effective.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}={kv.Value}")));
             if (++shown >= 60) { b.AppendLine("… (truncated at 60 elements)"); break; }
         }
         return shown == 0 ? "(no element has computed values)" : b.ToString();
@@ -187,7 +189,7 @@ public static class DebugInfo
                 id = node.Id,
                 path = paths.GetValueOrDefault(node.Id),
                 tag = node.Name,
-                styles = view.Styles is { } styles && styles.TryGetValue(node.Id, out var style) ? style.Values : null
+                styles = view.Styles is { } styles && styles.TryGetValue(node.Id, out var style) ? style.ToEffectiveDictionary() : null
             }).ToArray();
         var fragments = view.Layout?.Fragments.Select(f => new
         {

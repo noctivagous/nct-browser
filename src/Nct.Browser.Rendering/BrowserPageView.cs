@@ -8402,7 +8402,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var (nodeId, animated) in clockOverlay)
         {
             if (!clockStyles.TryGetValue(nodeId, out var baseStyle)) continue;
-            var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
+            var merged = baseStyle.ToEffectiveDictionary();
             foreach (var (property, value) in animated) merged[property] = value;
             clockStyles[nodeId] = new ComputedStyle(merged, baseStyle.MarginTopFromUserAgent, baseStyle.MarginBottomFromUserAgent);
         }
@@ -8769,7 +8769,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var (nodeId, animated) in animationOverlay ?? [])
         {
             if (!styles.TryGetValue(nodeId, out var baseStyle)) continue;
-            var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
+            var merged = baseStyle.ToEffectiveDictionary();
             foreach (var (property, value) in animated) merged[property] = value;
             styles[nodeId] = new ComputedStyle(merged, baseStyle.MarginTopFromUserAgent, baseStyle.MarginBottomFromUserAgent);
         }
@@ -10133,7 +10133,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var (nodeId, animated) in overlay)
         {
             if (!styles.TryGetValue(nodeId, out var baseStyle)) return false;
-            var merged = new Dictionary<string, string>(baseStyle.Values, StringComparer.Ordinal);
+            var merged = baseStyle.ToEffectiveDictionary();
             foreach (var (property, value) in animated) merged[property] = value;
             styles[nodeId] = new ComputedStyle(merged, baseStyle.MarginTopFromUserAgent, baseStyle.MarginBottomFromUserAgent);
         }
