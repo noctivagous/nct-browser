@@ -8103,6 +8103,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     // removed per the advisor's disposition, null result preserved
     // in the programme record.
 
+    /// <summary>Relayout at the given width keeping the current viewport
+    /// height (or 768 when no viewport was ever set). A width-only
+    /// relayout must not reset the height to the 768 default: on a page
+    /// laid out at another height that shrink is a media-changed full
+    /// re-cascade (observed: a settled 1280x800 WHATWG capture paid a
+    /// second ~95 s full pass at 1280x768 from RecordPictureCore).
+    /// Callers that mean an explicit size keep using Relayout.</summary>
+    public LayoutResult? RelayoutPreserveHeight(double viewportWidth, bool refreshCommittedAnimation = false)
+        => Relayout(viewportWidth, LastViewportHeight > 0 ? LastViewportHeight : 768, refreshCommittedAnimation);
+
     public LayoutResult? Relayout(double viewportWidth, double viewportHeight = 768, bool refreshCommittedAnimation = false)
     {
         SetViewport(viewportWidth, viewportHeight);
@@ -10316,7 +10326,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private byte[] RenderPngCore(double viewportWidth)
     {
-        var currentLayout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
+        var currentLayout = RelayoutPreserveHeight(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
         return FragmentPainter.RenderPng(currentLayout, context.Styles!, viewportWidth, images: ImageLookupFor(context), backgroundImages: ImageLookupFor(context),
             background: PageBackground(), minHeight: LastViewportHeight, svgRoots: context.SvgRoots, document: context.Document, controls: nodeId => ControlPaintOf(context, nodeId), popup: PopupPaintOf(context));
@@ -10339,7 +10349,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
     private SKPicture RecordPictureCore(double viewportWidth)
     {
-        var layout = Relayout(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
+        var layout = RelayoutPreserveHeight(viewportWidth) ?? throw new InvalidOperationException("No page is loaded.");
         var context = current!;
         var height = Math.Max(1, Math.Ceiling(Math.Max(layout.ContentHeight, LastViewportHeight)));
         using var recorder = new SKPictureRecorder();

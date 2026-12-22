@@ -124,7 +124,7 @@ public static class DebugInfo
         // mutated the DOM after the script stage reads as empty
         // here until a paint happens. Relayout is staleness-checked
         // and returns the cached layout when nothing changed.
-        if (view is not null) view.Relayout(view.LastViewportWidth > 0 ? view.LastViewportWidth : 1084);
+        if (view is not null) view.RelayoutPreserveHeight(view.LastViewportWidth > 0 ? view.LastViewportWidth : 1084);
         if (view?.Layout is not { } layout) return "(no layout)";
         var b = new StringBuilder();
         b.AppendLine($"{layout.Fragments.Count} fragments, content height {layout.ContentHeight:F1}");
@@ -257,7 +257,7 @@ public static class DebugInfo
 
     private static string LinesJsonCore(BrowserPageView view)
     {
-        if (view is not null) view.Relayout(view.LastViewportWidth > 0 ? view.LastViewportWidth : 1084);
+        if (view is not null) view.RelayoutPreserveHeight(view.LastViewportWidth > 0 ? view.LastViewportWidth : 1084);
         if (view?.Layout is not { } layout || view.Document is not { } document)
             return "{\"blocks\":[]}";
         var paths = new Dictionary<string, string>(StringComparer.Ordinal);
