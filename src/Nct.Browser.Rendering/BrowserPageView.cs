@@ -6072,6 +6072,13 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (waited) BrowserDebugLog.Log("script", $"the load event waited for dynamic obligations (gen={context.Generation})");
     }
 
+    /// <summary>P3 settle evidence (pipeline visibility goal): whether
+    /// this view's pump currently runs in owner mode (signals, never
+    /// executes) as opposed to direct execution. The settle loop reports
+    /// it in the pump-mode bit so a vacuous pumped==0 conjunct reads as
+    /// owner-mode rather than an idle queue.</summary>
+    public bool IsOwnerPumpActive => OwnerPumpEnabled && current?.ExecutionOwner is not null;
+
     /// <summary>Pumps the current page's script task queue (due timers and
     /// posted tasks, a microtask checkpoint after each) — the shell calls
     /// this on its own timer. Returns how many tasks ran.</summary>

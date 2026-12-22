@@ -5,7 +5,9 @@ using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System;
 using Nct.Browser.Core;
+using Nct.Browser.Core.Debug;
 using Nct.Browser.Rendering;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -336,10 +338,31 @@ public static class LayoutCompare
     // would turn but a headless process must turn itself.
     // ------------------------------------------------------------------
 
+    /// <summary>P3 settle evidence (pipeline visibility goal): flag-gated
+    /// pump-mode bit plus settle entry/exit memory lines. Off = no
+    /// recording: zero new log lines, no Detail change, no behaviour or
+    /// timing change. On (NCT_SETTLE_TRACE=1) the three Detail strings gain
+    /// a " pump=owner|direct pumpedTotal=N" suffix and the log gains one
+    /// "memory" line at settle entry plus one per exit. The memory lines
+    /// reuse the LogNavigationMemory one-liner shape (whole-process
+    /// managed + working set); per-stage attribution stays P5's job.
+    /// Measurement only.</summary>
+    private static readonly bool SettleTraceEnabled =
+        Environment.GetEnvironmentVariable("NCT_SETTLE_TRACE") == "1";
+
+    private static void LogSettleMemory(string mode, string outcome, long elapsedMs)
+    {
+        if (!SettleTraceEnabled) return;
+        BrowserDebugLog.Log("memory", $"settle mode={mode} outcome={outcome} elapsedMs={elapsedMs} managed={GC.GetTotalMemory(false)} working={System.Diagnostics.Process.GetCurrentProcess().WorkingSet64}");
+    }
+
     public static async Task<SettleInfo> SettleNctAsync(BrowserPageView view, SettleOptions options, int width, int height)
     {
         string mode = options.Mode.ToString().ToLowerInvariant();
         var watch = Stopwatch.StartNew();
+        long pumpedTotal = 0;
+        string PumpNote() => SettleTraceEnabled ? $" pump={(view.IsOwnerPumpActive ? "owner" : "direct")} pumpedTotal={pumpedTotal}" : "";
+        LogSettleMemory(mode, "entry", 0);
         var timeout = TimeSpan.FromSeconds(options.TimeoutSeconds);
         long lastVersion = view.Document?.Version ?? -1;
         int quietMs = 0;
@@ -362,6 +385,7 @@ public static class LayoutCompare
         {
             int pumped = 0;
             try { pumped = view.PumpScriptTasks(512); } catch { /* the page was replaced mid-settle */ }
+            if (SettleTraceEnabled) pumpedTotal += pumped;
             if (!docLoaded && DocumentLoaded(view)) { docLoaded = true; docLoadedMs = watch.ElapsedMilliseconds; }
             if (!markerMet && options.Marker is { } marker)
             {
@@ -391,8 +415,11 @@ public static class LayoutCompare
             if (options.Mode == SettleMode.Load)
             {
                 if (quietMs >= 500)
+                {
+                    LogSettleMemory(mode, "settled", watch.ElapsedMilliseconds);
                     return new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
-                        "task queue idle, no resource collection in flight, and document version unchanged for 500 ms after the navigation pipeline");
+                        "task queue idle, no resource collection in flight, and document version unchanged for 500 ms after the navigation pipeline" + PumpNote());
+                }
             }
             else if (markerMet && docLoaded && quietMs >= 300)
             {
@@ -401,14 +428,17 @@ public static class LayoutCompare
                 if (hash is not null && hash == lastHash)
                 {
                     if (++stableSeen >= 2)
+                    {
+                        LogSettleMemory(mode, "settled", watch.ElapsedMilliseconds);
                         return stateMode
                             ? new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
-                                $"stage 1 document loaded at {docLoadedMs} ms; stage 2 application state observed at {markerMetMs} ms; stage 3 resources drained and layout hash stable across two probes; stage 4 capture is committed from one generation by the capture path",
+                                $"stage 1 document loaded at {docLoadedMs} ms; stage 2 application state observed at {markerMetMs} ms; stage 3 resources drained and layout hash stable across two probes; stage 4 capture is committed from one generation by the capture path" + PumpNote(),
                                 "complete")
                             : new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
-                                options.Mode == SettleMode.Marker
+                                (options.Mode == SettleMode.Marker
                                     ? "completion marker observed; resources drained; layout hash stable across two probes"
-                                    : "resources drained; layout hash stable across two probes after the load milestone");
+                                    : "resources drained; layout hash stable across two probes after the load milestone") + PumpNote());
+                    }
                 }
                 else { stableSeen = 0; lastHash = hash; }
             }
@@ -417,13 +447,15 @@ public static class LayoutCompare
         if (stateMode)
         {
             string stage = !docLoaded ? "document-loaded" : !markerMet ? "application-state" : "geometry-stable";
+            LogSettleMemory(mode, "timeout", watch.ElapsedMilliseconds);
             return new SettleInfo(mode, "timeout", watch.ElapsedMilliseconds,
                 $"state-qualified settle timed out at stage {stage} within {options.TimeoutSeconds}s " +
-                $"(documentLoaded={(docLoaded ? docLoadedMs + "ms" : "never")}, applicationState={(markerMet ? markerMetMs + "ms" : "never")}, quietMs={quietMs}, resourcesPending={sawResources}); the capture is incomplete, not a parity verdict",
+                $"(documentLoaded={(docLoaded ? docLoadedMs + "ms" : "never")}, applicationState={(markerMet ? markerMetMs + "ms" : "never")}, quietMs={quietMs}, resourcesPending={sawResources}); the capture is incomplete, not a parity verdict" + PumpNote(),
                 stage);
         }
+        LogSettleMemory(mode, "timeout", watch.ElapsedMilliseconds);
         return new SettleInfo(mode, "timeout", watch.ElapsedMilliseconds,
-            $"no settle within {options.TimeoutSeconds}s (markerMet={markerMet}, quietMs={quietMs}, resourcesPending={sawResources}); the capture is incomplete, not a parity verdict");
+            $"no settle within {options.TimeoutSeconds}s (markerMet={markerMet}, quietMs={quietMs}, resourcesPending={sawResources}); the capture is incomplete, not a parity verdict" + PumpNote());
     }
 
     private static bool DocumentLoaded(BrowserPageView view)
