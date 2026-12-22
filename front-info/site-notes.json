@@ -133,10 +133,10 @@
     "html-spec-whatwg-org": {
       "description": "The HTML Standard is served as one single page of specification text, hundreds of thousands of elements. Chrome loads it, slowly. NCT receives the same document, but a load does not complete: the NCT frame therefore shows the allotted-time message rather than a screenshot, and the load line carries Chrome's figure only.",
       "featureGaps": [
-        "Long-document throughput: dirty-element invalidation and compact style storage have landed; what remains is the match cost and the shot-stage cost (the named next drivers), and beyond those the structural options (incremental layout, viewport-windowed layout), which are programme-level choices, not patches."
+        "Long-document throughput: the live-finish tranches have landed (live match from about 25 s to about 11 s, fallback rules from 65 to 3, the extra relayout pass removed), but the live finish stands at none of five attempts inside the wall. The named remainder is geometry near 34 s a pass, per-element cascade near 21 s, and a full settle recompute with zero dirty elements. That remainder is parked as cascade and storage work, now commissioned separately as cascade round 2."
       ],
       "issues": [
-        "A load of this document now settles in NCT without running out of memory (about 1.9 GB at settle over its roughly 342,000 elements), but the run still ends with no screenshot: the shot stage overruns the capture wall, so the entry carries the allotted-time line."
+        "A load of this document now settles in NCT without running out of memory (about 1.9 GB at settle over its roughly 342,000 elements), and the shot stage is split and culled, but the run still ends with no screenshot: settle starts near 100 s and the settle pass does not fit inside the wall, so the entry carries the allotted-time line."
       ]
     },
     "kernel-org": {
