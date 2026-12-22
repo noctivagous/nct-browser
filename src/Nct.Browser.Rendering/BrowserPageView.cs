@@ -707,6 +707,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public long LastStreamingScriptUsForChecks { get; private set; }
     public int LastStreamingBoundariesForChecks { get; private set; }
 
+    /// <summary>P1 parse-split instrument (pipeline visibility goal):
+    /// flag-gated nav-log line carrying the streaming import's internal
+    /// split (feed / sync / boundary scripts) that the parse stage
+    /// otherwise conflates. Off = no recording: zero new log lines, no
+    /// behaviour or timing change. On (NCT_PARSE_SPLIT=1) = one extra
+    /// "nav parse-split" line per navigation, read from the same
+    /// already-stored LastStreaming*ForChecks fields (0 on the
+    /// non-streaming path). Measurement only.</summary>
+    public static readonly bool ParseSplitEnabled =
+        Environment.GetEnvironmentVariable("NCT_PARSE_SPLIT") == "1";
+
     /// <summary>Stage 4 Step 4: the host side of document.write and
     /// writeln during a streaming import. Routes to the active
     /// import driver when one owns the context; otherwise records
@@ -1356,6 +1367,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.SourceByteLength = page.Bytes.Length;
             context.Uri = page.FinalUri;
             Stage(context, "parse");
+            if (ParseSplitEnabled) BrowserDebugLog.Log("nav", $"parse-split gen={context.Generation} feedUs={LastStreamingFeedUsForChecks} syncUs={LastStreamingSyncUsForChecks} scriptUs={LastStreamingScriptUsForChecks} boundaries={LastStreamingBoundariesForChecks}");
             context.Timing.DomInteractiveMs = context.Clock.ElapsedMilliseconds;
             BrowserDebugLog.Log("nav", $"loaded {page.FinalUri} status={page.StatusCode} bytes={page.Bytes.Length} charset={page.CharacterSet ?? "-"} diagnostics={result.Diagnostics.Count}");
             foreach (var diagnostic in result.Diagnostics) BrowserDebugLog.Log("import", diagnostic);
@@ -1478,6 +1490,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             context.Document = result.Document;
             context.SourceByteLength = bytes.Length;
             Stage(context, "parse");
+            if (ParseSplitEnabled) BrowserDebugLog.Log("nav", $"parse-split gen={context.Generation} feedUs={LastStreamingFeedUsForChecks} syncUs={LastStreamingSyncUsForChecks} scriptUs={LastStreamingScriptUsForChecks} boundaries={LastStreamingBoundariesForChecks}");
             context.Timing.DomInteractiveMs = context.Clock.ElapsedMilliseconds;
             Stage(context, "styles-start");
             await CollectAuthorStylesAsync(context, null, context.Token, includeFonts: false);
