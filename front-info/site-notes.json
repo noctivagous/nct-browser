@@ -133,10 +133,10 @@
     "html-spec-whatwg-org": {
       "description": "The HTML Standard is served as one single page of specification text, hundreds of thousands of elements. Chrome loads it, slowly. NCT receives the same document, but a load does not complete: the NCT frame therefore shows the allotted-time message rather than a screenshot, and the load line carries Chrome's figure only.",
       "featureGaps": [
-        "Long-document throughput: repeated full-price layout passes per load and per-pass retained growth. The recorded options (a settle rule that completes after one pass, cascade selector indexing, streaming the capture's report) are unbuilt; the structural options (incremental layout, viewport-windowed layout) are programme-level choices, not patches."
+        "Long-document throughput: dirty-element invalidation and compact style storage have landed; what remains is the match cost and the shot-stage cost (the named next drivers), and beyond those the structural options (incremental layout, viewport-windowed layout), which are programme-level choices, not patches."
       ],
       "issues": [
-        "A load of this document does not complete in NCT: one full layout pass over its roughly 342,000 elements costs about 130 seconds, the capture path runs repeated full passes while retaining memory (private bytes reached about 9 GB in the census attempt), and the run ends with no outputs."
+        "A load of this document now settles in NCT without running out of memory (about 1.9 GB at settle over its roughly 342,000 elements), but the run still ends with no screenshot: the shot stage overruns the capture wall, so the entry carries the allotted-time line."
       ]
     },
     "kernel-org": {
@@ -159,7 +159,8 @@
         "The section-4 card grid's list reads 12,888 px tall in NCT against 915 in Chrome (a growth of about 11,973 px): the card grid's columns do not engage.",
         "The rotating banner's cloned slides and the campaign modal exist only in Chrome's document; NCT boxes a different banner subtree (script-state divergence).",
         "The header reads 45 px tall in NCT against 135 in Chrome: a navigation row is missing, and the main content starts about 95 px higher.",
-        "The header toggle reads 48 px tall against Chrome's 38 (form-control metrics)."
+        "The header toggle reads 48 px tall against Chrome's 38 (form-control metrics).",
+        "Settle is now gated downstream of the cascade drivers: per-pass cascade cost collapsed, but the run ends in image fetch (74 images collected, completion never signalled), which sits outside the cascade work."
       ]
     },
     "mozilla-org": {
@@ -264,7 +265,8 @@
       ],
       "issues": [
         "With JavaScript enabled, the laid-out page in NCT is the consent framework's full-viewport interstitial alone: the editorial content produces no boxes. The consent bundles are fetched from URLs containing a literal 'undefined' path segment and return 404; why the bundle base resolves to 'undefined' under NCT is unproven and is the next investigation's opening question.",
-        "NCT's selector parser throws on the page's own malformed selector (an unterminated attribute string) where Chrome closes it at end of input and returns no match: a recorded divergence in the script-facing parse, deliberately left unfixed."
+        "NCT's selector parser throws on the page's own malformed selector (an unterminated attribute string) where Chrome closes it at end of input and returns no match: a recorded divergence in the script-facing parse, deliberately left unfixed.",
+        "A capture on the current build can instead stall in third-party advertising-script churn, with fetches still starting when the wall hits; the programme record attributes that stall to the churn, not to the cascade work."
       ]
     },
     "usa-gov": {

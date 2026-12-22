@@ -736,7 +736,7 @@
 
     <section class="grid intro-block" aria-label="Introduction">
       <p class="intro-lead">NCT Browser is a real browser now &mdash; its own layout engine, its own JavaScriptCore build, a working fetch &rarr; parse &rarr; style &rarr; layout &rarr; paint pipeline &mdash; and it can load and display many public websites.</p>
-      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (10,406 passing, 0 failing on main at 499ab4d at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
+      <p class="intro-state">It is not yet usable as a regular daily browser. The distance is not a polish pass: it's several product-sized subsystems still missing, plus a long tail of layout accuracy on sites nobody has studied yet. Development is continuous and measured: every mechanism below is gated by the browser's own checks (10,462 passing, 0 failing on main at 13506a0 at the time of writing) and, for layout, by controlled comparison against Chrome.</p>
     </section>
 
     <section class="grid features" aria-label="Features, by state">
@@ -768,13 +768,13 @@
         </div>
         <div class="fm-row">
           <div class="fm-name">JavaScript</div>
-          <div class="fm-cell fm-built fm-filled" data-state="Built and working">custom JavaScriptCore with real ES modules, dynamic scripts (the module registry is now additive &mdash; a failed refetch can no longer destroy an evaluated module), custom elements, events incl. UI event constructors, requestAnimationFrame, matchMedia, MessageChannel, TreeWalker, performance; the DOM's interface form now matches Chrome's (35 of 35 measured expectations &mdash; prototypes, brands and ancestry in the right places)</div>
+          <div class="fm-cell fm-built fm-filled" data-state="Built and working">custom JavaScriptCore with real ES modules, dynamic scripts (the module registry is now additive &mdash; a failed refetch can no longer destroy an evaluated module), custom elements, events incl. UI event constructors, requestAnimationFrame, matchMedia, MessageChannel, TreeWalker, performance; the DOM's interface form now matches Chrome's (35 of 35 measured expectations &mdash; prototypes, brands and ancestry in the right places); classic scripts are refused when the response MIME is not a script MIME (text/csv and top-level audio, video and image responses blocked, empty included, while text/html, text/plain and the JS types still run); named access works on window and document by name and id (exposed embed included), document.all lives on a null prototype with expando and collection-named access, and named access reaches across origins on window and document</div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
         <div class="fm-row">
           <div class="fm-name">Form controls</div>
-          <div class="fm-cell fm-built fm-filled" data-state="Built and working">the whole programme is closed &mdash; every input type, textarea, select with real popups, date/time/week pickers, submission, validation, selection, IME host; progress and meter are real elements, details/summary works, datalist offers suggestions, and page-level text selection is implemented</div>
+          <div class="fm-cell fm-built fm-filled" data-state="Built and working">the whole programme is closed &mdash; every input type, textarea, select with real popups, date/time/week pickers, submission, validation, selection, IME host; progress and meter are real elements, details/summary works, datalist offers suggestions, and page-level text selection is implemented; controls expose their owning form (attribute, ancestor, else null) across input, textarea, select, button, fieldset and output, constructing entry lists fires formdata, and submission works same-window &mdash; a named-frame target fires the submit but its response leg is dropped</div>
           <div class="fm-cell fm-partial"><span class="fm-none">&mdash;</span></div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
         </div>
@@ -885,7 +885,7 @@
         <div class="fm-row">
           <div class="fm-name">Very long documents</div>
           <div class="fm-cell fm-built"><span class="fm-none">&mdash;</span></div>
-          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">a specification-scale page (about 340,000 elements, about 1M fragments per pass) now reaches a provisional paint at 30 seconds on the matched WHATWG mirror, with gated provisional and completed PNGs byte-identical; full layout is still recomputed at roughly 100 seconds a pass, so the rest remains a programme-level effort, not a patch</div>
+          <div class="fm-cell fm-partial fm-filled" data-state="Partial or pilot only">dirty-element invalidation and compact style storage have landed: retained style per element is down from about 12 KB to about 5 KB, and the specification-scale page now settles live without running out of memory &mdash; but it still finishes short of a live capture, with the match cost and the shot stage as the named next drivers, and the neighbouring government site is now gated downstream in image fetch; the lazy-materialisation follow-up was declined by measurement, so the rest remains a programme-level effort, not a patch</div>
           <div class="fm-cell fm-notbuilt"><span class="fm-none">&mdash;</span></div>
 
         </div>
