@@ -9364,6 +9364,18 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         return changed;
     }
 
+    /// <summary>Headless/test entry: reconcile one stylesheet-bearing
+    /// element's live text into the cascade at its element position.
+    /// Production reaches the same reconcile through the bindings'
+    /// candidate drain; a headless host has no bindings, so it calls
+    /// this directly after editing the element's text.</summary>
+    public void ReconcileStylesheetElement(string nodeId)
+    {
+        var context = current;
+        if (context is null) return;
+        ReconcileStylesheetElement(context, nodeId);
+    }
+
     /// <summary>Pointer pressed: the pressed element gains :active
     /// (and :hover, being under the pointer). A press on text
     /// starts a page selection there (a press on a control or on
