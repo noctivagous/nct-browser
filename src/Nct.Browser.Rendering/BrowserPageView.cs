@@ -8976,7 +8976,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var ct = Cascade.LastTimings;
             var ci = Cascade.LastIncremental;
             var incr = ci.WasIncremental ? $" incr=1 dirty={ci.Item3} rematched={ci.Item4} affect=[{ci.Item5}]" : $" incr=0 fallback={ci.FallbackReason}";
-            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}{incr}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={layout.Fragments.Count}");
+            var profile = Cascade.ProfileEnabled ? $" hints={ct.HintsMs}ms parent={ct.ParentMs}ms publish={ct.PublishMs}ms pseudo={ct.PseudoMs}ms pseudoEl={ct.PseudoElements} pseudoEvals={ct.PseudoRuleEvals} pseudoAny={ct.PseudoAny} content=[absent={ct.PseudoContentAbsent} normal={ct.PseudoContentNormal} none={ct.PseudoContentNone} other={ct.PseudoContentOther}] ruleTop=[{Cascade.LastRuleTop}]" : "";
+            BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms{profile} rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}{incr}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={layout.Fragments.Count}");
         }
         var childFramesWatch = LayoutProfile.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
         LayoutChildFrames(context, layout);
