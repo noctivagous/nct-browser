@@ -1418,7 +1418,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 ImportProbe.Write("publish", publishStart, published);
             }
             Stage(context, "images-start");
-            StartImageCollection(context, page.FinalUri);
+            StartImageCollection(context, page.FinalUri, trigger: "initial");
             StartFontCollection(context);
             StartFrameCollection(context);
             LastNavigationError = null;
@@ -1522,7 +1522,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             CollectSvgRoots(context);
             Publish(context);
             Stage(context, "images-start");
-            StartImageCollection(context, null);
+            StartImageCollection(context, null, trigger: "initial");
             StartFontCollection(context);
             LastNavigationError = null;
             // The published page's scripts run here, in the pipeline,
@@ -1631,6 +1631,25 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // tried for activation (the unload analogue).
         serviceWorkerRegistry.OnClientSetChanged();
         PagePublished?.Invoke();
+        if (ImagePassTraceEnabled && context.Document is { } publishedDoc)
+        {
+            mutationLogAtMs = Environment.TickCount64;
+            Action<BrowserMutation>? mutationHandler = null;
+            mutationHandler = mutation =>
+            {
+                if (!ReferenceEquals(current, context)) { try { publishedDoc.Mutated -= mutationHandler!; } catch { /* already gone */ } return; }
+                mutationCounts.AddOrUpdate((mutation.Kind, mutation.Attribute), 1, (_, n) => n + 1);
+                var now = Environment.TickCount64;
+                var start = System.Threading.Volatile.Read(ref mutationLogAtMs);
+                if (now - start > 5000 && System.Threading.Interlocked.CompareExchange(ref mutationLogAtMs, now, start) == start)
+                {
+                    var top = mutationCounts.OrderByDescending(kv => kv.Value).Take(8).Select(kv => $"{kv.Key.Kind}:{kv.Key.Attribute}={kv.Value}");
+                    BrowserDebugLog.Log("image", $"mutations/5s gen={context.Generation} " + string.Join(" ", top));
+                    mutationCounts.Clear();
+                }
+            };
+            publishedDoc.Mutated += mutationHandler;
+        }
     }
 
     /// <summary>The current page's URL, or null when no live page has
@@ -2035,6 +2054,24 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     internal static bool WorkSchedulerPriorityExperiment =>
         Environment.GetEnvironmentVariable("NCT_WORK_SCHEDULER_PRIORITY") == "1";
 
+    /// <summary>Tranche-L measurement (locgov-python goal): per
+    /// image-pass start/end lines naming the trigger, the
+    /// document/discovery versions, and the pass outcome counts
+    /// (targets, skipped, fetched, accepted, deduped, failed;
+    /// per-fetch start/end lines name the URL). Off = no
+    /// recording, no behaviour change: one branch around the log
+    /// calls, the counters live in pass-locals either way.</summary>
+    internal static readonly bool ImagePassTraceEnabled =
+        Environment.GetEnvironmentVariable("NCT_IMAGE_PASS_TRACE") == "1";
+
+    /// <summary>Tranche-L mutation attribution (diagnostic,
+    /// flag-gated): per-5s (kind, attribute) mutation counts on
+    /// the published document, so the settle-window churn names
+    /// itself. No subscription when off: zero cost, zero
+    /// behaviour change.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Kind, string? Attribute), long> mutationCounts = new();
+    private long mutationLogAtMs;
+
     /// <summary>Child frames loaded for the current page (debug surface).</summary>
     public int ChildFrameCount => current?.ChildFrames.Count ?? 0;
 
@@ -2220,26 +2257,60 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
     }
 
-    private void StartImageCollection(PageContext context, Uri? baseUri, bool postScript = false)
+    /// <summary>Whether two image-target snapshots name the same
+    /// work: same nodes, sources, modes and layout-intended
+    /// sizes in the same order. A restart matching the last
+    /// started pass collects nothing new (every node either
+    /// resolves from the store or re-fetches an identical
+    /// target), so the caller skips it.</summary>
+    private static bool ImageTargetsEqual(
+        List<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> a,
+        List<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> b)
+    {
+        if (a.Count != b.Count) return false;
+        for (int i = 0; i < a.Count; i++)
+        {
+            var x = a[i]; var y = b[i];
+            if (!string.Equals(x.NodeId, y.NodeId, StringComparison.Ordinal)
+                || !string.Equals(x.Src, y.Src, StringComparison.Ordinal)
+                || x.Cors != y.Cors || x.DisplayW != y.DisplayW || x.DisplayH != y.DisplayH)
+                return false;
+        }
+        return true;
+    }
+
+    private void StartImageCollection(PageContext context, Uri? baseUri, bool postScript = false, string trigger = "pump")
     {
         var targets = SnapshotImageTargets(context);
-        if (context.Document is { } document) context.ImageDiscoveryVersion = document.Version;
+        long docVersion = -1;
+        var sawDiscovery = context.ImageDiscoveryVersion;
+        if (context.Document is { } document) { docVersion = document.Version; context.ImageDiscoveryVersion = docVersion; }
+        if (context.LastImagePassTargets is { } last && context.LastImagePassClean && ImageTargetsEqual(last, targets))
+        {
+            if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"pass skip trigger={trigger} gen={context.Generation} docVersion={docVersion} targets={targets.Count}");
+            return;
+        }
+        context.LastImagePassTargets = targets;
+        context.LastImagePassClean = false;
+        if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"pass start trigger={trigger} gen={context.Generation} docVersion={docVersion} discoveryWas={sawDiscovery} targets={targets.Count}");
         context.ImagesTask = Task.Run(async () =>
         {
             await context.ImageGate.WaitAsync();
-            try { await CollectImagesAsync(context, targets, baseUri, context.Token, postScript); }
+            try { await CollectImagesAsync(context, targets, baseUri, context.Token, postScript, trigger); }
             catch (Exception ex) { BrowserDebugLog.Log("image", $"image collection failed: {ex.Message}"); }
             finally { context.ImageGate.Release(); }
         });
     }
 
-    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> targets, Uri? baseUri, CancellationToken cancellationToken, bool postScript = false)
+    private async Task CollectImagesAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> targets, Uri? baseUri, CancellationToken cancellationToken, bool postScript = false, string trigger = "pump")
     {
         if (!WorkSchedulerEnabled)
         {
-            await CollectImagesLegacyAsync(context, targets, baseUri, cancellationToken);
+            await CollectImagesLegacyAsync(context, targets, baseUri, cancellationToken, trigger);
             return;
         }
+        var passWatch = ImagePassTraceEnabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        int skipped = 0, dataUri = 0, noBase = 0, fetchFailed = 0, decodeFailed = 0, notDecoded = 0, accepted = 0, deduped = 0;
         // Pilot integration for the page work scheduler (task list
         // section 4): fetches and decodes are scheduler work items
         // — fetches as AsyncIo (bounded 4 per page / 8 total,
@@ -2277,8 +2348,9 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 Run = async token =>
                 {
                     var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
-                    try { var result = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "image", "image", token); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
-                    catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
+                    if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"fetch start {target}");
+                    try { var result = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "image", "image", token); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"fetch end {target} HTTP {result.StatusCode}"); return result; }
+                    catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"fetch end {target} FAIL {ex.GetType().Name}: {ex.Message}"); throw; }
                 },
             });
 
@@ -2288,6 +2360,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             {
                 var fetched = await fetchHandle.Result;
                 if (context.Token.IsCancellationRequested) return;
+                if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"accept proceed {nodeId} {src}");
                 await decodeGate.WaitAsync(cancellationToken);
                 var decode = workScheduler.Enqueue(new WorkRequest<(SKImage? Image, (int W, int H)? Natural)>
                 {
@@ -2308,11 +2381,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     {
                         var decodeTrace = context.Trace.Start($"Decode image: {src}", context.TraceRoot);
                         var decodeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+                        var traceWatch = ImagePassTraceEnabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+                        if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"decode start {src}");
                         (SKImage? Image, (int W, int H)? Natural) decoded;
                         try { decoded = ImageDecoding.DecodeSized(fetched, displayW, displayH); }
-                        catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
-                        if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); return Task.FromResult<(SKImage?, (int, int)?)>((null, decoded.Natural)); }
+                        catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"decode end {src} FAIL {ex.GetType().Name} elapsedMs={traceWatch?.ElapsedMilliseconds}"); throw; }
+                        if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"decode end {src} null elapsedMs={traceWatch?.ElapsedMilliseconds}"); return Task.FromResult<(SKImage?, (int, int)?)>((null, decoded.Natural)); }
                         var image = decoded.Image;
+                        if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"decode end {src} {image.Width}x{image.Height} elapsedMs={traceWatch?.ElapsedMilliseconds}");
                         // A decode that finishes after cancellation
                         // disposes its own result: the scheduler
                         // drops a cancelled item's result, and an
@@ -2324,29 +2400,31 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                     },
                 });
                 (SKImage? Image, (int W, int H)? Natural) decoded;
-                try { decoded = await decode.Result; }
+                try { decoded = await decode.Result; if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"accept decoded {nodeId} {src}"); }
                 catch (OperationCanceledException)
                 {
                     if (decode.CancelReason == "queue full")
                         AddImageDiagnostic(context, $"image decode not scheduled (queue full): {src}");
+                    System.Threading.Interlocked.Increment(ref decodeFailed);
                     throw;
                 }
                 finally { decodeGate.Release(); }
-                if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); SettleImage(context, nodeId, src, success: false); return; }
+                if (decoded.Image is null) { AddImageDiagnostic(context, $"image did not decode: {src}"); System.Threading.Interlocked.Increment(ref notDecoded); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"accept done {nodeId} notDecoded"); SettleImage(context, nodeId, src, success: false); return; }
                 if (AcceptDecodedResult(context, nodeId, src, decoded.Image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched)))
-                    SettleImage(context, nodeId, src, success: true);
+                { System.Threading.Interlocked.Increment(ref accepted); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"accept done {nodeId} accepted"); SettleImage(context, nodeId, src, success: true); }
+                else { System.Threading.Interlocked.Increment(ref deduped); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"accept done {nodeId} deduped"); }
             }
             catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
-            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); SettleImage(context, nodeId, src, success: false); }
+            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); System.Threading.Interlocked.Increment(ref fetchFailed); SettleImage(context, nodeId, src, success: false); }
         }
 
         var outstanding = new List<WorkHandle<FetchedPage>>();
         foreach (var (nodeId, src, cors, displayW, displayH) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
-            if (ResolveCollected(context, nodeId, src, displayW, displayH)) continue;
-            if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
-            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); SettleImage(context, nodeId, src, success: false); continue; }
+            if (ResolveCollected(context, nodeId, src, displayW, displayH)) { skipped++; continue; }
+            if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); dataUri++; continue; }
+            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); noBase++; SettleImage(context, nodeId, src, success: false); continue; }
             var target = new Uri(baseUri, src);
             ResetImageLoadForTarget(context, nodeId, src);
             if (!byUri.TryGetValue((target.AbsoluteUri, cors), out var fetchHandle))
@@ -2373,6 +2451,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
+        context.LastImagePassClean = fetchFailed == 0 && decodeFailed == 0 && notDecoded == 0 && !cancellationToken.IsCancellationRequested;
+        if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"pass end trigger={trigger} gen={context.Generation} elapsedMs={passWatch?.ElapsedMilliseconds} targets={targets.Count} skipped={skipped} dataUri={dataUri} noBase={noBase} fetches={byUri.Count} accepted={accepted} deduped={deduped} notDecoded={notDecoded} fetchFailed={fetchFailed} decodeFailed={decodeFailed} clean={context.LastImagePassClean}");
         foreach (var diagnostic in context.ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
         Stage(context, "images");
     }
@@ -2383,8 +2463,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// mode), decode inline on the accept continuation (unbounded).
     /// Acceptance, diagnostics and the pass tail are identical to
     /// the scheduler path's.</summary>
-    private async Task CollectImagesLegacyAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> targets, Uri? baseUri, CancellationToken cancellationToken)
+    private async Task CollectImagesLegacyAsync(PageContext context, IReadOnlyList<(string NodeId, string Src, PageScriptCorsMode Cors, int DisplayW, int DisplayH)> targets, Uri? baseUri, CancellationToken cancellationToken, string trigger = "pump")
     {
+        var passWatch = ImagePassTraceEnabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        int skipped = 0, dataUri = 0, noBase = 0, fetchFailed = 0, decodeFailed = 0, notDecoded = 0, accepted = 0, deduped = 0;
         var fetchGate = new SemaphoreSlim(4);
         var byUri = new Dictionary<(string Uri, PageScriptCorsMode Cors), Task<FetchedPage>>();
         var pending = new List<Task>();
@@ -2392,13 +2474,14 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         async Task<FetchedPage> FetchSharedAsync(Uri target, PageScriptCorsMode corsMode)
         {
             var trace = context.Trace.Start($"Image request: {target}", context.TraceRoot);
+            if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"fetch start {target}");
             try
             {
                 await fetchGate.WaitAsync(cancellationToken);
-                try { var result = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "image", "image", cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); return result; }
+                try { var result = await FetchSubresourceAsync(context, context.Uri, target, corsMode, "image", "image", cancellationToken); context.Trace.End(trace, detail: $"HTTP {result.StatusCode}"); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"fetch end {target} HTTP {result.StatusCode}"); return result; }
                 finally { fetchGate.Release(); }
             }
-            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); throw; }
+            catch (Exception ex) { context.Trace.End(trace, ex is OperationCanceledException ? TraceState.Cancelled : TraceState.Failed, ex.Message); if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"fetch end {target} FAIL {ex.GetType().Name}: {ex.Message}"); throw; }
         }
 
         async Task AcceptAsync(string nodeId, string src, Task<FetchedPage> fetchTask, int displayW, int displayH)
@@ -2411,8 +2494,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 var decodeWatch = PaintTrace.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
                 (SKImage? Image, (int W, int H)? Natural) decoded;
                 try { decoded = ImageDecoding.DecodeSized(fetched, displayW, displayH); }
-                catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); throw; }
-                if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); SettleImage(context, nodeId, src, success: false); return; }
+                catch (Exception ex) { context.Trace.End(decodeTrace, TraceState.Failed, ex.Message); System.Threading.Interlocked.Increment(ref decodeFailed); throw; }
+                if (decoded.Image is null) { context.Trace.End(decodeTrace, TraceState.Failed, "Image decoder returned no image"); AddImageDiagnostic(context, $"image did not decode: {src}"); System.Threading.Interlocked.Increment(ref notDecoded); SettleImage(context, nodeId, src, success: false); return; }
                 var image = decoded.Image;
                 context.Trace.End(decodeTrace, detail: $"{image.Width} × {image.Height}, {(long)image.Width * image.Height * 4} bytes");
                 // Dims are read before the accept: a concurrent
@@ -2420,20 +2503,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // variant and disposes this one (dedup).
                 var acceptedW = image.Width;
                 var acceptedH = image.Height;
-                var accepted = AcceptDecodedResult(context, nodeId, src, image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
-                if (accepted) SettleImage(context, nodeId, src, success: true);
-                if (decodeWatch is not null && accepted) { decodeWatch.Stop(); BrowserDebugLog.Log("decode", $"src={src} {acceptedW}x{acceptedH} {(long)acceptedW * acceptedH * 4}B {decodeWatch.ElapsedMilliseconds}ms"); }
+                var wasAccepted = AcceptDecodedResult(context, nodeId, src, image, decoded.Natural, SvgImageRasterizer.IsRatioOnly(fetched));
+                if (wasAccepted) { System.Threading.Interlocked.Increment(ref accepted); SettleImage(context, nodeId, src, success: true); }
+                else System.Threading.Interlocked.Increment(ref deduped);
+                if (decodeWatch is not null && wasAccepted) { decodeWatch.Stop(); BrowserDebugLog.Log("decode", $"src={src} {acceptedW}x{acceptedH} {(long)acceptedW * acceptedH * 4}B {decodeWatch.ElapsedMilliseconds}ms"); }
             }
             catch (OperationCanceledException) { /* superseded or cancelled: stay silent */ }
-            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); SettleImage(context, nodeId, src, success: false); }
+            catch (Exception ex) { AddImageDiagnostic(context, $"image fetch failed ({src}): {ex.Message}"); System.Threading.Interlocked.Increment(ref fetchFailed); SettleImage(context, nodeId, src, success: false); }
         }
 
         foreach (var (nodeId, src, cors, displayW, displayH) in targets)
         {
             if (context.Token.IsCancellationRequested) break;
-            if (ResolveCollected(context, nodeId, src, displayW, displayH)) continue;
-            if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); continue; }
-            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); SettleImage(context, nodeId, src, success: false); continue; }
+            if (ResolveCollected(context, nodeId, src, displayW, displayH)) { skipped++; continue; }
+            if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) { AcceptDataUriImage(context, nodeId, src); dataUri++; continue; }
+            if (baseUri is null) { AddImageDiagnostic(context, $"image not fetched (no base URI): {src}"); noBase++; SettleImage(context, nodeId, src, success: false); continue; }
             var target = new Uri(baseUri, src);
             ResetImageLoadForTarget(context, nodeId, src);
             if (!byUri.TryGetValue((target.AbsoluteUri, cors), out var fetchTask))
@@ -2445,6 +2529,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         await Task.WhenAll(pending);
         BrowserDebugLog.Log("image", $"collected {context.Images.Count} image(s), {context.ImageDiagnostics.Count} diagnostic(s)");
+        context.LastImagePassClean = fetchFailed == 0 && decodeFailed == 0 && notDecoded == 0 && !cancellationToken.IsCancellationRequested;
+        if (ImagePassTraceEnabled) BrowserDebugLog.Log("image", $"pass end trigger={trigger} gen={context.Generation} elapsedMs={passWatch?.ElapsedMilliseconds} targets={targets.Count} skipped={skipped} dataUri={dataUri} noBase={noBase} fetches={byUri.Count} accepted={accepted} deduped={deduped} notDecoded={notDecoded} fetchFailed={fetchFailed} decodeFailed={decodeFailed} clean={context.LastImagePassClean}");
         foreach (var diagnostic in context.ImageDiagnostics) BrowserDebugLog.Log("image", diagnostic);
         Stage(context, "images");
     }
@@ -6021,7 +6107,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // images to arrive.
         await view.CollectAuthorStylesAsync(context, context.Uri, cancellationToken, includeFonts: false);
         view.StartFontCollection(context);
-        view.StartImageCollection(context, context.Uri, postScript: true);
+        view.StartImageCollection(context, context.Uri, postScript: true, trigger: "post-script");
         CollectSvgRoots(context);
         // Lifecycle events, in the order pages expect them: the document's
         // DOMContentLoaded, which reaches window listeners as its
@@ -6065,7 +6151,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         catch (ObjectDisposedException) { diagnostics.Add("the page's script context was disposed during lifecycle events (page replaced)"); return diagnostics; }
         if (ReferenceEquals(view.current, context) && context.Document!.Version != context.ImageDiscoveryVersion)
-            view.StartImageCollection(context, context.Uri, postScript: true);
+            view.StartImageCollection(context, context.Uri, postScript: true, trigger: "lifecycle");
         if (ReferenceEquals(view.current, context)) view.CompleteHistoryRestore(context);
         view.ScriptDiagnostics = diagnostics;
         return diagnostics;
@@ -6136,10 +6222,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 // signalled. Skip this tail when its gate is busy and
                 // let the next pump retry the discovery snapshot.
                 var sync = context.JsEngine?.SyncRoot;
-                if (sync is null) StartImageCollection(context, context.Uri, postScript: true);
+                if (sync is null) StartImageCollection(context, context.Uri, postScript: true, trigger: "pump-owner");
                 else if (Monitor.TryEnter(sync, 0))
                 {
-                    try { StartImageCollection(context, context.Uri, postScript: true); }
+                    try { StartImageCollection(context, context.Uri, postScript: true, trigger: "pump-owner"); }
                     finally { Monitor.Exit(sync); }
                 }
             }
@@ -6151,7 +6237,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var count = context.JsEngine?.RunTasks(maxTasks) ?? 0;
         if (pumpWatch is not null) WheelTrace.Log($"pump ran {count} task(s) in {pumpWatch.ElapsedMilliseconds}ms");
         if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
-            StartImageCollection(context, context.Uri, postScript: true);
+            StartImageCollection(context, context.Uri, postScript: true, trigger: "pump");
         return count;
     }
 
@@ -6181,7 +6267,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             return 0;
         }
         if (ReferenceEquals(current, context) && !context.IsDisposed && context.Document is { } document && document.Version != context.ImageDiscoveryVersion)
-            StartImageCollection(context, context.Uri, postScript: true);
+            StartImageCollection(context, context.Uri, postScript: true, trigger: "pump-nb");
         return count;
     }
 

@@ -1,5 +1,6 @@
 using System.Globalization;
 using Nct.Browser.Core;
+using Nct.Browser.Core.Debug;
 using Nct.Browser.Core.Lexbor;
 using Nct.Layout.Browser;
 using SkiaSharp;
@@ -183,6 +184,10 @@ internal static class SvgImageRasterizer
         // The shared parser and the paint are serialized: SVG
         // decodes are rare next to raster decodes, and this keeps
         // the native parser's per-parse state uncontended.
+        var svgEnabled = BrowserPageView.ImagePassTraceEnabled;
+        var svgWatch = svgEnabled ? System.Diagnostics.Stopwatch.StartNew() : null;
+        var svgUrl = svgEnabled ? (fetched.FinalUri?.AbsoluteUri ?? "(unknown)") : "";
+        if (svgEnabled) BrowserDebugLog.Log("image", $"svg rasterize start {svgUrl}");
         lock (Gate)
         {
             try
@@ -221,6 +226,7 @@ internal static class SvgImageRasterizer
                 return (surface.Snapshot(), (width, height));
             }
             catch { return (null, null); }
+            finally { if (svgWatch is not null) { svgWatch.Stop(); BrowserDebugLog.Log("image", $"svg rasterize end {svgUrl} elapsedMs={svgWatch.ElapsedMilliseconds}"); } }
         }
     }
 

@@ -402,6 +402,7 @@ public static class LayoutCompare
         string? lastHash = null;
         int stableSeen = 0;
         bool sawResources = false;
+        long lastStabilityProbeMs = 0;
         // State-qualified settle bookkeeping. The stages are
         // (1) document loaded, (2) application state (the
         // supplied predicate), (3) geometry stabilised; the
@@ -451,6 +452,35 @@ public static class LayoutCompare
                     LogSettleMemory(mode, "settled", watch.ElapsedMilliseconds);
                     return new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
                         "task queue idle, no resource collection in flight, and document version unchanged for 500 ms after the navigation pipeline" + PumpNote());
+                }
+                // Visual-stability fallback (the perpetual-churn
+                // shape: page timers or rAF loops rewriting
+                // attributes that never change the laid-out boxes).
+                // Version quiet is unachievable while such churn
+                // runs, but the screenshot only needs visual
+                // stability: no resources in flight (checked
+                // above) and the layout hash unchanged across
+                // probes. After 12 s without a quiet settle, probe
+                // about once a second; three identical hashes
+                // settle. Pages that quiet settle exactly as
+                // before (this path never runs for them); pages
+                // whose visuals genuinely move still time out as
+                // before. Same hash the marker/state modes use.
+                if (watch.ElapsedMilliseconds >= 12000 && watch.ElapsedMilliseconds - lastStabilityProbeMs >= 1000)
+                {
+                    lastStabilityProbeMs = watch.ElapsedMilliseconds;
+                    try { view.Relayout(width, height); } catch { /* page replaced */ }
+                    var hash = LayoutHash(view);
+                    if (hash is not null && hash == lastHash)
+                    {
+                        if (++stableSeen >= 2)
+                        {
+                            LogSettleMemory(mode, "settled", watch.ElapsedMilliseconds);
+                            return new SettleInfo(mode, "settled", watch.ElapsedMilliseconds,
+                                "no resource collection in flight and the layout hash was stable across three probes after the navigation pipeline (the document version never quieted)" + PumpNote());
+                        }
+                    }
+                    else { stableSeen = 0; lastHash = hash; }
                 }
             }
             else if (markerMet && docLoaded && quietMs >= 300)

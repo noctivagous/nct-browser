@@ -426,6 +426,17 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// context (diagnostics/tests may observe it; the pipeline never
     /// awaits it — publication does not wait for images).</summary>
     internal Task? ImagesTask { get; set; }
+    /// <summary>The last image pass's snapshot (Tranche L):
+    /// a restart whose snapshot matches this one collects
+    /// nothing new, so the pump tail skips it instead of
+    /// queueing another no-op pass behind the gate. Updated
+    /// only when a pass actually starts.</summary>
+    internal List<(string NodeId, string Src, Nct.Browser.Core.JavaScript.PageScriptCorsMode Cors, int DisplayW, int DisplayH)>? LastImagePassTargets { get; set; }
+    /// <summary>Whether that last pass settled every target
+    /// (no fetch/decode failure, no cancellation): only a clean
+    /// pass makes a later identical snapshot skippable — a
+    /// failed target keeps today's retry-on-restart behaviour.</summary>
+    internal bool LastImagePassClean { get; set; }
     /// <summary>The latest post-layout downsample batch (G3):
     /// null when the last pass needed no shrink. Tests await it
     /// the way they await ImagesTask.</summary>
