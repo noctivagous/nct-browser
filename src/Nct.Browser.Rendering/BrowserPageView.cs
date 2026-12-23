@@ -8514,6 +8514,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                 }
                 var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
                     mediaContext, shadowRoot, hostStyle, interaction: interaction, outerStyles: styles);
+                if (Cascade.LastScopeDetail is { } scopeDetail) BrowserDebugLog.Log("layout", $"{scopeDetail} gen={context.Generation}");
                 foreach (var (id, shadowStyle) in shadowStyles) styles[id] = shadowStyle;
             }
             var overlay = context.Animations.Update(elements, AnimationNow);
@@ -8880,6 +8881,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var cascadeTrace = context.Trace.Start("Resolve styles", layoutTrace);
         var probeStyleStart = ImportProbe.Enabled ? ImportProbe.Capture() : default;
         var (elementStyles, pseudoStyles) = Cascade.ComputeWithPseudos(document, sheets, mediaContext, interaction: interaction);
+        if (Cascade.LastScopeDetail is { } docScopeDetail) BrowserDebugLog.Log("layout", $"{docScopeDetail} gen={context.Generation}");
         if (ImportProbe.Enabled) ImportProbe.Write(prefixOnly ? "cascade-prefix" : "cascade-full", probeStyleStart, ImportProbe.Capture());
         if (Cascade.LastInlineDiagnostics is { Count: > 0 } inlineDrops)
             BrowserDebugLog.Log("style", $"cascade dropped {inlineDrops.Count} malformed inline declaration(s): {string.Join(" | ", inlineDrops.Take(5))}");
@@ -8944,6 +8946,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
                 mediaContext, shadowRoot, hostStyle, interaction: interaction, outerStyles: styles);
+            if (Cascade.LastScopeDetail is { } scopeDetail) BrowserDebugLog.Log("layout", $"{scopeDetail} gen={context.Generation}");
             foreach (var (id, shadowStyle) in shadowStyles) { styles[id] = shadowStyle; boxStyles[id] = shadowStyle; }
         }
         // C1 zero-dirty settle skip: the incremental cascade just proved
@@ -9062,7 +9065,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var ct = Cascade.LastTimings;
             var ci = Cascade.LastIncremental;
             var incr = ci.WasIncremental ? $" incr=1 dirty={ci.Item3} rematched={ci.Item4} affect=[{ci.Item5}]" : $" incr=0 fallback={ci.FallbackReason}";
-            var profile = Cascade.ProfileEnabled ? $" hints={ct.HintsMs}ms parent={ct.ParentMs}ms publish={ct.PublishMs}ms pseudo={ct.PseudoMs}ms pseudoEl={ct.PseudoElements} pseudoEvals={ct.PseudoRuleEvals} pseudoAny={ct.PseudoAny} content=[absent={ct.PseudoContentAbsent} normal={ct.PseudoContentNormal} none={ct.PseudoContentNone} other={ct.PseudoContentOther}] ruleTop=[{Cascade.LastRuleTop}]" : "";
+            var profile = Cascade.ProfileEnabled ? $" hints={ct.HintsMs}ms parent={ct.ParentMs}ms publish={ct.PublishMs}ms pseudo={ct.PseudoMs}ms pseudoEl={ct.PseudoElements} pseudoEvals={ct.PseudoRuleEvals} pseudoAny={ct.PseudoAny} content=[absent={ct.PseudoContentAbsent} normal={ct.PseudoContentNormal} none={ct.PseudoContentNone} other={ct.PseudoContentOther}] index={ct.IndexMs}ms host={ct.HostMs}ms ruleTop=[{Cascade.LastRuleTop}]" : "";
             BrowserDebugLog.Log("layout", $"phase timings gen={context.Generation}: cascade={cascadeMs}ms (match={ct.MatchMs}ms elementLoop={ct.ElementMs}ms offer={ct.OfferMs}ms resolveStyle={ct.ResolveMs}ms{profile} rules={ct.Rules} fallbackRules={ct.FallbackRules} elements={ct.Elements} distinctSelectors={ct.DistinctSelectors} memoHits={ct.MemoHits}{incr}) boxes={boxesMs}ms geometry={geometryMs}ms total={layoutWatch.ElapsedMilliseconds}ms fragments={layout.Fragments.Count}");
         }
         var childFramesWatch = LayoutProfile.Enabled ? System.Diagnostics.Stopwatch.StartNew() : null;
