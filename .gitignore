@@ -23,3 +23,8 @@ tools/compare/testpages-local/
 # Python bytecode caches (compare tooling)
 __pycache__/
 *.pyc
+
+# Session scratch parked in this checkout (shadow A/B bins, gate logs, probe output) - never commit
+.scratch*/
+shadow-*-gate*.log
+whatwg-probe/
