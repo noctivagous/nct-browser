@@ -210,6 +210,7 @@ internal static class Program
                     }
                 }
                 if (options.Layout is { } layoutPath) await File.WriteAllTextAsync(layoutPath, nctDump);
+                if (options.StyleDump is { } styleDumpPath) LayoutCompare.BuildStyleDumpFile(view, styleDumpPath);
             }
             if (options.ChromeLayout is not null || options.LayoutCompare is not null)
             {

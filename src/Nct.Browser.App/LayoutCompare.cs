@@ -126,6 +126,38 @@ public static class LayoutCompare
         return view.WithEngineGate(() => BuildNctDumpCore(view, url, width, height, settle, maxElements));
     }
 
+    /// <summary>C1 dual-run oracle (cascade-round2): sorted per-element
+    /// computed styles from the committed bundle. Two runs of the same
+    /// page must produce byte-identical dumps (determinism), and the
+    /// settle-skip run must match the full-recompute run (equivalence).
+    /// Measurement only; written only when --dump-styles is passed.</summary>
+    public static void BuildStyleDumpFile(BrowserPageView view, string path)
+        => view.WithEngineGate(() =>
+        {
+            var snapshot = view.LayoutCaptureSnapshot
+                ?? throw new InvalidOperationException("No page was laid out.");
+            var (_, committed, _, _) = snapshot;
+            // Streamed, never materialised: WHATWG scale is ~700 MB
+            // (a single retained string that size OOMs the process).
+            using var w = new System.IO.StreamWriter(path, false, System.Text.Encoding.UTF8);
+            foreach (var nodeId in committed.Styles.Keys.OrderBy(k => k, StringComparer.Ordinal))
+            {
+                var dict = committed.Styles[nodeId].ToEffectiveDictionary();
+                w.Write(nodeId);
+                w.Write('\t');
+                w.Write(dict.Count);
+                w.Write('\n');
+                foreach (var (prop, val) in dict.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                {
+                    w.Write(prop);
+                    w.Write('=');
+                    w.Write(val);
+                    w.Write('\n');
+                }
+            }
+            return true;
+        });
+
     private static string BuildNctDumpCore(BrowserPageView view, Uri url, int width, int height, SettleInfo? settle = null, int maxElements = 0)
     {
         // ONE coherent generation: the committed bundle (layout,

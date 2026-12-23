@@ -6,7 +6,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
     string? Pdf, string? Report, string? Dom, string? Diagnostics, string? Log, int Width, bool Help,
     int Height, string? Layout, string? ChromeLayout, string? LayoutCompare, string? ChromePath, double LayoutTolerance,
     string SettleMode, int SettleTimeoutSeconds, string? SettleMarker, string? UserAgent,
-    string? NctDumpInput, string? ChromeDumpInput, int LayoutMaxElements,
+    string? NctDumpInput, string? ChromeDumpInput, int LayoutMaxElements, string? StyleDump = null,
     ScreenshotMode ScreenshotMode = ScreenshotMode.FullDocument,
     string Shell = "light")
 {
@@ -35,6 +35,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
     }
     internal const string Usage = "Usage: Nct.Browser.App [--url <http(s) URL> | --file <path> | <URL or path>] [--headless OUTPUT... [--width <pixels>] [--height <pixels>]]\n" +
         "OUTPUT: --screenshot <png|jpg|webp> --skp <file> --pdf <file> --report <json> --dom <file> --diagnostics <file> --log <file>\n" +
+        "       --dump-styles <file> (sorted per-element computed styles, C1 dual-run oracle; off unless passed)\n" +
         "       --layout <json> (this browser's layout boxes, ALE snapshot format) --chrome-layout <json> (headless Chrome's, same format)\n" +
         "       --layout-compare <json> (both, joined per box with a verdict; exit 0 pass, 1 mismatch/partial, 2 invalid/incomplete/incomparable)\n" +
         "       [--chrome-path <chrome.exe>] [--layout-tolerance <px>] [--layout-max-elements <n; 0 = no cap>]\n" +
@@ -48,7 +49,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
     internal static LaunchOptions Parse(string[] args)
     {
         string? source = null, screenshot = null, picture = null, pdf = null, report = null, dom = null, diagnostics = null, log = null;
-        string? layout = null, chromeLayout = null, layoutCompare = null, chromePath = null;
+        string? layout = null, chromeLayout = null, layoutCompare = null, chromePath = null, styleDump = null;
         string? settleMarker = null, userAgent = null, nctDumpInput = null, chromeDumpInput = null;
         string settleMode = "load";
         var screenshotMode = ScreenshotMode.FullDocument;
@@ -87,6 +88,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
                 case "--layout": Output(ref layout, "--layout"); break;
                 case "--chrome-layout": Output(ref chromeLayout, "--chrome-layout"); break;
                 case "--layout-compare": Output(ref layoutCompare, "--layout-compare"); break;
+        case "--dump-styles": Output(ref styleDump, "--dump-styles"); break;
                 case "--chrome-path": Output(ref chromePath, "--chrome-path"); break;
                 case "--layout-tolerance":
                     if (!double.TryParse(Value("--layout-tolerance"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out layoutTolerance) || layoutTolerance < 0)
@@ -129,7 +131,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
                 throw new ArgumentException("Input must be an HTTP(S) URL or local file path.");
             if (uri.IsFile && !File.Exists(uri.LocalPath)) throw new ArgumentException($"Local file does not exist: {uri.LocalPath}");
         }
-        var outputs = new[] { screenshot, picture, pdf, report, dom, diagnostics, log, layout, chromeLayout, layoutCompare }.Where(x => x is not null).Select(x => Path.GetFullPath(x!)).ToArray();
+        var outputs = new[] { screenshot, picture, pdf, report, dom, diagnostics, log, layout, chromeLayout, layoutCompare, styleDump }.Where(x => x is not null).Select(x => Path.GetFullPath(x!)).ToArray();
         if (outputs.Distinct(StringComparer.OrdinalIgnoreCase).Count() != outputs.Length) throw new ArgumentException("Output paths must be different.");
         if (uri?.IsFile == true && outputs.Contains(Path.GetFullPath(uri.LocalPath), StringComparer.OrdinalIgnoreCase)) throw new ArgumentException("An output path cannot overwrite the input file.");
         if ((nctDumpInput is null) != (chromeDumpInput is null)) throw new ArgumentException("--nct-dump and --chrome-dump must be given together.");
@@ -152,7 +154,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         if (!headless && (outputs.Length != 0 || widthSpecified || screenshotModeSpecified)) throw new ArgumentException("Output options, --width/--height and --screenshot-mode require --headless.");
         return new(uri, headless, screenshot, picture, pdf, report, dom, diagnostics, log, width, help,
             height, layout, chromeLayout, layoutCompare, chromePath, layoutTolerance,
-            settleMode, settleTimeoutSeconds, settleMarker, userAgent, nctDumpInput, chromeDumpInput, layoutMaxElements,
+            settleMode, settleTimeoutSeconds, settleMarker, userAgent, nctDumpInput, chromeDumpInput, layoutMaxElements, styleDump,
             screenshotMode, ResolveShell(shell, Environment.GetEnvironmentVariable("NCT_SHELL")));
     }
 }

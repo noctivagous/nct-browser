@@ -1091,6 +1091,16 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     public static readonly bool StageMemoryEnabled =
         Environment.GetEnvironmentVariable("NCT_STAGE_MEMORY") == "1";
 
+    /// <summary>C1 zero-dirty settle skip (cascade-round2): when the
+    /// incremental cascade rematches nothing, boxes and geometry would
+    /// reproduce the laid-out state exactly, so the settle pass skips
+    /// them and publishes only the revision record. Off = the full
+    /// recompute, no behaviour change. On = skip with a "settle-skip"
+    /// log line; the dual-run equivalence oracle proves computed
+    /// styles and fragments unchanged.</summary>
+    public static readonly bool C1SettleSkipEnabled =
+        Environment.GetEnvironmentVariable("NCT_C1_SETTLE_SKIP") == "1";
+
     private void Stage(PageContext context, string stage)
     {
         BrowserDebugLog.Log("nav", $"stage {stage} gen={context.Generation} elapsed={context.Clock.ElapsedMilliseconds}ms");
@@ -8849,6 +8859,44 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             var shadowStyles = Cascade.ComputeShadowSubtree(document, shadowSheets,
                 mediaContext, shadowRoot, hostStyle, interaction: interaction, outerStyles: styles);
             foreach (var (id, shadowStyle) in shadowStyles) { styles[id] = shadowStyle; boxStyles[id] = shadowStyle; }
+        }
+        // C1 zero-dirty settle skip: the incremental cascade just proved
+        // the dirty set empty (WasIncremental, nothing rematched), so the
+        // styles below equal the laid-out ones. Boxes and geometry would
+        // reproduce the laid-out state exactly unless a non-style input
+        // moved: viewport, interaction, animations (overlay or revision),
+        // child frames, or the document under the pass (mid-pass
+        // mutation pins stale revisions — the currency guard below).
+        // Image arrivals are the open input (intrinsic sizes); v1 does
+        // not special-case them — the dual-run oracle rules on that.
+        var c1ci = Cascade.LastIncremental;
+        if (C1SettleSkipEnabled && !prefixOnly && !importing && context.Layout is not null
+            && context.LaidOutWidth == viewportWidth && context.LaidOutHeight == viewportHeight
+            && context.LaidOutInteraction == interaction
+            && c1ci.WasIncremental && c1ci.DirtyElements == 0
+            && (animationOverlay is null || animationOverlay.Count == 0)
+            && (context.LaidOutAnimationOverlay is null || context.LaidOutAnimationOverlay.Count == 0)
+            && context.LaidOutAnimationRevision == laidAnimationRevision
+            && document.Version == laidVersion && document.LayoutEpoch == laidLayoutEpoch
+            && context.FrameRevision == laidFrameRevision)
+        {
+            var skipWatch = System.Diagnostics.Stopwatch.StartNew();
+            context.LaidOutVersion = laidVersion;
+            context.LaidOutLayoutEpoch = laidLayoutEpoch;
+            context.LaidOutStyleRevision = laidStyleRevision;
+            context.LaidOutImageRevision = laidImageRevision;
+            context.LaidOutFrameRevision = laidFrameRevision;
+            context.LaidOutAnimationRevision = context.AnimationRevision;
+            context.LaidOutAnimationTime = AnimationNow;
+            context.LaidOutAnimationMutationVersion = context.Animations.MutationVersion;
+            context.LaidOutAnimationOverlay = animationOverlay;
+            context.LaidOutWidth = viewportWidth;
+            context.LaidOutHeight = viewportHeight;
+            context.LaidOutInteraction = interaction;
+            skipWatch.Stop();
+            BrowserDebugLog.Log("layout", $"settle-skip gen={context.Generation} ms={skipWatch.ElapsedMilliseconds} cascadeMs={cascadeMs}");
+            context.Trace.End(layoutTrace);
+            return context.Layout;
         }
         var boxesTrace = context.Trace.Start("Generate boxes", layoutTrace);
         var boxes = BoxGeneration.Generate(document, boxStyles, this, this, pseudoStyles, this);
