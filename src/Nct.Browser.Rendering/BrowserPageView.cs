@@ -1930,7 +1930,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var displays = DisplaySizesFor(context);
         double viewportWidth = LastViewportWidth > 0 ? LastViewportWidth : 1024;
         double viewportHeight = LastViewportHeight > 0 ? LastViewportHeight : 768;
-        foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+        foreach (var element in document.DescendantsIncludingShadows(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
         {
             bool isInputImage = string.Equals(element.Name, "input", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(element.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase);
@@ -1964,7 +1964,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // no-CORS-mode fetch.
         if (context.Styles is { } styles)
         {
-            foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+            foreach (var element in document.DescendantsIncludingShadows(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
             {
                 if (!styles.TryGetValue(element.Id, out var style)) continue;
                 var backgroundImage = style.Get("background-image");
@@ -1983,7 +1983,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // effect plan resolves it at push time).
         if (context.Styles is { } maskStyles)
         {
-            foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+            foreach (var element in document.DescendantsIncludingShadows(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
             {
                 if (!maskStyles.TryGetValue(element.Id, out var style)) continue;
                 var maskImage = style.Get("mask-image") ?? style.Get("-webkit-mask-image");
@@ -3632,7 +3632,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         var result = new List<ControlInfo>();
         foreach (var state in states)
         {
-            var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == state.NodeId);
+            var node = document.GetById(state.NodeId);
             var box = context.Layout?.Fragments.FirstOrDefault(f => f.SourceNodeId == state.NodeId)?.BorderBox;
             string name = AccessibleNameOf(document, node, state);
             string role = state.Kind switch
@@ -3913,8 +3913,8 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         }
         if (state.Kind == ControlKind.Button)
         {
-            if (key is "Enter" or " " && context.Document is { } doc && context.JsEngine is { } engine
-                && doc.Descendants(doc.DocumentNode).FirstOrDefault(n => n.Id == id) is { } node)
+            if (key is "Enter" or " " && context.JsEngine is { } engine
+                && NodeOf(context, id) is { } node)
                 return engine.DispatchClick(node);
             return false;
         }
@@ -4058,7 +4058,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     }
 
     private static BrowserDocument.Node? NodeOf(PageContext context, string nodeId) =>
-        context.Document is { } document ? document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId) : null;
+        // Id-keyed lookup, not the light-DOM Descendants walk: controls
+        // inside shadow roots (web-component search boxes, buttons)
+        // are invisible to Descendants, so keys, clicks and submits
+        // aimed at them silently vanished.
+        context.Document?.GetById(nodeId);
 
     /// <summary>Sets a range control's value the way every path does:
     /// clamped to [min, max] and snapped to step (from the min), in the
@@ -4098,8 +4102,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     private static void DispatchControlEvent(PageContext context, string nodeId, string type)
     {
         if (context.JsEngine is not { } engine || context.Document is not { } document) return;
-        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
-        if (node is not null) engine.DispatchEvent(node, type);
+        // Id-keyed lookup, not the light-DOM Descendants walk: most
+        // controls live inside shadow roots (web-component search
+        // boxes included), which Descendants never visits, so
+        // input/change/click on those controls silently vanished.
+        // Interaction events cross shadow boundaries in browsers
+        // (input/change/click/composition are all composed), so
+        // host containers hear them; invalid/toggle stay
+        // non-composed per spec.
+        var node = document.GetById(nodeId);
+        if (node is not null) engine.DispatchEvent(node, type, composed: type is "input" or "change" or "click"
+            or "compositionstart" or "compositionupdate" or "compositionend");
     }
 
     // ---- img load/error settle (T2a) -----------------------------------
@@ -5487,10 +5500,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // True while the pass runs at parser boundaries ahead of
         // publication (currency tripwires off; supersede and
         // disposal unwind through the token and the engine
-        // instead). Cleared when the import reaches EOF: the same
-        // pass then runs its deferred phase post-publication,
-        // where the tripwires apply again. The legacy
-        // post-publish walk leaves this false throughout.
+        // instead). Cleared when the deferred phase begins in
+        // FinishAsync (both callers run it post-publication): EOF
+        // precedes publication (styles collection sits between),
+        // so clearing at EOF stranded modules whose fetch
+        // completed in that window. The legacy post-publish walk
+        // leaves this false throughout.
         bool midImport;
         internal bool MidImport
         {
@@ -6071,6 +6086,15 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
 
         public async Task<IReadOnlyList<string>> FinishAsync()
         {
+        // The import is over and the page is published by the time
+        // the deferred phase runs (both callers — the post-publish
+        // legacy walk and the streaming finish — run it after
+        // Publish): the mid-import currency exemption ends here, so
+        // late discovery continuations can no longer mistake the
+        // pre-publication window for a page replacement. Flipping at
+        // EOF instead stranded modules whose fetch won the race with
+        // publication (archive.org's main bundle routinely did).
+        midImport = false;
         if (!ReferenceEquals(view.current, context))
         {
             diagnostics.Add("page was replaced while scripts ran; results discarded");
@@ -6278,6 +6302,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// <summary>Errors thrown by the current page's tasks and timer callbacks.</summary>
     public IReadOnlyList<string> ScriptTaskErrors => current?.JsEngine?.TaskErrors ?? [];
 
+    /// <summary>Errors thrown by event listeners during dispatch
+    /// (swallowed per DOM spec; surfaced here for diagnostics).</summary>
+    public IReadOnlyList<string> ListenerErrors => current?.JsEngine?.DispatchErrors ?? [];
+
     private JavaScriptCoreEngine EnsureEngine(PageContext context, BrowserDocument document)
     {
         if (context.JsEngine is null)
@@ -6308,6 +6336,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             try
             {
                 var newOwner = new JsExecutionOwner(context.JsEngine, () => context.IsDisposed, context.OnOwnerClaimed);
+                // The owner thread is the only executor after the
+                // transfer, and a saturated owner starves the
+                // shell pump's gate-guarded discovery tail exactly
+                // while the document mutates fastest (tile grids
+                // stamping image sources minutes after the
+                // post-script pass). Run the same tail on the owner
+                // thread, where no gate is needed: the version
+                // check keeps idle iterations to a long compare.
+                newOwner.BatchCompletedHook = () =>
+                {
+                    if (!ReferenceEquals(current, context) || context.IsDisposed || context.Document is not { } ownerDoc) return;
+                    if (ownerDoc.Version != context.ImageDiscoveryVersion)
+                        StartImageCollection(context, context.Uri, postScript: true, trigger: "owner");
+                };
                 context.ExecutionOwner = newOwner;
                 newOwner.Start();
                 // Transfer replay: if this context's pipeline already
@@ -8924,7 +8966,11 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         foreach (var shadowRoot in document.ShadowRoots)
         {
             var host = document.HostOf(shadowRoot);
-            if (host is null || !styles.TryGetValue(host.Id, out var hostStyle)) continue;
+            if (host is null || !styles.TryGetValue(host.Id, out var hostStyle))
+            {
+                BrowserDebugLog.Log("layout", $"shadow-cascade SKIP root={shadowRoot.Id} host={(host is null ? "null" : host.Id + ":" + host.Name)} gen={context.Generation}");
+                continue;
+            }
             var shadowSheets = new List<CssStylesheet> { sheets[0] };
             foreach (var styleElement in shadowRoot.Children)
             {
@@ -9778,7 +9824,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.Popup is { } openPopup) return PopupClick(context, openPopup, x, y);
         var fragment = HitFragment(layout, x, y);
         if (fragment?.SourceNodeId is not { } nodeId) return false;
-        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == nodeId);
+        var node = document.GetById(nodeId);
         if (node is null) return false;
         // A text hit resolves to its parent element, as event
         // targeting does in a browser.
@@ -10557,7 +10603,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (context.Layout is not { } layout || context.Document is not { } document) return null;
         var fragment = HitFragment(layout, x, y);
         if (fragment is null) return null;
-        var node = document.Descendants(document.DocumentNode).FirstOrDefault(n => n.Id == fragment.SourceNodeId)
+        var node = document.GetById(fragment.SourceNodeId)
                    ?? (document.DocumentNode.Id == fragment.SourceNodeId ? document.DocumentNode : null);
         for (var node2 = node; node2 is not null; node2 = node2.Parent)
         {

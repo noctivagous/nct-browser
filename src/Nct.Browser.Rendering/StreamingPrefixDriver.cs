@@ -300,9 +300,10 @@ internal sealed class StreamingPrefixDriver
             // path below publishes them directly instead.
             var diagnostics = mirror.Finish();
             CompletedPass = pass;
-            // EOF: the pass's deferred phase runs post-publication,
-            // where the currency tripwires apply again.
-            if (pass is not null) pass.MidImport = false;
+            // EOF: the mid-import exemption stays up until the
+            // deferred phase (FinishAsync flips it; the finish runs
+            // post-publication). Flipping here stranded modules
+            // whose fetch completed between EOF and publication.
             AbortedImport = degraded;
             bool invalidated = presentedAt.HasValue && (frontier != presentedAt.Value || mirror.Document.Version != presentedVersion || latched);
             return new Result(new HtmlImportResult(mirror.Document, diagnostics), presented, invalidated, firstPresentationMs, clock.ElapsedMilliseconds, feedUs, syncUs, scriptUs, nextBoundaryIndex);

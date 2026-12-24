@@ -1697,12 +1697,14 @@ internal sealed partial class DomBindings
         // read on a deferred path in the downloaded build, and the
         // build served in the tranche-4 close-out (dj9j8Ua1l2Y)
         // references the bare global during evaluation - script 27
-        // died on it after this tranche's first attempt. Shells
-        // only: no createRange and no boundary-point machinery
-        // exist yet (interface-present, range-machinery-absent in
-        // the ledger).
+        // died on it after this tranche's first attempt. The
+        // interface stub below exists so feature detection sees
+        // Range; InstallRange (right after) replaces the global
+        // with the script-implemented constructor and wires the
+        // prototype onto AbstractRange.
         var abstractRangePrototype = MakeInterface("AbstractRange", IntPtr.Zero, InterfaceKind.Illegal);
         MakeInterface("Range", abstractRangePrototype, InterfaceKind.Illegal);
+        InstallRange();
         domTokenListPrototype = MakeInterface("DOMTokenList", IntPtr.Zero, InterfaceKind.Illegal);
         nodeListPrototype = MakeInterface("NodeList", IntPtr.Zero, InterfaceKind.Illegal);
         htmlCollectionPrototype = MakeInterface("HTMLCollection", IntPtr.Zero, InterfaceKind.Illegal);

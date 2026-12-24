@@ -284,4 +284,48 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 }
 else Console.WriteLine("295: skipped (no Lexbor/JSC)");
     }
+
+    internal static async Task Section295b()
+    {
+// ---- 295b. Nested slot distribution renders + shadow image discovery.
+// A slot nested inside the shadow tree (not only a direct shadow-root
+// child) renders its host's assigned light children in place, and an
+// img anywhere in a shadow tree is an image-collection target: both
+// failed on archive.org's search page (tab content dropped, tile
+// covers never fetched), where slots sit several divs deep and every
+// tile image lives under four shadow roots.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var nxPage = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<div id=\"nest\"></div>"
+        + "</body></html>";
+    var nxFetch = new StorageFetcher();
+    using var nxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), nxFetch), nxFetch, networkGrant);
+    await nxView.LoadBytesAsync(Encoding.UTF8.GetBytes(nxPage));
+    nxView.Evaluate("""
+        (function () {
+          var host = document.getElementById('nest');
+          var root = host.attachShadow({ mode: 'open' });
+          root.innerHTML = '<section><div><slot name="deep"></slot></div></section><slot></slot>';
+          var b = document.createElement('b'); b.id = 'deepb'; b.setAttribute('slot', 'deep'); b.textContent = 'DEEP';
+          var i = document.createElement('i'); i.id = 'plaini'; i.textContent = 'PLAIN';
+          var u = document.createElement('u'); u.id = 'lostu'; u.setAttribute('slot', 'nowhere'); u.textContent = 'LOST';
+          host.appendChild(b); host.appendChild(i); host.appendChild(u);
+          var im = document.createElement('img'); im.id = 'shadowim';
+          root.appendChild(im);
+          im.src = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+          window.__nx = { b: b, i: i, u: u, im: im };
+          return 'yes';
+        })();
+        """);
+    nxView.Relayout(400, 300);
+    Check((double?)nxView.Evaluate("window.__nx.b.getBoundingClientRect().width") > 0, "295b: a slot nested in the shadow tree renders its assigned light child");
+    Check((double?)nxView.Evaluate("window.__nx.i.getBoundingClientRect().width") > 0, "295b: a top-level default slot still renders its unassigned light child");
+    Check((double?)nxView.Evaluate("window.__nx.u.getBoundingClientRect().width") == 0, "295b: a light child naming no slot renders nothing");
+    for (var i = 0; i < 100; i++) { nxView.PumpScriptTasks(); await Task.Delay(10); }
+    Check((bool?)nxView.Evaluate("window.__nx.im.complete === true && window.__nx.im.naturalWidth === 1") == true, "295b: an img inside a shadow tree is discovered, fetched and decoded");
+    Console.WriteLine("Browser nested-slot shadow checks passed");
+}
+else Console.WriteLine("295b: skipped (no Lexbor/JSC)");
+    }
 }

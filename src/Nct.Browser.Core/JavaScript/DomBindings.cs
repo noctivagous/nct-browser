@@ -1772,6 +1772,9 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly CallAsFunctionCallback callParamsSort = CallParamsSort;
     private static readonly CallAsFunctionCallback callParamsToString = CallParamsToString;
     private static readonly CallAsFunctionCallback callParamsForEach = CallParamsForEach;
+    private static readonly CallAsFunctionCallback callParamsEntries = CallParamsEntries;
+    private static readonly CallAsFunctionCallback callParamsKeys = CallParamsKeys;
+    private static readonly CallAsFunctionCallback callParamsValues = CallParamsValues;
     private static readonly GetPropertyCallback getSignal = GetSignal;
     private static readonly CallAsFunctionCallback callControllerAbort = CallControllerAbort;
     private static readonly GetPropertyCallback getAborted = GetAborted;
@@ -7390,10 +7393,17 @@ internal sealed partial class DomBindings : IDisposable
     return null;
   }
   function makeWalker(root, whatToShow, filter) {
+    // nextNode always advances from currentNode: the first call
+    // returns the first matching child, never the root itself
+    // (Chromium's TreeWalker::nextNode starts from the current
+    // node's firstChild; MDN likewise). lit-html's template
+    // part indices assume this: yielding the root first shifts
+    // every part by one, so values never commit and pages render
+    // markers-only with no error.
     var w = constants();
-    w.root = root; w.whatToShow = whatToShow >>> 0; w.filter = filter; w.currentNode = root; w._started = false;
+    w.root = root; w.whatToShow = whatToShow >>> 0; w.filter = filter; w.currentNode = root;
     w.nextNode = function () {
-      var candidate = !w._started ? (w._started = true, w.root) : successor(w.currentNode, w.root);
+      var candidate = successor(w.currentNode, w.root);
       while (candidate) {
         var r = walkerResult(candidate, w.whatToShow, w.filter);
         if (r === ACCEPT) { w.currentNode = candidate; return candidate; }
@@ -7510,6 +7520,267 @@ internal sealed partial class DomBindings : IDisposable
     if (!root) throw new TypeError('createNodeIterator requires a root node.');
     return makeIterator(root, whatToShow === undefined ? 4294967295 : whatToShow, filter === undefined ? null : filter);
   };
+})";
+
+    // ---- Range / document.createRange ---------------------------------------
+    // Implemented in script over the live node surface, like the
+    // traversal family above: boundary validation, point ordering by
+    // root-path comparison (no layout dependency), spec-shaped
+    // clone/extract/delete (partial text via createTextNode slices;
+    // moves via the bound appendChild so the tree stays live), and
+    // createContextualFragment through a template element (verified
+    // table-context parsing). getClientRects/getBoundingClientRect
+    // are intentionally absent (no layout-range plumbing): feature
+    // detection degrades instead of reading invented boxes.
+    private const string RangeSetupSource = @"(function (doc) {
+  function domErr(name, msg) {
+    try { return new DOMException(msg, name); }
+    catch (e) { var f = new Error(msg); f.name = name; return f; }
+  }
+  function isRangeNode(n) {
+    if (!n || typeof n.nodeType !== 'number') return false;
+    var t = n.nodeType;
+    return t === 1 || t === 3 || t === 4 || t === 7 || t === 8 || t === 9 || t === 11;
+  }
+  function isTexty(n) { return n.nodeType === 3 || n.nodeType === 4; }
+  function nodeLength(n) {
+    if (isTexty(n) || n.nodeType === 7 || n.nodeType === 8) { var d = n.data; return (d === null || d === undefined) ? 0 : String(d).length; }
+    return n.childNodes.length;
+  }
+  function childIndex(n) { var i = 0, p = n.previousSibling; while (p) { i++; p = p.previousSibling; } return i; }
+  function containsNode(anc, n) { var x = n; while (x) { if (x === anc) return true; x = x.parentNode; } return false; }
+  function treeRoot(n) { while (n.parentNode) n = n.parentNode; return n; }
+  function checkBoundary(node, offset) {
+    if (!isRangeNode(node)) throw domErr('InvalidNodeTypeError', 'Range boundary must be a Document, DocumentFragment, Element or character-data node.');
+    var len = nodeLength(node);
+    if (offset < 0 || offset > len) throw domErr('IndexSizeError', 'Range boundary offset out of bounds.');
+  }
+  // -1: point A before point B. Same-tree only; throws WrongDocumentError otherwise.
+  function comparePoints(aN, aO, bN, bO) {
+    if (aN === bN) return aO < bO ? -1 : (aO > bO ? 1 : 0);
+    if (containsNode(aN, bN)) {
+      var c = bN; while (c.parentNode !== aN) c = c.parentNode;
+      return aO <= childIndex(c) ? -1 : 1; }
+    if (containsNode(bN, aN)) {
+      var c2 = aN; while (c2.parentNode !== bN) c2 = c2.parentNode; var i2 = childIndex(c2);
+      return bO <= i2 ? 1 : -1; }
+    var pa = [aN], pb = [bN], q;
+    q = aN; while (q.parentNode) { q = q.parentNode; pa.unshift(q); }
+    q = bN; while (q.parentNode) { q = q.parentNode; pb.unshift(q); }
+    if (pa[0] !== pb[0]) throw domErr('WrongDocumentError', 'Boundary points come from different trees.');
+    var k = 0;
+    while (k < pa.length && k < pb.length && pa[k] === pb[k]) k++;
+    return childIndex(pa[k]) < childIndex(pb[k]) ? -1 : 1;
+  }
+  function Range() {
+    if (!(this instanceof Range)) throw new TypeError('Range constructor must be called with new.');
+    this._sN = doc; this._sO = 0; this._eN = doc; this._eO = 0;
+  }
+  Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
+  Range.prototype.START_TO_START = 0; Range.prototype.START_TO_END = 1;
+  Range.prototype.END_TO_END = 2; Range.prototype.END_TO_START = 3;
+  function getter(name, fn) { Object.defineProperty(Range.prototype, name, { get: fn, configurable: true, enumerable: true }); }
+  getter('startContainer', function () { return this._sN; });
+  getter('startOffset', function () { return this._sO; });
+  getter('endContainer', function () { return this._eN; });
+  getter('endOffset', function () { return this._eO; });
+  getter('collapsed', function () { return this._sN === this._eN && this._sO === this._eO; });
+  getter('commonAncestorContainer', function () {
+    var n = this._sN;
+    while (!containsNode(n, this._eN)) n = n.parentNode;
+    return n;
+  });
+  Range.prototype.setStart = function (node, offset) {
+    checkBoundary(node, offset);
+    var neN = this._eN, neO = this._eO;
+    if (treeRoot(node) === treeRoot(neN) && comparePoints(node, offset, neN, neO) > 0) { neN = node; neO = offset; }
+    this._sN = node; this._sO = offset; this._eN = neN; this._eO = neO;
+  };
+  Range.prototype.setEnd = function (node, offset) {
+    checkBoundary(node, offset);
+    var nsN = this._sN, nsO = this._sO;
+    if (treeRoot(nsN) === treeRoot(node) && comparePoints(nsN, nsO, node, offset) > 0) { nsN = node; nsO = offset; }
+    this._sN = nsN; this._sO = nsO; this._eN = node; this._eO = offset;
+  };
+  function parentIndex(node, before) {
+    var p = node.parentNode;
+    if (!p) throw domErr('InvalidNodeTypeError', 'Range boundary node has no parent.');
+    var i = childIndex(node);
+    return [p, before ? i : i + 1];
+  }
+  Range.prototype.setStartBefore = function (node) { var t = parentIndex(node, true); this.setStart(t[0], t[1]); };
+  Range.prototype.setStartAfter = function (node) { var t = parentIndex(node, false); this.setStart(t[0], t[1]); };
+  Range.prototype.setEndBefore = function (node) { var t = parentIndex(node, true); this.setEnd(t[0], t[1]); };
+  Range.prototype.setEndAfter = function (node) { var t = parentIndex(node, false); this.setEnd(t[0], t[1]); };
+  Range.prototype.selectNode = function (node) {
+    var t = parentIndex(node, true);
+    this._sN = t[0]; this._sO = t[1]; this._eN = t[0]; this._eO = t[1] + 1;
+  };
+  Range.prototype.selectNodeContents = function (node) {
+    checkBoundary(node, 0);
+    this._sN = node; this._sO = 0; this._eN = node; this._eO = nodeLength(node);
+  };
+  Range.prototype.collapse = function (toStart) {
+    if (toStart) { this._eN = this._sN; this._eO = this._sO; }
+    else { this._sN = this._eN; this._sO = this._eO; }
+  };
+  Range.prototype.cloneRange = function () {
+    var r = new Range(); r._sN = this._sN; r._sO = this._sO; r._eN = this._eN; r._eO = this._eO; return r;
+  };
+  Range.prototype.detach = function () {};
+  function sameRoot(r) {
+    if (treeRoot(r._sN) !== treeRoot(r._eN)) throw domErr('WrongDocumentError', 'Range endpoints come from different trees.');
+  }
+  function containedIn(r, n) {
+    var p = n.parentNode;
+    if (!p) return false;
+    var i = childIndex(n);
+    return comparePoints(r._sN, r._sO, p, i) <= 0 && comparePoints(p, i + 1, r._eN, r._eO) <= 0;
+  }
+  function partialIn(r, n) { return containsNode(n, r._sN) || containsNode(n, r._eN); }
+  function textSlice(n, a, b) { return doc.createTextNode(String(n.data === null || n.data === undefined ? '' : n.data).substring(a, b)); }
+  function clonePartial(r, n) {
+    if (isTexty(n)) {
+      if (n === r._sN && n === r._eN) return textSlice(n, r._sO, r._eO);
+      if (n === r._sN) return textSlice(n, r._sO, nodeLength(n));
+      if (n === r._eN) return textSlice(n, 0, r._eO);
+      return doc.createTextNode(String(n.data === null || n.data === undefined ? '' : n.data));
+    }
+    var c = n.cloneNode(false), k;
+    for (k = n.firstChild; k; k = k.nextSibling) {
+      if (containedIn(r, k)) c.appendChild(k.cloneNode(true));
+      else if (partialIn(r, k)) c.appendChild(clonePartial(r, k));
+    }
+    return c;
+  }
+  Range.prototype.cloneContents = function () {
+    sameRoot(this);
+    var frag = doc.createDocumentFragment();
+    if (this._sN === this._eN && this._sO === this._eO) return frag;
+    var sN = this._sN, sO = this._sO, eN = this._eN, eO = this._eO, r = this;
+    if (sN === eN && isTexty(sN)) { frag.appendChild(textSlice(sN, sO, eO)); return frag; }
+    var ca = sN;
+    while (!containsNode(ca, eN)) ca = ca.parentNode;
+    var k;
+    for (k = ca.firstChild; k; k = k.nextSibling) {
+      if (containedIn(r, k)) frag.appendChild(k.cloneNode(true));
+      else if (partialIn(r, k)) frag.appendChild(clonePartial(r, k));
+    }
+    return frag;
+  };
+  function removeSubstring(n, a, b) {
+    // Delete [a, b) from a text node via split/remove only (no data setter).
+    var len = nodeLength(n);
+    if (a <= 0 && b >= len) { n.parentNode.removeChild(n); return; }
+    var drop = (a > 0) ? n.splitText(a) : n;
+    if (b - a < nodeLength(drop)) drop.splitText(b - a);
+    drop.parentNode.removeChild(drop);
+  }
+  Range.prototype.extractContents = function () {
+    sameRoot(this);
+    var frag = doc.createDocumentFragment();
+    if (this._sN === this._eN && this._sO === this._eO) return frag;
+    var sN = this._sN, sO = this._sO, eN = this._eN, eO = this._eO, r = this;
+    if (sN === eN && isTexty(sN)) {
+      frag.appendChild(textSlice(sN, sO, eO));
+      removeSubstring(sN, sO, eO);
+      return frag;
+    }
+    var nsN = sN, nsO = sO, neN = eN, neO = eO;
+    if (isTexty(sN) && sO > 0 && sO < nodeLength(sN)) { var tail = sN.splitText(sO); nsN = sN.parentNode; nsO = childIndex(tail); }
+    if (isTexty(eN) && eO > 0 && eO < nodeLength(eN)) { var tail2 = eN.splitText(eO); neN = eN.parentNode; neO = childIndex(tail2); }
+    var ca = nsN;
+    while (!containsNode(ca, neN)) ca = ca.parentNode;
+    function contained2(n) {
+      var p = n.parentNode;
+      if (!p) return false;
+      var i = childIndex(n);
+      return comparePoints(nsN, nsO, p, i) <= 0 && comparePoints(p, i + 1, neN, neO) <= 0;
+    }
+    function partial2(n) { return containsNode(n, nsN) || containsNode(n, neN); }
+    function extractPartial(n) {
+      if (isTexty(n)) return n;
+      var c = n.cloneNode(false), k, nxt;
+      k = n.firstChild;
+      while (k) {
+        nxt = k.nextSibling;
+        if (contained2(k)) c.appendChild(k);
+        else if (partial2(k)) c.appendChild(extractPartial(k));
+        k = nxt;
+      }
+      return c;
+    }
+    var first = null, k2 = ca.firstChild, nxt2;
+    while (k2) {
+      nxt2 = k2.nextSibling;
+      if (contained2(k2)) { if (!first) first = [ca, childIndex(k2)]; frag.appendChild(k2); }
+      else if (partial2(k2)) { if (!first) first = [ca, childIndex(k2)]; frag.appendChild(extractPartial(k2)); }
+      k2 = nxt2;
+    }
+    if (first) { this._sN = first[0]; this._sO = Math.min(first[1], first[0].childNodes.length); this._eN = first[0]; this._eO = this._sO; }
+    return frag;
+  };
+  Range.prototype.deleteContents = function () { this.extractContents(); };
+  Range.prototype.insertNode = function (node) {
+    sameRoot(this);
+    var sN = this._sN, sO = this._sO, ref = null, k, i;
+    if (isTexty(sN)) {
+      if (!sN.parentNode) throw domErr('InvalidNodeTypeError', 'Cannot insert into a detached text range.');
+      var len = nodeLength(sN);
+      if (sO > 0 && sO < len) { ref = sN.splitText(sO); sN.parentNode.insertBefore(node, ref); }
+      else if (sO === 0) sN.parentNode.insertBefore(node, sN);
+      else sN.parentNode.insertBefore(node, sN.nextSibling);
+    } else {
+      k = sN.firstChild; i = 0;
+      while (k && i < sO) { k = k.nextSibling; i++; }
+      sN.insertBefore(node, k);
+    }
+  };
+  Range.prototype.surroundContents = function (newParent) {
+    sameRoot(this);
+    var ca = this._sN;
+    while (!containsNode(ca, this._eN)) ca = ca.parentNode;
+    var k;
+    for (k = ca.firstChild; k; k = k.nextSibling) {
+      if (partialIn(this, k) && !isTexty(k)) throw domErr('InvalidStateError', 'surroundContents with a partially contained non-text node.');
+    }
+    var frag = this.extractContents();
+    this.insertNode(newParent);
+    newParent.appendChild(frag);
+    this.selectNode(newParent);
+  };
+  Range.prototype.compareBoundaryPoints = function (how, source) {
+    if (how !== 0 && how !== 1 && how !== 2 && how !== 3) throw domErr('NotSupportedError', 'compareBoundaryPoints how out of range.');
+    if (!source || source._sN === undefined) throw new TypeError('compareBoundaryPoints requires a Range.');
+    sameRoot(this); sameRoot(source);
+    if (treeRoot(this._sN) !== treeRoot(source._sN)) throw domErr('WrongDocumentError', 'Ranges come from different trees.');
+    var aN, aO, bN, bO;
+    if (how === 0) { aN = this._sN; aO = this._sO; bN = source._sN; bO = source._sO; }
+    else if (how === 2) { aN = this._eN; aO = this._eO; bN = source._eN; bO = source._eO; }
+    else if (how === 1) { aN = this._eN; aO = this._eO; bN = source._sN; bO = source._sO; }
+    else { aN = this._sN; aO = this._sO; bN = source._eN; bO = source._eO; }
+    return comparePoints(aN, aO, bN, bO);
+  };
+  Range.prototype.toString = function () {
+    var f = this.cloneContents();
+    return f.textContent === null || f.textContent === undefined ? '' : String(f.textContent);
+  };
+  Range.prototype.createContextualFragment = function (str) {
+    var n = this._sN, ctx = null, x = n;
+    if (n.nodeType === 1) ctx = n;
+    else { while (x && x.nodeType !== 1) x = x.parentNode; ctx = x; }
+    if (!ctx) ctx = doc.createElement('div');
+    var t = doc.createElement('template');
+    t.innerHTML = String(str);
+    var holder = t.content || t, frag = doc.createDocumentFragment(), k;
+    while ((k = holder.firstChild)) frag.appendChild(k);
+    return frag;
+  };
+  try {
+    if (typeof AbstractRange !== 'undefined' && AbstractRange.prototype) Object.setPrototypeOf(Range.prototype, AbstractRange.prototype);
+  } catch (e) {}
+  globalThis.Range = Range;
+  doc.createRange = function () { return new Range(); };
 })";
 
     // ---- DOMParser ---------------------------------------------------

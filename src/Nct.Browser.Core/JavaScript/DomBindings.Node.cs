@@ -1433,4 +1433,20 @@ internal sealed partial class DomBindings
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
+
+    // document.createRange + Range, implemented in script over the live
+    // node surface next to the traversal family (Tranche A).
+    private void InstallRange()
+    {
+        var doc = GetGlobalProp("document");
+        var installer = EvaluateFunction(RangeSetupSource);
+        if (installer == IntPtr.Zero || doc == IntPtr.Zero) return;
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size);
+        try
+        {
+            Marshal.WriteIntPtr(buffer, doc);
+            JSObjectCallAsFunction(context, installer, JSContextGetGlobalObject(context), 1, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
 }

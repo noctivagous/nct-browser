@@ -32,7 +32,9 @@ internal sealed partial class DomBindings
                 ("get", callParamsGet, 0), ("getAll", callParamsGetAll, 0),
                 ("has", callParamsHas, 0), ("delete", callParamsDelete, 0),
                 ("sort", callParamsSort, 0), ("toString", callParamsToString, 0),
-                ("forEach", callParamsForEach, 0)
+                ("forEach", callParamsForEach, 0),
+                ("entries", callParamsEntries, 0), ("keys", callParamsKeys, 0),
+                ("values", callParamsValues, 0)
             ],
             constructUrlSearchParams, throwWithoutNew);
         urlParamsCtorObject = JSObjectMakeConstructor(context, urlSearchParamsClass, constructUrlSearchParams);
@@ -491,5 +493,49 @@ internal sealed partial class DomBindings
             finally { Marshal.FreeHGlobal(args); }
         }
         return JSValueMakeUndefined(ctx);
+    }
+
+    /// <summary>Builds a JS array from already-made values.</summary>
+    private static IntPtr MakeStringArray(IntPtr ctx, IntPtr[] values)
+    {
+        if (values.Length == 0) return JSObjectMakeArray(ctx, 0, IntPtr.Zero, out _);
+        var buffer = Marshal.AllocHGlobal(IntPtr.Size * values.Length);
+        try
+        {
+            Marshal.Copy(values, 0, buffer, values.Length);
+            return JSObjectMakeArray(ctx, (nuint)values.Length, buffer, out _);
+        }
+        finally { Marshal.FreeHGlobal(buffer); }
+    }
+
+    private static IntPtr CallParamsEntries(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is not { } state) return MakeStringArray(ctx, []);
+        var pairs = state.Pairs.Select(p =>
+        {
+            var inner = Marshal.AllocHGlobal(IntPtr.Size * 2);
+            try
+            {
+                Marshal.Copy([MakeString(ctx, p.Name), MakeString(ctx, p.Value)], 0, inner, 2);
+                return JSObjectMakeArray(ctx, 2, inner, out _);
+            }
+            finally { Marshal.FreeHGlobal(inner); }
+        }).ToArray();
+        return MakeStringArray(ctx, pairs);
+    }
+
+    private static IntPtr CallParamsKeys(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is not { } state) return MakeStringArray(ctx, []);
+        return MakeStringArray(ctx, state.Pairs.Select(p => MakeString(ctx, p.Name)).ToArray());
+    }
+
+    private static IntPtr CallParamsValues(IntPtr ctx, IntPtr function, IntPtr thisObject, nuint count, IntPtr arguments, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        if (ParamsOf(thisObject) is not { } state) return MakeStringArray(ctx, []);
+        return MakeStringArray(ctx, state.Pairs.Select(p => MakeString(ctx, p.Value)).ToArray());
     }
 }

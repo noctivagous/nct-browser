@@ -79,6 +79,26 @@ internal static class Program
             ? PageCapabilities.None : new PageCapabilities(new[] { PageCapability.Network });
         using var view = new BrowserPageView(new BrowserSession(new LexborHtmlParser()), pageCapabilities: capabilities);
         view.SetViewport(options.Width, options.Height);
+        if (options.Serve)
+        {
+            // Journey serve mode (Step 0 harness): a headless
+            // debug-server session with no page loaded. The runner
+            // drives everything (navigate/eval/click/key/text/
+            // screenshot) through HTTP; the process lives until
+            // killed. Entered only with --serve, so default
+            // one-shot runs are untouched. The debug server itself
+            // stays opt-in (NCT_BROWSER_DEBUG_SERVER=1); without it
+            // this mode has no driver and exits non-zero.
+            DebugBridge.Current.View = view;
+            DebugBridge.Current.Navigate = uri => view.NavigateAsync(uri);
+            DebugServer.Start();
+            if (DebugServer.CurrentToken is null)
+                throw new InvalidOperationException("--serve needs NCT_BROWSER_DEBUG_SERVER=1 (the debug server is opt-in).");
+            Console.WriteLine("NCT Browser serve mode: debug server at http://127.0.0.1:8797/ (per-launch token in NCT_BROWSER_LOG).");
+            if (options.Url is { } initialUrl) await view.NavigateAsync(initialUrl);
+            await Task.Delay(Timeout.Infinite);
+            return 0;
+        }
         var diagnostics = options.Url!.IsFile
             ? await view.LoadBytesAsync(await File.ReadAllBytesAsync(options.Url.LocalPath))
             : await view.NavigateAsync(options.Url);

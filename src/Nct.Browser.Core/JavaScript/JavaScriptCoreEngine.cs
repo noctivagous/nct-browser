@@ -347,8 +347,11 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
 
     /// <summary>Dispatches a bubbling event of the given type from the node
     /// (the control host fires "input" this way when a value is edited).
-    /// Returns true when a listener called preventDefault.</summary>
-    public bool DispatchEvent(BrowserDocument.Node target, string type)
+    /// Interaction events that cross shadow boundaries in browsers
+    /// (input, change, click, composition) pass composed: true;
+    /// submit and friends stay non-composed per spec. Returns true
+    /// when a listener called preventDefault.</summary>
+    public bool DispatchEvent(BrowserDocument.Node target, string type, bool composed = false)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(type);
@@ -360,7 +363,7 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
             if (dom is { } d)
             {
                 d.HostDispatchDepth++;
-                try { return d.DispatchEvent(target, type); }
+                try { return d.DispatchEvent(target, type, composed); }
                 finally { d.HostDispatchDepth--; }
             }
             return false;
@@ -674,7 +677,10 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
             if (dom is { } d)
             {
                 d.HostDispatchDepth++;
-                try { return d.DispatchEvent(target, "click"); }
+                // A genuine activation click is composed per UI
+                // Events: ancestors outside the target's shadow
+                // tree hear it, as with a real user tap.
+                try { return d.DispatchEvent(target, "click", composed: true); }
                 finally { d.HostDispatchDepth--; }
             }
             return false;

@@ -166,6 +166,17 @@ public sealed class JsExecutionOwner : IDisposable
         catch (ObjectDisposedException) { /* raced with Dispose */ }
     }
 
+    /// <summary>Optional view-level tail the owner runs on its own
+    /// thread after every iteration that executed document work
+    /// (host input or queued tasks). The shell-timer pumps cannot
+    /// cover this: when the owner is saturated they never win the
+    /// engine gate, so gate-guarded tails starve exactly while the
+    /// document mutates fastest. This hook runs where the work
+    /// runs, so it needs no gate. It must be quick and must never
+    /// throw (the loop guards it anyway): check a version and
+    /// return when nothing changed.</summary>
+    public Action? BatchCompletedHook;
+
     private void Loop()
     {
         try
@@ -219,6 +230,7 @@ public sealed class JsExecutionOwner : IDisposable
         while (!stopped && !isRetired())
         {
             Interlocked.Increment(ref loopIterations);
+            var hostBefore = Interlocked.Read(ref hostItemsRun);
             var claimLost = false;
             while (hostWork.TryDequeue(out var item))
             {
@@ -234,6 +246,11 @@ public sealed class JsExecutionOwner : IDisposable
             catch (ObjectDisposedException) { break; }
             catch (InvalidOperationException) { break; } // claim lost (engine teardown race)
             if (stopped || isRetired()) break;
+            if (ran > 0 || Interlocked.Read(ref hostItemsRun) != hostBefore)
+            {
+                try { BatchCompletedHook?.Invoke(); }
+                catch { /* a view tail must never kill the owner loop */ }
+            }
             if (!hostWork.IsEmpty) continue; // input arrived during the batch
             var dueIn = engine.NextWorkDueIn();
             if (dueIn == TimeSpan.Zero) continue; // more work already due

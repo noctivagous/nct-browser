@@ -275,7 +275,19 @@ public static class DebugServer
         }
     }
 
-    private static Task<T> OnUiAsync<T>(Func<T> action) => MainThread.InvokeOnMainThreadAsync(action);
+    private static Task<T> OnUiAsync<T>(Func<T> action)
+    {
+        // Headless serve mode has no MAUI dispatcher, so the main-
+        // thread marshal throws; the view is thread-agnostic (the
+        // one-shot headless path already runs it on arbitrary pool
+        // threads), so run directly. Shelled runs keep the marshal.
+        try { return MainThread.InvokeOnMainThreadAsync(action); }
+        catch (InvalidOperationException)
+        {
+            try { return Task.FromResult(action()); }
+            catch (Exception ex) { return Task.FromException<T>(ex); }
+        }
+    }
 
     private static async Task WriteTextAsync(HttpListenerContext context, string text) =>
         await WriteBytesAsync(context, Encoding.UTF8.GetBytes(text), "text/plain; charset=utf-8");

@@ -70,7 +70,8 @@ public static class DebugInfo
     {
         if (view.Document is not { } document) return "(no document)";
         var b = new StringBuilder();
-        DumpNode(document.DocumentNode, 0, b);
+        b.AppendLine($"#document hash={System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(document)} children={document.DocumentNode.Children.Count}");
+        DumpNode(document.DocumentNode, 0, b, document);
         return b.ToString();
     }
 
@@ -92,7 +93,7 @@ public static class DebugInfo
         return JsonSerializer.Serialize(new { nodes }, new JsonSerializerOptions { WriteIndented = true });
     }
 
-    private static void DumpNode(BrowserDocument.Node node, int depth, StringBuilder b)
+    private static void DumpNode(BrowserDocument.Node node, int depth, StringBuilder b, BrowserDocument? document = null)
     {
         var pad = new string(' ', depth * 2);
         switch (node.Kind)
@@ -114,7 +115,16 @@ public static class DebugInfo
                 b.AppendLine($"{pad}<!-- {node.Text} --> [{node.Id}]");
                 break;
         }
-        foreach (var child in node.Children) DumpNode(child, depth + 1, b);
+        foreach (var child in node.Children) DumpNode(child, depth + 1, b, document);
+        // Shadow roots are not children (same store discipline as
+        // template contents); without this the dump — and any
+        // fragment↔node correlation built on it — silently omits
+        // every web-component interior.
+        if (document is not null && document.ShadowRootOf(node) is { } shadow)
+        {
+            b.AppendLine($"{pad}#shadow-root [{shadow.Id}]");
+            foreach (var child in shadow.Children) DumpNode(child, depth + 2, b, document);
+        }
     }
 
     public static string FragmentDump(BrowserPageView? view)
@@ -164,6 +174,8 @@ public static class DebugInfo
         if (view is not null) foreach (var d in view.ImageDiagnostics) b.AppendLine(d);
         b.AppendLine("— scripts (last run) —");
         if (view is not null) foreach (var d2 in view.ScriptDiagnostics) b.AppendLine(d2);
+        b.AppendLine("— listener errors —");
+        if (view is not null) foreach (var d3 in view.ListenerErrors) b.AppendLine(d3);
         b.AppendLine("— layout —");
         if (view?.Layout is not null) foreach (var d in view.Layout.Diagnostics) b.AppendLine(d);
         b.AppendLine("— import + navigation (from the log) —");

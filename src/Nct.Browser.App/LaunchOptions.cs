@@ -8,7 +8,8 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
     string SettleMode, int SettleTimeoutSeconds, string? SettleMarker, string? UserAgent,
     string? NctDumpInput, string? ChromeDumpInput, int LayoutMaxElements, string? StyleDump = null,
     ScreenshotMode ScreenshotMode = ScreenshotMode.FullDocument,
-    string Shell = "light")
+    string Shell = "light",
+    bool Serve = false)
 {
     internal static LaunchOptions Current { get; set; } = new(null, false, null, null, null, null, null, null, null, 1024, false,
         768, null, null, null, null, 1.0, "load", 30, null, null, null, null, 0);
@@ -44,6 +45,8 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         "       [--shell <light|skin>] (which shell hosts the browser; default light; NCT_SHELL env, same values; option wins)\n" +
         "       [--screenshot-mode <viewport|full-document>] (which region --screenshot captures; default full-document)\n" +
         "       --layout-compare <json> --nct-dump <json> --chrome-dump <json> (offline: compare two existing dumps, no page load)\n" +
+        "       --headless --serve [--url <initial URL>] [--width <pixels>] [--height <pixels>] (journey serve mode: no outputs;\n" +
+        "       drive navigate/eval/click/key/text/screenshot through the opt-in debug server until the process is killed)\n" +
         "       Nct.Browser.App --help";
 
     internal static LaunchOptions Parse(string[] args)
@@ -55,7 +58,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         var screenshotMode = ScreenshotMode.FullDocument;
         bool screenshotModeSpecified = false;
         int settleTimeoutSeconds = 30, layoutMaxElements = 0;
-        bool headless = false, help = false, widthSpecified = false, sourceIsFile = false;
+        bool headless = false, help = false, widthSpecified = false, sourceIsFile = false, serve = false;
         string? shell = null;
         int width = 1024, height = 768;
         double layoutTolerance = 1.0;
@@ -68,6 +71,7 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
             {
                 case "--help": case "-h": help = true; break;
                 case "--headless": headless = true; break;
+                case "--serve": serve = true; break;
                 case "--url": Source(Value("--url"), false); break;
                 case "--file": Source(Value("--file"), true); break;
                 case "--screenshot": Output(ref screenshot, "--screenshot"); break;
@@ -150,11 +154,14 @@ internal sealed record LaunchOptions(Uri? Url, bool Headless, string? Screenshot
         if ((settleMode == "marker" || settleMode == "state") && settleMarker is null) throw new ArgumentException($"--settle {settleMode} requires --settle-marker.");
         if (screenshot is not null && !new[] { ".png", ".jpg", ".jpeg", ".webp" }.Contains(Path.GetExtension(screenshot), StringComparer.OrdinalIgnoreCase))
             throw new ArgumentException("Screenshot extension must be .png, .jpg, .jpeg, or .webp.");
-        if (!help && headless && ((uri is null && nctDumpInput is null) || outputs.Length == 0)) throw new ArgumentException("--headless requires an input and at least one output option.");
+        if (serve && !headless) throw new ArgumentException("--serve requires --headless.");
+        if (serve && outputs.Length != 0) throw new ArgumentException("--serve takes no output options; drive it through the debug server instead.");
+        if (serve && (nctDumpInput is not null || chromeDumpInput is not null)) throw new ArgumentException("--serve does not compare dumps; drop --nct-dump/--chrome-dump/--layout-compare.");
+        if (!help && headless && !serve && ((uri is null && nctDumpInput is null) || outputs.Length == 0)) throw new ArgumentException("--headless requires an input and at least one output option.");
         if (!headless && (outputs.Length != 0 || widthSpecified || screenshotModeSpecified)) throw new ArgumentException("Output options, --width/--height and --screenshot-mode require --headless.");
         return new(uri, headless, screenshot, picture, pdf, report, dom, diagnostics, log, width, help,
             height, layout, chromeLayout, layoutCompare, chromePath, layoutTolerance,
             settleMode, settleTimeoutSeconds, settleMarker, userAgent, nctDumpInput, chromeDumpInput, layoutMaxElements, styleDump,
-            screenshotMode, ResolveShell(shell, Environment.GetEnvironmentVariable("NCT_SHELL")));
+            screenshotMode, ResolveShell(shell, Environment.GetEnvironmentVariable("NCT_SHELL")), serve);
     }
 }

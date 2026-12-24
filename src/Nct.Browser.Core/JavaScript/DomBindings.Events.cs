@@ -617,7 +617,7 @@ internal sealed partial class DomBindings
             foreach (var entry in list.ToArray())
             {
                 if (entry.Once) RemoveListener(WindowListenerKey, state.Type, entry.Function, entry.Capture);
-                JSObjectCallAsFunction(context, entry.Function, global, 1, callArgs, out var ex);
+                var ex = InvokeListener(entry.Function, global, callArgs);
                 if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
                 if (state.StoppedImmediate) break;
             }
@@ -653,7 +653,7 @@ internal sealed partial class DomBindings
             foreach (var entry in list.ToArray())
             {
                 if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
-                JSObjectCallAsFunction(context, entry.Function, self, 1, callArgs, out var ex);
+                var ex = InvokeListener(entry.Function, self, callArgs);
                 if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
                 if (state.StoppedImmediate) break;
             }
@@ -684,7 +684,7 @@ internal sealed partial class DomBindings
                 foreach (var entry in listenerList.ToArray())
                 {
                     if (entry.Once) RemoveListener(WindowListenerKey, type, entry.Function, entry.Capture);
-                    JSObjectCallAsFunction(context, entry.Function, global, 1, args, out var ex);
+                    var ex = InvokeListener(entry.Function, global, args);
                     if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
                     if (state.StoppedImmediate) break;
                 }
@@ -718,6 +718,29 @@ internal sealed partial class DomBindings
         if (index < 0) return;
         list.RemoveAt(index);
         JSValueUnprotect(context, function);
+    }
+
+    /// <summary>Invokes one registered listener. A plain function is
+    /// called with the target as this; an EventListener object gets
+    /// its handleEvent called with the object as this (lit-html
+    /// registers its template event parts this way — a plain
+    /// JSObjectCallAsFunction on the object itself silently never
+    /// runs). Returns the thrown exception, if any.</summary>
+    private IntPtr InvokeListener(IntPtr function, IntPtr thisArg, IntPtr args)
+    {
+        IntPtr target = function;
+        IntPtr self = thisArg;
+        if (!IsFunctionValue(context, function))
+        {
+            var handler = function != IntPtr.Zero && JSValueIsObject(context, function)
+                ? GetNamedProp(context, function, "handleEvent")
+                : IntPtr.Zero;
+            if (handler == IntPtr.Zero || !IsFunctionValue(context, handler)) return IntPtr.Zero;
+            target = handler;
+            self = function;
+        }
+        JSObjectCallAsFunction(context, target, self, 1, args, out var ex);
+        return ex;
     }
 
     internal bool DispatchEvent(BrowserDocument.Node target, string type, bool composed = false)
@@ -942,7 +965,7 @@ internal sealed partial class DomBindings
             {
                 if (capture is { } wanted && entry.Capture != wanted) continue;
                 if (entry.Once) RemoveListener(key, state.Type, entry.Function, entry.Capture);
-                JSObjectCallAsFunction(context, entry.Function, WrapNode(node), 1, args, out var ex);
+                var ex = InvokeListener(entry.Function, WrapNode(node), args);
                 if (ex != IntPtr.Zero) DispatchErrors.Add(ToManagedString(context, ex));
                 if (state.StoppedImmediate) break;
             }
