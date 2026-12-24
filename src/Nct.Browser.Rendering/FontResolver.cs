@@ -154,6 +154,7 @@ public static class FontResolver
                 entry.Face.Dispose();
             }
         }
+        VariableFont.ClearCache();
     }
 
     private static SKTypeface? ResolveWebFont(List<string> families, int weight, bool italic, int? codepoint = null)
@@ -195,7 +196,12 @@ public static class FontResolver
     {
         var families = ParseFamilies(familyList);
         if (families.Count == 0) families.Add("Times New Roman");
-        if (ResolveWebFont(families, Math.Clamp(weight, 1, 1000), italic, FirstStrongCodepoint(text)) is { } web) return web;
+        // A variable webfont face always draws its default
+        // instance unless pinned: instance it at the used weight
+        // (VariableFont falls back to the face itself when it is
+        // not variable or pinning fails).
+        if (ResolveWebFont(families, Math.Clamp(weight, 1, 1000), italic, FirstStrongCodepoint(text)) is { } web)
+            return VariableFont.ForWeight(web, Math.Clamp(weight, 1, 1000));
         var key = (string.Join(",", families), Math.Clamp(weight, 1, 1000), italic);
         lock (gate)
         {

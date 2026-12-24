@@ -747,4 +747,103 @@ if (LexborHtmlParser.IsAvailable)
 }
 else Console.WriteLine("skip: lexbor unavailable - GPU glyph checks not run");
     }
+
+/// <summary>Section 380's fetcher: one family with two weight
+/// descriptors (700 and 400) over the SAME variable subset file,
+/// the nasa.gov shape - Google Fonts serves Inter/Roboto as
+/// variable subsets (wght 100..900, default 400) even for a
+/// single-weight css2 request. The committed roboto-latin.woff2
+/// fixture is such a file (verified variable, default 400).</summary>
+sealed class VariableFont380Fetcher : PageFetcher
+{
+    private static readonly string FontsDir = Path.Combine(AppContext.BaseDirectory, "Fonts");
+    private const string Html = "<html><head><style>"
+        + "@font-face { font-family: 'VarW'; font-weight: 700; src: url('roboto.woff2') format('woff2'); }"
+        + "@font-face { font-family: 'VarW'; font-weight: 400; src: url('roboto.woff2') format('woff2'); }"
+        + "p { font-size: 64px; margin: 0; } .b { font-family: 'VarW'; font-weight: 700; } .r { font-family: 'VarW'; font-weight: 400; }"
+        + "</style></head><body>"
+        + "<p class=\"b\">AVATAR</p><p class=\"r\">AVATAR</p>"
+        + "</body></html>";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    private static FetchedPage Serve(Uri uri)
+    {
+        switch (uri.AbsolutePath)
+        {
+            case "/roboto.woff2": return new FetchedPage(uri, 200, "font/woff2", null, File.ReadAllBytes(Path.Combine(FontsDir, "roboto-latin.woff2")));
+            default: return new FetchedPage(uri, 404, "text/plain", null, Array.Empty<byte>());
+        }
+    }
+}
+
+    internal static async Task Section380()
+    {
+// ---- 380. Variable webfont instancing at the used weight
+// (nasa.gov bold). The @font-face files behind a single-weight
+// css2 request are VARIABLE subsets (wght 100..900, default
+// 400); this Skia build cannot instantiate variations
+// (sk_typeface_make_clone is not exported), so the unpinned
+// face always drew its default 400 instance and every weight-
+// 700 element rendered regular while Chrome (which instances
+// at the requested weight) is bold. The fix pins the requested
+// weight through hb-subset at resolve time, so the returned
+// face is a static instance of the used design: shaping,
+// measuring and drawing all see the same outlines.
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var vFetch = new VariableFont380Fetcher();
+    using var vView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), vFetch), vFetch, networkGrant);
+    await vView.NavigateAsync(new Uri("https://varfont380.test/"));
+    await vView.RunScriptsAsync();
+    async Task<bool> VUntil(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)vView.Evaluate(expr) == true) return true; } catch { }
+            vView.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+    var vLanded = await VUntil("(function(){ var m = {}; document.fonts.forEach(function(f){ m[f.family + ':' + f.weight] = f.status; }); return m['VarW:700'] === 'loaded' && m['VarW:400'] === 'loaded'; })()");
+    Check(vLanded, "380: both variable @font-face descriptors reach status loaded");
+    var vLayout = vView.Relayout(600, 300)!;
+    var vParas = vView.Document!.Descendants(vView.Document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element && n.Name == "p").ToArray();
+    double VWidth(int idx)
+    {
+        var tid = vParas[idx].Children.First(c => c.Kind == BrowserNodeKind.Text).Id;
+        return vLayout.Fragments.First(f => f.SourceNodeId == tid).BorderBox.Width;
+    }
+    // The mechanism pin: the resolved faces must BE the used
+    // designs (unpinned, this Skia build reports weight 100 for
+    // the variable file and draws its default 400 instance).
+    var vBold = FontResolver.Resolve("VarW", 700, false, "AVATAR");
+    Check(vBold is not null && (int)vBold.FontStyle.Weight == 700,
+        $"380: resolving the variable face at 700 returns a static 700 instance (got {(vBold is null ? "null" : ((int)vBold.FontStyle.Weight).ToString())})");
+    var vReg = FontResolver.Resolve("VarW", 400, false, "AVATAR");
+    Check(vReg is not null && (int)vReg.FontStyle.Weight == 400,
+        $"380: resolving the same file at 400 returns a static 400 instance (got {(vReg is null ? "null" : ((int)vReg.FontStyle.Weight).ToString())})");
+    // The outlines pin, not just the metadata: AVATAR at 64px
+    // is ~8px wider instanced at 700 than at 400 (Roboto
+    // hmtx deltas via fontTools instancing).
+    Check(VWidth(0) - VWidth(1) > 3.0, $"380: the 700 paragraph measures wider than the 400 paragraph (700 {VWidth(0)} vs 400 {VWidth(1)})");
+    Check(!vView.StyleDiagnostics.Any(d => d.Contains("@font-face") && d.Contains("VarW")),
+        "380: no @font-face diagnostics for the variable faces");
+}
+else Console.WriteLine("380: skipped (no Lexbor/JSC)");
+    }
 }
