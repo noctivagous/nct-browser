@@ -9,14 +9,19 @@ is ~35 MB).
     powershell -File tools/javascriptcore/stage-natives.ps1
 
 For another checkout add `-Target <checkout-root>`; if the certified
-build output lives elsewhere add `-Source <build-bin-folder>`. What the
-script does is copy the build's `bin/JavaScriptCore.dll` and ICU 77 DLLs
-into `win-x64/` here -- but only after asserting the source (all 7 delta
-files present, and `JavaScriptCore.dll` hashing to the certified value
-below), and it re-verifies the staged copy afterwards. On a fresh
-checkout the destination starts empty, so after staging also copy the
-remaining bundle files from a full staged checkout before the engine
-can run (the script warns about this).
+build output lives elsewhere add `-Source <build-bin-folder>`; if the
+Playwright bundle zip is already on disk add `-BundleZip <path>`.
+What the script does is assemble all 52 files from the two named
+sources -- the 7-file certified delta from the local build output
+(asserted present, with `JavaScriptCore.dll` hashing to the certified
+value below) and the 45-file WebKit dependency closure extracted from
+the pinned Playwright WebKit r2403 bundle (each file asserted against
+the committed manifest
+`tools/javascriptcore/bundle-r2403-SHA256SUMS`) -- and it censuses the
+destination afterwards (exactly the 52 expected files, staged
+`JavaScriptCore.dll` re-verified). On any failure it copies NOTHING
+from the failing class and exits non-zero. Never copy natives from
+another checkout: the script is the only supported source.
 
 **Current source (2026-12-04): NCT's own build.** WebKit main @
 `e037ae114683216e720af2f82f08b27a4bd2e516`, JSCOnly port, with the module

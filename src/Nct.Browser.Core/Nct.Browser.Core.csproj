@@ -17,4 +17,16 @@
     <!-- Vendored ANGLE, the named WebGL backend (see JavaScript/native/angle/README.md). -->
     <None Include="JavaScript\native\angle\win-x64\*.dll" TargetPath="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" Condition="Exists('JavaScript\native\angle\win-x64')" />
   </ItemGroup>
+  <!-- The native payload is required: without it JavaScriptCoreEngine and
+       LexborHtmlParser report unavailable and the gate's engine sections
+       skip silently instead of running. Fail the build loud with the
+       remedy (one sentinel per payload class; stage-natives.ps1 stages
+       and censuses the full 52 atomically). Managed-only builds can pass
+       /p:NctRequireNatives=false. -->
+  <Target Name="AssertNativePayload" BeforeTargets="BeforeBuild" Condition="'$(NctRequireNatives)' != 'false'">
+    <Error Condition="!Exists('JavaScript\native\win-x64\JavaScriptCore.dll')" Text="Native payload incomplete: JavaScriptCore.dll is absent from JavaScript\native\win-x64. Stage the full payload with: powershell -File tools/javascriptcore/stage-natives.ps1 (from the repo root). For a managed-only build without natives, pass /p:NctRequireNatives=false." />
+    <Error Condition="!Exists('JavaScript\native\win-x64\WebKit2.dll')" Text="Native payload incomplete: the WebKit dependency closure is absent from JavaScript\native\win-x64 (WebKit2.dll sentinel). Stage the full payload with: powershell -File tools/javascriptcore/stage-natives.ps1 (from the repo root). For a managed-only build without natives, pass /p:NctRequireNatives=false." />
+    <Error Condition="!Exists('Lexbor\native\win-x64\nctlexbor.dll')" Text="Native payload incomplete: Lexbor\native\win-x64\nctlexbor.dll is absent (it is committed; the checkout is partial). Restore it from version control. For a managed-only build without natives, pass /p:NctRequireNatives=false." />
+    <Error Condition="!Exists('JavaScript\native\angle\win-x64\libEGL.dll')" Text="Native payload incomplete: the vendored ANGLE pair is absent from JavaScript\native\angle\win-x64 (it is committed; the checkout is partial). Restore it from version control. For a managed-only build without natives, pass /p:NctRequireNatives=false." />
+  </Target>
 </Project>

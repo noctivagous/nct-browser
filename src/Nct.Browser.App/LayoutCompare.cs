@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.WebSockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -585,6 +586,85 @@ public static class LayoutCompare
         return null;
     }
 
+    // Windows Job Object plumbing: Chrome (and the grandchild workers it
+    // spawns) must die with the capturing process, however the capture
+    // ends. The harness kills the capture on its timeout; without a
+    // kill-on-close job the orphaned Chrome tree survives that kill
+    // holding the harness's pipes, so the harness's own timeout path
+    // blocks on EOF forever (cascade round-2 WHATWG wedge). Best effort:
+    // never throws, so a job failure degrades to the old behaviour.
+    private const uint JobObjectLimitKillOnJobClose = 0x2000;
+    private const int JobObjectInfoClassExtendedLimit = 9;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectBasicLimitInformation
+    {
+        public long PerProcessUserTimeLimit;
+        public long JobMemoryLimit;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSetSize;
+        public UIntPtr MaximumWorkingSetSize;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass;
+        public uint SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct IoCounters
+    {
+        public ulong ReadOperationCount;
+        public ulong WriteOperationCount;
+        public ulong OtherOperationCount;
+        public ulong ReadTransferCount;
+        public ulong WriteTransferCount;
+        public ulong OtherTransferCount;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct JobObjectExtendedLimitInformation
+    {
+        public JobObjectBasicLimitInformation BasicLimitInformation;
+        public IoCounters IoInfo;
+        public UIntPtr ProcessMemoryLimit;
+        public UIntPtr JobMemoryLimit;
+        public UIntPtr PeakProcessMemoryUsed;
+        public UIntPtr PeakJobMemoryUsed;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr CreateJobObject(IntPtr attributes, string? name);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref JobObjectExtendedLimitInformation info, uint length);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    private static void AssignKillOnCloseJob(Process process)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) return;
+        // On success the job must outlive this call: it closes only
+        // when the capturing process exits, killing the tree then.
+        // Every other path closes it here.
+        var assigned = false;
+        try
+        {
+            var info = new JobObjectExtendedLimitInformation();
+            info.BasicLimitInformation.LimitFlags = JobObjectLimitKillOnJobClose;
+            assigned = SetInformationJobObject(job, JobObjectInfoClassExtendedLimit, ref info,
+                (uint)Marshal.SizeOf<JobObjectExtendedLimitInformation>())
+                && AssignProcessToJobObject(job, process.Handle);
+        }
+        catch { /* best effort: the capture proceeds without the job */ }
+        if (!assigned) CloseHandle(job);
+    }
+
     public static async Task<(string Dump, SettleInfo Settle)> CaptureChromeDumpAsync(Uri pageUri, CaptureRequest request)
     {
         var exe = ResolveChromePath(request.ChromePath)
@@ -599,6 +679,11 @@ public static class LayoutCompare
         {
             UseShellExecute = false,
             CreateNoWindow = true,
+            // Detached from the harness's pipes: an orphaned Chrome must
+            // never hold them open (the round-2 wedge), and the capture
+            // never reads what Chrome writes, so both streams drain to
+            // nowhere instead of blocking on a full pipe.
+            RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
         foreach (var arg in new[]
@@ -617,9 +702,17 @@ public static class LayoutCompare
             start.ArgumentList.Add(arg);
 
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Chrome.");
+        // Drain both redirected streams: nobody reads them, and a full
+        // pipe would wedge Chrome instead of the harness.
+        process.OutputDataReceived += (_, _) => { };
+        process.ErrorDataReceived += (_, _) => { };
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        AssignKillOnCloseJob(process);
+        int boundSeconds = request.Settle.TimeoutSeconds + 120;
         try
         {
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(request.Settle.TimeoutSeconds + 120));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(boundSeconds));
             var wsUrl = await PollVersionAsync(port, timeout.Token);
             await using var cdp = new CdpConnection();
             await cdp.ConnectAsync(new Uri(wsUrl), timeout.Token);
@@ -658,6 +751,14 @@ public static class LayoutCompare
                 ?? throw new InvalidOperationException("Chrome layout capture was not a JSON object.");
             dump["settle"] = JsonNode.Parse(JsonSerializer.Serialize(settle.ToJson()));
             return (dump.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), settle);
+        }
+        catch (OperationCanceledException) when (boundSeconds > 0)
+        {
+            // The capture's own budget fired (the harness's outer
+            // timeout kills this process instead). Named outcome: the
+            // headless entry maps it to the incomplete verdict, exit 2.
+            throw new TimeoutException(
+                $"Chrome layout capture timed out after {boundSeconds} seconds with no usable dump.");
         }
         finally
         {

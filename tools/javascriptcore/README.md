@@ -174,8 +174,13 @@ Checks section 80 in the browser suite.
    x64 environment.
 5. Build the `JavaScriptCore` target. Outputs land in `build/bin`:
    `JavaScriptCore.dll` plus the ICU 77 DLLs.
-6. Copy those DLLs into `src/Nct.Browser.Core/JavaScript/native/win-x64/`
-   (gitignored; see that folder's README).
+6. Stage the full payload with `powershell -File
+   tools/javascriptcore/stage-natives.ps1` from the repo root: it takes
+   these DLLs from the build output (asserted against the certified
+   hash) and combines them with the 45-file dependency closure from the
+   pinned Playwright WebKit r2403 bundle (each file asserted against
+   `bundle-r2403-SHA256SUMS`). See `src/Nct.Browser.Core/JavaScript/
+   native/README.md`.
 
 ## Rollback
 

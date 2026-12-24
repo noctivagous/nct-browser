@@ -32,6 +32,35 @@ naming under the same directory. Invoke:
 `powershell -File <runner> -RunId <id>`; target repo is pinned
 inside (`C:\dev\nct-browser`).
 
+## Native payload staging (Part 1a apparatus, 2026-12-24)
+
+A fresh checkout holds no native DLLs (all 52 git-ignored) and
+previously passed only by hand-copying a drop from a donor checkout.
+The repo now owns the step instead:
+
+- `tools/javascriptcore/stage-natives.ps1` assembles the full 52-file
+  payload from two named sources: the 7-file certified delta
+  (`JavaScriptCore.dll` + 6 ICU 77 DLLs) from the local certified
+  build (`C:\dev\jsc-build\build\bin`, asserted against the certified
+  hash `EB2ABB0F...DB52`; recipe in
+  `tools/javascriptcore/README.md`), and the 45-file WebKit
+  dependency closure extracted from the pinned Playwright WebKit
+  r2403 bundle (`webkit-win64.zip` at
+  `https://cdn.playwright.dev/dbazure/download/playwright/builds/webkit/2403/webkit-win64.zip`,
+  each file asserted against the committed manifest
+  `tools/javascriptcore/bundle-r2403-SHA256SUMS`). All 45 manifest
+  hashes were verified byte-identical to the gate-proven staged set;
+  the zip's stock `JavaScriptCore.dll` matches the stock hash recorded
+  in the README, cross-confirming the bundle identity. The script
+  copies NOTHING from a failing class and censuses the destination
+  (exactly the 52 expected files). The remaining payload classes
+  (`nctlexbor.dll`, the ANGLE pair) are committed in-repo.
+- The gate performs the check: `Nct.Browser.Core.csproj` target
+  `AssertNativePayload` fails the build loud with the staging remedy
+  when any payload class is absent (one sentinel per class), instead
+  of the engine sections skipping silently. Managed-only builds pass
+  `/p:NctRequireNatives=false`.
+
 ## Gate-family supersession (verified 2026-12-20)
 
 - `ctrl-gate-runner.ps1` (1427 B, 2026-12-11 18:38) vs
