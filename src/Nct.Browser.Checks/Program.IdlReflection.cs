@@ -227,8 +227,8 @@ else Console.WriteLine("91: skipped (no Lexbor/JSC)");
 // getter/setter inheritance during construction, upgrade
 // identity, nested construction without identity crossing,
 // constructor failure semantics (failed state, no lifecycle),
-// repeated-construction rejection, template inertness, the
-// autonomous-construction ban, and the legacy function
+// repeated-construction rejection, template inertness, direct
+// autonomous construction, and the legacy function
 // constructor path.
 if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
 {
@@ -254,8 +254,8 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
         "138: a repeated construction attempt for the element already under construction is rejected (bridge double-serve), and the outer construction still completes");
     Check(B138("(function(){ window.__in138 = 0; class Inert extends HTMLElement { constructor() { super(); window.__in138++; } } customElements.define('x-inert', Inert); var beforeCount = window.__in138; var tpl = document.getElementById('tpl'); var stamped = document.importNode(tpl.content, true); document.getElementById('host').appendChild(stamped); return (beforeCount === 0 && window.__in138 === 1) ? 'yes' : 'no'; })()"),
         "138: template-inert guarantees intact under the new construction path -- the template-content element is not constructed at define time and constructs exactly once when stamped into the light tree");
-    Check(B138("(function(){ class Auto extends HTMLElement {} customElements.define('x-auto138', Auto); try { var a = new Auto(); return 'no-throw'; } catch (e) { return (e instanceof TypeError) ? 'yes' : 'wrong'; } })()"),
-        "138: autonomous construction outside an upgrade remains the illegal-constructor TypeError");
+    Check(B138("(function(){ class Auto extends HTMLElement { constructor() { super(); this.setAttribute('data-a', '1'); } } customElements.define('x-auto138', Auto); try { var a = new Auto(); return (a instanceof Auto && a instanceof HTMLElement && a.getAttribute('data-a') === '1' && a.localName === 'x-auto138') ? 'yes' : 'no'; } catch (e) { return 'threw'; } })()"),
+        "138: autonomous construction outside an upgrade creates the element directly (new on a defined autonomous constructor succeeds, runs the constructor, and brands the instance)");
     Check(B138("(function(){ window.__leg138 = {}; function Legacy() { window.__leg138.thisOk = (this instanceof Legacy); window.__leg138.greetOk = (typeof this.greet === 'function') ? (this.greet() === 'hi') : false; } Legacy.prototype = Object.create(HTMLElement.prototype); Legacy.prototype.greet = function () { return 'hi'; }; Legacy.prototype.constructor = Legacy; customElements.define('x-legacy138', Legacy); var el = document.createElement('x-legacy138'); var r = window.__leg138; return (r.thisOk && r.greetOk && el instanceof Legacy && el.greet() === 'hi') ? 'yes' : 'no'; })()"),
         "138: a legacy function constructor is invoked with the wrapper as receiver AFTER the prototype relationship is established (instanceof and prototype methods resolve inside the call)");
     Console.WriteLine("Browser constructor-visibility checks passed");

@@ -2570,6 +2570,23 @@ internal sealed partial class DomBindings : IDisposable
     /// createElement paths all land here). Already-customized nodes
     /// and in-flight upgrades are skipped; a throwing constructor
     /// leaves the element uncustomized.</summary>
+    /// <summary>Upgrades an inserted subtree: every element in the
+    /// inserted tree (shadow-including) whose tag is a registered
+    /// custom element constructs now, per the DOM insert steps.
+    /// Without this, elements stamped after their define (router
+    /// outlets, innerHTML panels) stay uncustomized: wrappers miss
+    /// the class identity, instanceof checks fail, and app code
+    /// falls back to new-on-the-constructor. MaybeUpgradeOnWrap
+    /// carries every guard (template inertness, already-customized,
+    /// in-flight, child scopes).</summary>
+    private void UpgradeInsertedSubtree(BrowserDocument.Node node)
+    {
+        if (disposed) return;
+        if (node.Kind == BrowserNodeKind.Element) MaybeUpgradeOnWrap(node);
+        foreach (var descendant in document.DescendantsIncludingShadows(node))
+            if (descendant.Kind == BrowserNodeKind.Element) MaybeUpgradeOnWrap(descendant);
+    }
+
     private void MaybeUpgradeOnWrap(BrowserDocument.Node node)
     {
         if (disposed || node.Kind != BrowserNodeKind.Element || node.Name is null) return;

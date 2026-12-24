@@ -821,7 +821,7 @@ internal sealed partial class DomBindings
             var html = ToManagedString(ctx, value);
             if (html.Length > 0)
             {
-                var inserted = InsertFragment(document, fill, 0, node, html, "innerHTML");
+                var inserted = InsertFragment(target.Bindings, document, fill, 0, node, html, "innerHTML");
                 target.Bindings.NoteFragmentScripts(inserted, fill);
             }
         });
@@ -1013,6 +1013,7 @@ internal sealed partial class DomBindings
                 // bare ids would misattribute colliding page nodes.
                 if (!parentKey.StartsWith("child:", StringComparison.Ordinal))
                     bindings.SetSubtreeDocumentKey(grand, parentKey);
+                bindings.UpgradeInsertedSubtree(grand);
                 at++;
             }
             return;
@@ -1023,6 +1024,7 @@ internal sealed partial class DomBindings
         // parent's document (key "" is the page document).
         if (!parentKey.StartsWith("child:", StringComparison.Ordinal))
             bindings.SetSubtreeDocumentKey(child, parentKey);
+        bindings.UpgradeInsertedSubtree(child);
     }
 
     // F4: an Attr node is never a valid child -- the blind

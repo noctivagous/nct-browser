@@ -287,7 +287,7 @@ internal sealed partial class DomBindings
             }
         // Upgrade pre-existing elements with this tag (parser,
         // innerHTML and createElement output included).
-        var sweepCandidates = document.Descendants(document.DocumentNode)
+        var sweepCandidates = document.DescendantsIncludingShadows(document.DocumentNode)
             .Where(n => n.Kind == BrowserNodeKind.Element && string.Equals(n.Name, key, StringComparison.OrdinalIgnoreCase)).ToArray();
         TraceCe($"define SWEEP name='{key}' candidates={sweepCandidates.Length} [{string.Join(",", sweepCandidates.Select(c => c.Id))}]");
         foreach (var element in sweepCandidates)
@@ -426,10 +426,10 @@ internal sealed partial class DomBindings
     /// wrapper and returns the branded wrapper, so the constructor
     /// body executes with the class prototype already in place.
     /// Recorded deviations of this bridge: autonomous construction
-    /// (new on a custom constructor outside an upgrade) stays the
-    /// illegal-constructor TypeError, and a construction whose
-    /// new.target is not the definition's constructor (for example
-    /// Reflect.construct with a substituted new.target, or one
+    /// (new on a defined autonomous constructor with an empty
+    /// construction stack) creates the element directly, per the
+    /// current HTML constructor steps; a construction whose
+    /// new.target matches no definition (a stale super(), or one
     /// custom element's constructor constructing another) is
     /// rejected rather than served the wrong wrapper -- the old
     /// bridge silently served the pending wrapper in that case.
@@ -472,6 +472,32 @@ internal sealed partial class DomBindings
                 return JSValueMakeUndefined(ctx);
             }
             return wrapper;
+        }
+        // Autonomous construction: the HTML constructor with an empty
+        // construction stack and a NewTarget that names a registered
+        // autonomous custom element creates the element directly,
+        // like document.createElement (routers instantiate route
+        // components with `new`, and the current spec and WPT suite
+        // allow it: `new` on a defined autonomous element succeeds).
+        // A stale super() (no registry match for new.target) still
+        // rejects below, and a re-entrant construction for an
+        // already-served entry is rejected by the served guard
+        // above, so the same element can never construct twice.
+        if (!disposed && args.Length >= 1 && args[0] != IntPtr.Zero)
+        {
+            CustomElementDefinition? autonomous = null;
+            foreach (var candidate in customElementRegistry.Values)
+                if (JSValueIsStrictEqual(ctx, args[0], candidate.Ctor)) { autonomous = candidate; break; }
+            if (autonomous is not null)
+            {
+                var created = document.CreateElement(autonomous.Name);
+                if (created is not null)
+                {
+                    TraceCe($"bridge AUTONOMOUS-CREATE tag='{autonomous.Name}'");
+                    UpgradeElement(created, autonomous);
+                    return WrapElement(created);
+                }
+            }
         }
         TraceCe("bridge REJECT reason=no-pending-construction (autonomous new)");
         pendingHostException = MakeNamedError("TypeError", "Illegal constructor.");

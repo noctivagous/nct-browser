@@ -1134,7 +1134,7 @@ internal sealed partial class DomBindings
                 default:
                     throw new ArgumentException($"insertAdjacentHTML: unsupported position '{position}'.");
             }
-            var inserted = InsertFragment(document, parent, index, contextNode, html, "insertAdjacentHTML");
+            var inserted = InsertFragment(target.Bindings, document, parent, index, contextNode, html, "insertAdjacentHTML");
             target.Bindings.NoteFragmentScripts(inserted, parent);
         });
         }
@@ -1199,7 +1199,7 @@ internal sealed partial class DomBindings
     /// <summary>Parses an HTML fragment in the context node's context,
     /// imports it into the document and inserts the roots at the index.
     /// Shared by insertAdjacentHTML and the innerHTML setter.</summary>
-    private static List<BrowserDocument.Node> InsertFragment(BrowserDocument document, BrowserDocument.Node parent, int index, BrowserDocument.Node contextNode, string html, string logTag)
+    private static List<BrowserDocument.Node> InsertFragment(DomBindings bindings, BrowserDocument document, BrowserDocument.Node parent, int index, BrowserDocument.Node contextNode, string html, string logTag)
     {
         var parsed = new LexborHtmlParser().ParseFragment(html, contextNode.Name ?? "body");
         var diagnostics = new List<string>(parsed.Diagnostics);
@@ -1212,6 +1212,7 @@ internal sealed partial class DomBindings
             if (at >= parent.Children.Count) document.Insert(parent, created);
             else document.Insert(parent, created, at);
             inserted.Add(created);
+            bindings.UpgradeInsertedSubtree(created);
             at++;
         }
         foreach (var diagnostic in diagnostics) BrowserDebugLog.Log("dom", $"{logTag}: {diagnostic}");
