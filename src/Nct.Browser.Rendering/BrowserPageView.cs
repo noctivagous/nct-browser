@@ -4434,6 +4434,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             if (string.Equals(element.Name, "style", StringComparison.OrdinalIgnoreCase))
             {
+                // A style element whose media list does not match
+                // the screen contributes no rules (same shape as a
+                // non-matching link above, minus the load event).
+                if (!LinkMediaApplies(element.GetAttribute("media"), MediaContextNow())) continue;
                 // A script override (G2) replaces the element's
                 // text for this collection pass.
                 var cssText = context.DocumentSheetOverrides.TryGetValue(element.Id, out var overridden) ? overridden : TextOf(element);
@@ -4447,6 +4451,17 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
                      && (element.GetAttribute("rel")?.Contains("stylesheet", StringComparison.OrdinalIgnoreCase) ?? false)
                      && element.GetAttribute("href") is { Length: > 0 } href)
             {
+                // Link media: a sheet whose media list does not
+                // match the screen never applies (a print sheet hid
+                // OSM's sidebar). Skip the fetch, but settle the
+                // link's load so pages gating work on it do not
+                // stall (browsers fire load for non-matching media
+                // links; the sheet is intentionally not downloaded).
+                if (!LinkMediaApplies(element.GetAttribute("media"), MediaContextNow()))
+                {
+                    context.JsEngine?.NotifyLinkSettled(element, href, true);
+                    continue;
+                }
                 if (baseUri is null) { context.StyleDiagnostics.Add($"linked stylesheet not fetched (no base URI): {href}"); continue; }
                 var target = new Uri(baseUri, href);
                 // Surface 4: the link's crossorigin state, snapshotted
@@ -5070,6 +5085,23 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (queries.Length == 0) return true;
         foreach (var query in queries)
         {
+            var condition = CssStylesheetParser.TryParseMediaCondition(query);
+            if (condition is not null && mediaContext.Matches(condition)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Whether a link/style media attribute applies to the
+    /// screen: absent or blank means all; otherwise any matching
+    /// comma-separated query applies (an unparseable query never
+    /// matches, as `not all`).</summary>
+    private static bool LinkMediaApplies(string? media, CssMediaContext mediaContext)
+    {
+        if (string.IsNullOrWhiteSpace(media)) return true;
+        foreach (var part in media.Split(','))
+        {
+            var query = part.Trim();
+            if (query.Length == 0) continue;
             var condition = CssStylesheetParser.TryParseMediaCondition(query);
             if (condition is not null && mediaContext.Matches(condition)) return true;
         }

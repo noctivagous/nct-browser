@@ -1286,6 +1286,7 @@ internal sealed partial class DomBindings
         ("screenY", getScreenY, null, 2),
         ("button", getButton, null, 2),
         ("buttons", getButtons, null, 2),
+        ("which", getWhich, null, 2),
         ("ctrlKey", getCtrlKey, null, 2),
         ("shiftKey", getShiftKey, null, 2),
         ("altKey", getAltKey, null, 2),
@@ -1313,6 +1314,9 @@ internal sealed partial class DomBindings
         .. UIEventValues(),
         ("key", getKey, null, 2),
         ("code", getCode, null, 2),
+        ("keyCode", getKeyCode, null, 2),
+        ("which", getWhich, null, 2),
+        ("charCode", getCharCode, null, 2),
         ("location", getLocation, null, 2),
         ("repeat", getRepeat, null, 2),
         ("isComposing", getIsComposing, null, 2),
@@ -1444,6 +1448,12 @@ internal sealed partial class DomBindings
     private static IntPtr GetButton(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Button ?? 0); }
 
     private static IntPtr GetButtons(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Buttons ?? 0); }
+
+    private static IntPtr GetWhich(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.Which ?? 0); }
+
+    private static IntPtr GetKeyCode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.KeyCode ?? 0); }
+
+    private static IntPtr GetCharCode(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.CharCode ?? 0); }
 
     private static IntPtr GetCtrlKey(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeBoolean(ctx, EventStateOf(obj)?.CtrlKey ?? false); }
 

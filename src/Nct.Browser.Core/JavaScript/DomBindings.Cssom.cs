@@ -2992,9 +2992,9 @@ internal sealed partial class DomBindings
                 ? (JSValueToBoolean(ctx, args[2]) ? "CustomEvent" : "Event")
                 : ToManagedString(ctx, args[2]);
         var state = new EventState { Type = args.Length >= 1 ? ToManagedString(ctx, args[0]) : "", Bindings = this, IsCustom = kind == "CustomEvent", Kind = kind };
-        if (args.Length >= 2 && JSValueIsObject(ctx, args[1]))
+        var init = args.Length >= 2 && JSValueIsObject(ctx, args[1]) ? args[1] : IntPtr.Zero;
+        if (init != IntPtr.Zero)
         {
-            var init = args[1];
             state.Bubbles = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "bubbles"));
             state.Cancelable = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "cancelable"));
             state.Composed = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "composed"));
@@ -3016,6 +3016,10 @@ internal sealed partial class DomBindings
                 state.ScreenY = InitNumber(ctx, init, "screenY", 0);
                 state.Button = (int)InitNumber(ctx, init, "button", 0);
                 state.Buttons = (int)InitNumber(ctx, init, "buttons", 0);
+                // which: an explicit init value wins here; the
+                // legacy default mapping runs below so constructor
+                // calls without any init dict derive it too.
+                if (InitPresent(ctx, init, "which")) state.Which = (int)InitNumber(ctx, init, "which", 0);
                 ReadModifiers(ctx, init, state);
                 state.RelatedTargetValue = InitObjectValue(ctx, init, "relatedTarget");
             }
@@ -3036,6 +3040,12 @@ internal sealed partial class DomBindings
             {
                 state.Key = InitString(ctx, init, "key", "");
                 state.Code = InitString(ctx, init, "code", "");
+                state.KeyCode = (int)InitNumber(ctx, init, "keyCode", 0);
+                // which defaults to keyCode below when the init
+                // dict omits it (Chrome reports 37 for
+                // {keyCode: 37}); charCode defaults to 0.
+                if (InitPresent(ctx, init, "which")) state.Which = (int)InitNumber(ctx, init, "which", 0);
+                state.CharCode = (int)InitNumber(ctx, init, "charCode", 0);
                 state.Location = (int)InitNumber(ctx, init, "location", 0);
                 state.Repeat = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "repeat"));
                 state.IsComposing = JSValueToBoolean(ctx, GetNamedProp(ctx, init, "isComposing"));
@@ -3117,6 +3127,15 @@ internal sealed partial class DomBindings
         }
         if (kind == "MessageEvent" && state.MessagePortsValue == IntPtr.Zero)
             state.MessagePortsValue = MakeArray([]);
+        // Legacy press identity defaults: when the init dict omits
+        // which, MouseEvent derives button+1 on press-type events
+        // (1 while held on move-type events, else 0) and
+        // KeyboardEvent derives keyCode, matching Chrome with or
+        // without an init dict at all.
+        if ((kind is "MouseEvent" or "PointerEvent" or "WheelEvent") && !InitPresent(ctx, init, "which"))
+            state.Which = DefaultMouseWhich(state.Type, state.Button, state.Buttons);
+        if (kind == "KeyboardEvent" && !InitPresent(ctx, init, "which"))
+            state.Which = state.KeyCode;
         // G6: a constructed CustomEvent with no init detail (or no
         // init dict at all) reads null, like the legacy default.
         if (kind == "CustomEvent" && state.Detail == IntPtr.Zero)
@@ -3150,6 +3169,27 @@ internal sealed partial class DomBindings
         "MediaQueryListEvent" => mediaQueryListEventClass,
         "StorageEvent" => storageEventClass,
         _ => eventClass,
+    };
+
+    /// <summary>Whether an init-dict member is present (not missing,
+    /// undefined, or null): distinguishes an explicit zero from an
+    /// absent member for init-wins-otherwise-derive members.</summary>
+    private static bool InitPresent(IntPtr ctx, IntPtr init, string name)
+    {
+        if (init == IntPtr.Zero) return false;
+        var value = GetNamedProp(ctx, init, name);
+        return value != IntPtr.Zero && !JSValueIsUndefined(ctx, value) && !JSValueIsNull(ctx, value);
+    }
+
+    /// <summary>The legacy MouseEvent.which mapping Chrome applies
+    /// when the init dict omits which: button+1 on press-type
+    /// events, 1 while any button is held on move-type events,
+    /// otherwise 0.</summary>
+    private static int DefaultMouseWhich(string type, int button, int buttons) => type switch
+    {
+        "mousedown" or "mouseup" or "click" or "dblclick" or "contextmenu" => button is >= 0 and <= 2 ? button + 1 : 0,
+        "mousemove" or "mouseover" or "mouseout" or "mouseenter" or "mouseleave" => buttons != 0 ? 1 : 0,
+        _ => 0,
     };
 
     private static double InitNumber(IntPtr ctx, IntPtr init, string name, double fallback)

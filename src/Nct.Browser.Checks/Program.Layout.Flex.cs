@@ -292,6 +292,20 @@ sealed class Flow251Fetcher : PageFetcher
         Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
 }
 
+sealed class RowStretch251bFetcher : PageFetcher
+{
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body{height:100%}body{margin:0;display:flex;flex-direction:column}header{height:58px}#content{flex-grow:1;display:flex;flex-direction:row}#map{flex-grow:1}
+</style></head><body>
+<header></header><div id="content"><div id="map"></div></div>
+</body></html>
+""";
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)));
+}
+
 internal partial class Program
 {
 
@@ -809,6 +823,29 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("flex-flow checks passed");
 }
 else Console.WriteLine("251: skipped (no Lexbor/JSC)");
+    }
+
+    // ---- 251b. Single-line row with a definite cross size from
+    // outside the height property (Tranche O — the OSM map pane).
+    // A row stretched by its own flex parent has a resolved content
+    // height the height-property read cannot see; the line's cross
+    // size floors at it (the row mirror of the column contentWidth
+    // rule), so stretched items fill the row instead of measuring
+    // 0 against an empty line.
+    internal static async Task Section251b()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var row251bFetcher = new RowStretch251bFetcher();
+    using var row251bView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), row251bFetcher), row251bFetcher, networkGrant);
+    await row251bView.NavigateAsync(new Uri("http://rowstretch251b.test/"));
+    row251bView.Relayout(1280, 800);
+    double RS(string id, string dim) => double.Parse((string)row251bView.Evaluate($"String(document.getElementById('{id}').getBoundingClientRect().{dim})"), CultureInfo.InvariantCulture);
+    Check(Math.Abs(RS("map", "height") - 742) < 0.6 && Math.Abs(RS("map", "width") - 1280) < 0.6,
+        $"251b: the flex-grown row's item stretches into the row's resolved cross size (map {RS("map", "width")}x{RS("map", "height")}, want 1280x742)");
+    Console.WriteLine("row-stretch checks passed");
+}
+else Console.WriteLine("251b: skipped (no Lexbor/JSC)");
 
 // ---------------------------------------------------------------------
     }

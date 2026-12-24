@@ -4730,6 +4730,52 @@ internal sealed partial class DomBindings
         return MakeString(ctx, builder.ToString());
     }
 
+    /// <summary>outerHTML getter: serializes the element itself
+    /// (open tag, attributes, children, close tag) through the same
+    /// serializer as innerHTML. jQuery's .prop("outerHTML") reads
+    /// this (OSM builds its attribution prefix from it); a missing
+    /// getter reads undefined and poisons the string it joins.</summary>
+    private static IntPtr GetOuterHTML(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return MakeString(ctx, "");
+        var builder = new StringBuilder();
+        SerializeNode(target.Bindings.DocOf(target), builder, target.Node);
+        return MakeString(ctx, builder.ToString());
+    }
+
+    /// <summary>outerHTML setter: parses the fragment in the node's
+    /// own context, inserts the new siblings ahead of it and removes
+    /// it, like innerHTML's replace path. No parent is a no-op; a
+    /// Document parent is the HierarchyRequestError the platform
+    /// raises. Inserted roots upgrade and settle scripts through the
+    /// same paths as innerHTML inserts.</summary>
+    private static bool SetOuterHTML(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
+    {
+        exception = IntPtr.Zero;
+        var target = TargetOf(obj);
+        if (target is null) return false;
+        var bindings = target.Bindings;
+        var document = bindings.DocOf(target);
+        var node = target.Node;
+        var parent = node.Parent;
+        if (parent is null) return true;
+        if (parent.Kind == BrowserNodeKind.Document)
+        {
+            exception = bindings.MakeNamedError("HierarchyRequestError", "Failed to set outerHTML: the parent is a document.");
+            return true;
+        }
+        return Guard(ctx, ref exception, () =>
+        {
+            var html = ToManagedString(ctx, value);
+            var inserted = InsertFragment(bindings, document, parent, IndexOfChild(parent, node), node, html, "outerHTML");
+            document.Remove(parent, node);
+            bindings.NoteFragmentScripts(inserted, parent);
+            foreach (var root in inserted) bindings.UpgradeInsertedSubtree(root);
+        });
+    }
+
     // ---- Element traversal + className (A3.3, new) -------------------------
 
     // The ParentNode/Element traversal accessors the descriptor

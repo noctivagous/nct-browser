@@ -690,6 +690,50 @@ body{margin:0;background:#101010}
     }
 }
 
+sealed class PrintMediaFetcher : PageFetcher
+{
+    public readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Counts = new(StringComparer.Ordinal);
+
+    private const string Html = """
+<!DOCTYPE html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="/screen.css">
+<link rel="stylesheet" media="print" href="/print.css">
+<style>#inline{color:rgb(1, 2, 3)}</style>
+<style media="print">#inline{color:rgb(9, 9, 9)}</style>
+<style media="screen">#screenonly{color:rgb(4, 5, 6)}</style>
+</head><body>
+<div id="t">x</div><div id="inline">y</div><div id="screenonly">z</div>
+</body></html>
+""";
+
+    private FetchedPage Serve(Uri uri)
+    {
+        Counts.AddOrUpdate(uri.AbsolutePath, 1, (_, n) => n + 1);
+        return uri.AbsolutePath switch
+        {
+            "/" => new FetchedPage(uri, 200, "text/html", "utf-8", Encoding.UTF8.GetBytes(Html)),
+            "/screen.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#t{color:rgb(7, 8, 9)}")),
+            "/print.css" => new FetchedPage(uri, 200, "text/css", "utf-8", Encoding.UTF8.GetBytes("#t{color:rgb(9, 9, 9)}")),
+            _ => new FetchedPage(uri, 404, "text/plain", "utf-8", Encoding.UTF8.GetBytes("")),
+        };
+    }
+
+    public override Task<FetchedPage> FetchAsync(Uri uri, CancellationToken cancellationToken = default) =>
+        Task.FromResult(Serve(uri));
+
+    public override Task<FetchedPage> FetchCheckedAsync(Uri uri, Action<Uri> check, CancellationToken cancellationToken = default, Uri? cookieInitiator = null, CookieJar.RequestKind cookieKind = CookieJar.RequestKind.Subresource)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+
+    public override Task<FetchedPage> FetchForScriptAsync(Uri uri, Func<Uri, bool> isCrossOrigin, string? originHeader, Action<Uri> check, CancellationToken cancellationToken = default)
+    {
+        check(uri);
+        return Task.FromResult(Serve(uri));
+    }
+}
+
 sealed class Sheet248Fetcher : PageFetcher
 {
     public readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Counts = new(StringComparer.Ordinal);
@@ -2049,6 +2093,37 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
     Console.WriteLine("stylesheet fetch-once checks passed");
 }
 else Console.WriteLine("248: skipped (no Lexbor/JSC)");
+    }
+
+    // ---- 248b. Link/style media filtering (Tranche O — the OSM
+    // sidebar diagnosis). A stylesheet whose media list does not
+    // match the screen never applies: the print sheet's
+    // `#sidebar{display:none}` hid OSM's sidebar on screen. The
+    // non-matching link is not fetched (its load settles so pages
+    // gating work on it do not stall); media="screen" still
+    // applies.
+    internal static async Task Section248b()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var pmFetcher = new PrintMediaFetcher();
+    using var pmView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), pmFetcher), pmFetcher, networkGrant);
+    await pmView.NavigateAsync(new Uri("http://printmedia.test/"));
+    await pmView.RunScriptsAsync();
+    pmView.Relayout(1280, 800);
+    string PM(string id) => (string)pmView.Evaluate($"String(getComputedStyle(document.getElementById('{id}')).color)") ?? "";
+    int PMCount(string path) => pmFetcher.Counts.TryGetValue(path, out var n) ? n : 0;
+    Check(PM("t") == "rgb(7, 8, 9)",
+        $"248b: a media=print link sheet does not apply on screen (t {PM("t")}, want rgb(7, 8, 9) from the screen sheet)");
+    Check(PM("inline") == "rgb(1, 2, 3)",
+        $"248b: a media=print style element does not apply on screen (inline {PM("inline")}, want rgb(1, 2, 3))");
+    Check(PM("screenonly") == "rgb(4, 5, 6)",
+        $"248b: a media=screen style element still applies (screenonly {PM("screenonly")}, want rgb(4, 5, 6))");
+    Check(PMCount("/print.css") == 0 && PMCount("/screen.css") == 1,
+        $"248b: the non-matching link is never fetched (print {PMCount("/print.css")}, screen {PMCount("/screen.css")}, want 0/1)");
+    Console.WriteLine("print-media filtering checks passed");
+}
+else Console.WriteLine("248b: skipped (no Lexbor/JSC)");
 
 // ---------------------------------------------------------------------
     }

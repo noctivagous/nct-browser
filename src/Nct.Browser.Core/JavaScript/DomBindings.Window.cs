@@ -1823,6 +1823,7 @@ internal sealed partial class DomBindings
             ("nextElementSibling", GetNextElementSibling, null),
             ("attributes", getAttributes, null),
             ("innerHTML", GetInnerHTML, SetInnerHTML),
+            ("outerHTML", GetOuterHTML, SetOuterHTML),
             ("className", GetClassName, SetClassName));
         // (4) Element attributes, ParentNode mutation. S3: the
         // brand is Element (unified with groups 3 and 10 and

@@ -968,6 +968,9 @@ internal sealed partial class DomBindings : IDisposable
     private static readonly GetPropertyCallback getScreenY = GetScreenY;
     private static readonly GetPropertyCallback getButton = GetButton;
     private static readonly GetPropertyCallback getButtons = GetButtons;
+    private static readonly GetPropertyCallback getWhich = GetWhich;
+    private static readonly GetPropertyCallback getKeyCode = GetKeyCode;
+    private static readonly GetPropertyCallback getCharCode = GetCharCode;
     private static readonly GetPropertyCallback getCtrlKey = GetCtrlKey;
     private static readonly GetPropertyCallback getShiftKey = GetShiftKey;
     private static readonly GetPropertyCallback getAltKey = GetAltKey;
@@ -4213,6 +4216,14 @@ internal sealed partial class DomBindings : IDisposable
         public double DetailNumber;
         public double ClientX, ClientY, ScreenX, ScreenY;
         public int Button, Buttons;
+        // Legacy press identity: MouseEvent.which (button+1 on
+        // press-type events, 1 while held on move-type events) and
+        // KeyboardEvent keyCode/which/charCode. Constructors read
+        // them from the init dict (init wins); real input paths set
+        // them from the press. Leaflet gates dragging on which and
+        // keyboard pan on keyCode, so synthetic events that omit
+        // them read 0 where Chrome reads the press.
+        public int Which, KeyCode, CharCode;
         public bool CtrlKey, ShiftKey, AltKey, MetaKey;
         public readonly HashSet<string> Modifiers = [];
         public IntPtr RelatedTargetValue;
