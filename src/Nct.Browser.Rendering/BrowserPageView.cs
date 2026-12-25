@@ -1879,7 +1879,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         context.SvgRoots.Clear();
         var document = context.Document;
         if (document is null) return;
-        foreach (var element in document.Descendants(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
+        // Shadow trees too (archive.org's icons are inline SVG in
+        // shadow roots): Descendants never reaches them, and an
+        // uncollected root never paints.
+        foreach (var element in document.DescendantsIncludingShadows(document.DocumentNode).Where(n => n.Kind == BrowserNodeKind.Element))
             if (string.Equals(element.Name, "svg", StringComparison.OrdinalIgnoreCase))
                 context.SvgRoots[element.Id] = element;
         if (context.SvgRoots.Count > 0) BrowserDebugLog.Log("paint", $"collected {context.SvgRoots.Count} inline svg root(s)");
@@ -8995,7 +8998,12 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         // Document author sheets never enter a shadow cascade, and
         // shadow sheets never enter the document cascade.
         var boxStyles = new Dictionary<string, ComputedStyle>(elementStyles, StringComparer.Ordinal);
-        foreach (var shadowRoot in document.ShadowRoots)
+        // Parents-first: a nested overlay reads the enclosing
+        // scope's stashed match lists, so an outer scope must be
+        // computed before any scope nested in it (a child read
+        // against a stale or missing stash degrades to the
+        // seed-overwrite instead of the true outer cascade).
+        foreach (var shadowRoot in document.ShadowRoots.OrderBy(r => Cascade.ScopeDepth(document, r)))
         {
             var host = document.HostOf(shadowRoot);
             if (host is null || !styles.TryGetValue(host.Id, out var hostStyle))

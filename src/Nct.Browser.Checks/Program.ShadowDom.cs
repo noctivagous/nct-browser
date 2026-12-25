@@ -276,13 +276,109 @@ if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
         return shView.Layout!.Fragments.First(f => f.SourceNodeId == id).Color;
     }
     Check(string.Equals(ShColor("host-hi", "hh"), "#ff0000", StringComparison.OrdinalIgnoreCase), "295: a document #id rule beats :host on specificity (host-hi reads " + ShColor("host-hi", "hh") + ")");
-    Check(string.Equals(ShColor("tie-hi", "tiehost"), "#00ff00", StringComparison.OrdinalIgnoreCase), "295: shadow :host wins an exact-specificity tie with a document rule (tie-hi reads " + ShColor("tie-hi", "tiehost") + ")");
+    Check(string.Equals(ShColor("tie-hi", "tiehost"), "#ff0000", StringComparison.OrdinalIgnoreCase), "295: a document rule wins an exact-specificity tie with shadow :host (tie-hi reads " + ShColor("tie-hi", "tiehost") + ")");
     Check(string.Equals(ShColor("spec-hi", "spechost"), "#0000ff", StringComparison.OrdinalIgnoreCase), "295: :host(.special) styles the matching host (spec-hi reads " + ShColor("spec-hi", "spechost") + ")");
     Check(string.Equals(ShColor("plain-hi", "plainhost"), "#ff0000", StringComparison.OrdinalIgnoreCase), "295: :host(.special) does not leak onto a host without the class (plain-hi reads " + ShColor("plain-hi", "plainhost") + ")");
     Check(string.Equals(ShColor("ctx-hi", "chc"), "#ff00ff", StringComparison.OrdinalIgnoreCase), "295: :host-context(.ctx) styles through an outer ancestor (ctx-hi reads " + ShColor("ctx-hi", "chc") + ")");
     Console.WriteLine("Browser shadow-dom sweep checks passed");
 }
 else Console.WriteLine("295: skipped (no Lexbor/JSC)");
+    }
+
+    internal static async Task Section381()
+    {
+// ---- 381. Shadow :host overlay reads the enclosing scope, per document.
+// archive.org's header painted wrong two ways. First, the only stashed
+// document match was a single shared slot, so a late pass on another
+// document poisoned it, the overlay silently stayed off, and the topnav
+// host lost its :host background and customs (white band). Second, the
+// overlay re-offered nothing for a nested host and ranked shadow :host
+// above outer rules, so the subnav :host grid beat the enclosing scope's
+// .hidden and six hidden panels painted over the hero. The overlay now
+// re-offers the enclosing scope's stashed match (document snapshot for
+// a light-DOM host, containing shadow scope for a nested one) with its
+// native order, so at equal specificity the outer tree wins the tie.
+if (LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    var nxPage = "<html><head><style>body { margin: 0; }</style></head><body>"
+        + "<div id=\"top\"></div>"
+        + "</body></html>";
+    var nxFetch = new StorageFetcher();
+    using var nxView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), nxFetch), nxFetch, networkGrant);
+    await nxView.LoadBytesAsync(Encoding.UTF8.GetBytes(nxPage));
+    nxView.Evaluate("""
+        (function () {
+          var top = document.getElementById('top');
+          var troot = top.attachShadow({ mode: 'open' });
+          troot.innerHTML = '<style>.hidden { display: none; } #midid { color: #ff0000; }</style>'
+            + '<div id="mid" class="hidden"></div>'
+            + '<div id="midid"></div>'
+            + '<div id="midplain"></div>';
+          function hostWith(id) {
+            for (var i = 0; i < troot.children.length; i++)
+              if (troot.children[i].id === id) return troot.children[i];
+            return null;
+          }
+          function attachGrid(h, text) {
+            var r = h.attachShadow({ mode: 'open' });
+            r.innerHTML = '<style>:host { display: grid; color: #00ff00; }</style><span>' + text + '</span>';
+            return r;
+          }
+          window.__midr = attachGrid(hostWith('mid'), 'hidden-leaf');
+          window.__plainr = attachGrid(hostWith('midplain'), 'plain-leaf');
+          var rid = hostWith('midid').attachShadow({ mode: 'open' });
+          rid.innerHTML = '<style>:host { display: grid; color: #00ff00; }</style><span>spec-leaf</span>';
+          window.__specr = rid;
+        })();
+        """);
+    nxView.Relayout(800, 600);
+    Check(((double?)nxView.Evaluate("window.__midr.querySelector('span').getBoundingClientRect().width") ?? -1) == 0,
+        "381: the enclosing scope's .hidden beats a nested :host grid at equal specificity (hidden leaf has no box)");
+    Check((double?)nxView.Evaluate("window.__plainr.querySelector('span').getBoundingClientRect().width") > 0,
+        "381: :host grid still applies with no competing outer rule (plain leaf renders)");
+    var nxDoc = nxView.Document!;
+    var topHost = nxDoc.Descendants(nxDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "top");
+    var topRoot = nxDoc.ShadowRootOf(topHost)!;
+    var specHost = nxDoc.Descendants(topRoot).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "midid");
+    var specRoot = nxDoc.ShadowRootOf(specHost)!;
+    string? NxColor(string text, BrowserDocument.Node root)
+    {
+        var tid = nxDoc.Descendants(root).First(n => n.Kind == BrowserNodeKind.Text && n.Text == text).Id;
+        return nxView.Layout!.Fragments.First(f => f.SourceNodeId == tid).Color;
+    }
+    Check(string.Equals(NxColor("spec-leaf", specRoot), "#ff0000", StringComparison.OrdinalIgnoreCase),
+        "381: a higher-specificity outer rule beats nested :host (spec leaf reads red)");
+    // Two-document isolation: a plain page's pass must not steal
+    // the first page's document snapshot (pre-fix the shared slot
+    // read the other document, the overlay stayed off, :host lost).
+    var isoPage = "<html><head><style>body { margin: 0; }</style></head><body><div id=\"h1\"></div></body></html>";
+    var isoFetch = new StorageFetcher();
+    using var isoView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), isoFetch), isoFetch, networkGrant);
+    await isoView.LoadBytesAsync(Encoding.UTF8.GetBytes(isoPage));
+    isoView.Evaluate("""
+        (function () {
+          var h = document.getElementById('h1');
+          var r = h.attachShadow({ mode: 'open' });
+          r.innerHTML = '<style>:host { color: #00ff00; }</style><span>iso-hi</span>';
+        })();
+        """);
+    isoView.Relayout(400, 300);
+    var isoDoc = isoView.Document!;
+    var isoRoot = isoDoc.ShadowRootOf(isoDoc.Descendants(isoDoc.DocumentNode).First(n => n.Kind == BrowserNodeKind.Element && n.GetAttribute("id") == "h1"))!;
+    string? IsoColor()
+    {
+        var tid = isoDoc.Descendants(isoRoot).First(n => n.Kind == BrowserNodeKind.Text && n.Text == "iso-hi").Id;
+        return isoView.Layout!.Fragments.First(f => f.SourceNodeId == tid).Color;
+    }
+    Check(string.Equals(IsoColor(), "#00ff00", StringComparison.OrdinalIgnoreCase), "381: :host color applies before any second document (iso reads green)");
+    using var otherView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), new StorageFetcher()), new StorageFetcher(), networkGrant);
+    await otherView.LoadBytesAsync(Encoding.UTF8.GetBytes("<html><head><style>body { margin: 0; }</style></head><body><p>other</p></body></html>"));
+    otherView.Relayout(400, 300);
+    isoView.Relayout(400, 300);
+    Check(string.Equals(IsoColor(), "#00ff00", StringComparison.OrdinalIgnoreCase), "381: :host color survives another document's pass (iso still reads green)");
+    Console.WriteLine("Browser shadow overlay scope checks passed");
+}
+else Console.WriteLine("381: skipped (no Lexbor/JSC)");
     }
 
     internal static async Task Section295b()
