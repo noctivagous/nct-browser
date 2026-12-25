@@ -8128,7 +8128,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// (finished-but-filling records keep HasRunning true); the
     /// turn itself reports exact idleness by returning 0 with a
     /// stable overlay, and the shell stops the cadence then.</summary>
-    internal bool HasPendingFrameWork
+    public bool HasPendingFrameWork
     {
         get
         {
@@ -8151,7 +8151,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// Returns 0 when nothing changed; the shell stops the
     /// cadence on a quiet turn. Completion dispatches are posted,
     /// never run inline, so a turn cannot reenter script.</summary>
-    internal int PumpAnimationFrame()
+    public int PumpAnimationFrame()
     {
         if (!LiveFramePumpEnabled) return 0;
         var context = current;
