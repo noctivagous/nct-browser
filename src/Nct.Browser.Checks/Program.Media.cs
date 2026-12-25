@@ -234,4 +234,163 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("287: skipped (no Lexbor/JSC)");
     }
+
+    // ---- 312. Media adapter selection (Tranche 1, slice 1)
+    internal static async Task Section312()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    // Adapter selection behind the IMediaPipelineBackend seam: the
+    // null backend stays default; NCT_MEDIA_BACKEND=gstreamer opts
+    // in when the runtime loads, and falls back otherwise. No
+    // capability flips in this slice (proven set is empty).
+    var saved312 = Environment.GetEnvironmentVariable("NCT_MEDIA_BACKEND");
+    try
+    {
+        Environment.SetEnvironmentVariable("NCT_MEDIA_BACKEND", null);
+        Check(MediaBackendFactory.Create() is NullMediaBackend,
+            "312: the default media backend is the null backend");
+        Environment.SetEnvironmentVariable("NCT_MEDIA_BACKEND", "gstreamer");
+        var sel312 = MediaBackendFactory.Create();
+        var avail312 = GStreamerMediaBackend.IsAvailable;
+        Check((avail312 && sel312.Name == "gstreamer") || (!avail312 && sel312 is NullMediaBackend),
+            "312: opt-in selects GStreamer when loadable, else falls back to null");
+        var ver312 = GStreamerMediaBackend.Version.Split('.');
+        Check(!avail312 || (ver312.Length >= 2 && ver312.All(p => p.All(char.IsAsciiDigit))),
+            "312: a loaded GStreamer reports a numeric version (saw: " + GStreamerMediaBackend.Version + ")");
+        Check(sel312.OpenPipeline("video/mp4").Tracks.Count == 0,
+            "312: sessions open with no tracks until slice 2 proves a format");
+        Environment.SetEnvironmentVariable("NCT_MEDIA_BACKEND", null);
+        using var eng312 = new JavaScriptCoreEngine();
+        var doc312 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:sel"), null).Document;
+        eng312.BindDocument(doc312);
+        Check((string?)eng312.Evaluate("document.createElement('video').canPlayType('video/mp4')") == "",
+            "312: the DOM default still answers \"\" with no backend requested");
+        // Slice 2: MP4/H.264 shipping-path proof. Slice 3: same for
+        // WebM (VP9+Opus, incl. single-stream files). The backend
+        // reports "maybe"/true exactly for the proven container+codecs.
+        // Fixtures: bear.mp4 (avc1+mp4a), bear-vp9.webm (vp9-only),
+        // opus-test.webm (opus-only), dual-vp9-opus.webm (vp9+opus).
+        var gst312 = new GStreamerMediaBackend();
+        var expMaybe312 = GStreamerMediaBackend.IsAvailable ? "maybe" : "";
+        Check(gst312.CanPlayType("video/mp4") == expMaybe312,
+            "312: MP4 container answers track the live stack (saw: \"" + gst312.CanPlayType("video/mp4") + "\")");
+        Check(gst312.CanPlayType("video/mp4; codecs=\"avc1.64001F\"") == expMaybe312
+            && gst312.CanPlayType("video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"") == expMaybe312,
+            "312: the proven H.264/AAC combos answer \"maybe\" where the stack exists");
+        Check(gst312.CanPlayType("video/mp4; codecs=\"hev1.1.6.L93.B0\"") == ""
+            && gst312.CanPlayType("video/webm; codecs=\"vp8\"") == ""
+            && gst312.CanPlayType("video/webm; codecs=\"vp9, vorbis\"") == "",
+            "312: unproven HEVC, VP8 and Vorbis stay negative");
+        Check(gst312.CanPlayType("video/webm") == expMaybe312
+            && gst312.CanPlayType("video/webm; codecs=\"vp9\"") == expMaybe312
+            && gst312.CanPlayType("video/webm; codecs=\"vp9, opus\"") == expMaybe312,
+            "312: the proven VP9/Opus combos answer \"maybe\" where the stack exists");
+        Check(gst312.IsTypeSupported("video/webm; codecs=\"vp9, opus\"") == GStreamerMediaBackend.IsAvailable
+            && !gst312.IsTypeSupported("video/webm; codecs=\"vp8\"")
+            && !gst312.IsTypeSupported("video/webm; codecs=\"vp9, vorbis\""),
+            "312: isTypeSupported flips only for the proven WebM combo");
+        Check(gst312.IsTypeSupported("video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"") == GStreamerMediaBackend.IsAvailable
+            && !gst312.IsTypeSupported("video/mp4; codecs=\"hev1.1.6.L93.B0\"")
+            && !gst312.IsTypeSupported("") && !gst312.IsTypeSupported("not-a-mime"),
+            "312: isTypeSupported flips only for the proven combo");
+        var fx312 = FindFixture312("bear.mp4");
+        Check(fx312 is not null, "312: the MP4 decode fixture resolves in-tree");
+        if (GStreamerMediaBackend.IsAvailable && fx312 is not null)
+        {
+            var proof312 = gst312.ProbeContainer(File.ReadAllBytes(fx312));
+            Check(proof312 is not null && proof312.VideoFound && proof312.Width > 0 && proof312.Height > 0 && proof312.VideoFrames > 0,
+                "312: the stack demuxes+decodes fixture H.264 (saw: " + (proof312 is null ? "null" : $"{proof312.Width}x{proof312.Height}x{proof312.VideoFrames}") + ")");
+            Check(proof312 is not null && proof312.AudioFound && proof312.AudioRate > 0 && proof312.AudioSamples > 0 && proof312.DurationSeconds > 0,
+                "312: fixture AAC decodes with a positive duration (saw: " + (proof312 is null ? "null" : $"{proof312.AudioRate}Hzx{proof312.AudioSamples}/{proof312.DurationSeconds:F2}s") + ")");
+        }
+        else Check(true, "312: decode proof needs the runtime (absent here)");
+        var fxV312 = FindFixture312("bear-vp9.webm");
+        var fxA312 = FindFixture312("opus-test.webm");
+        var fxD312 = FindFixture312("dual-vp9-opus.webm");
+        Check(fxV312 is not null && fxA312 is not null && fxD312 is not null,
+            "312: the WebM decode fixtures resolve in-tree");
+        if (GStreamerMediaBackend.IsAvailable && fxV312 is not null && fxA312 is not null && fxD312 is not null)
+        {
+            var proofV312 = gst312.ProbeContainer(File.ReadAllBytes(fxV312));
+            Check(proofV312 is not null && proofV312.VideoFound && proofV312.Width == 320 && proofV312.Height == 240 && proofV312.VideoFrames == 82 && !proofV312.AudioFound,
+                "312: fixture VP9-only decodes 82 frames with no audio branch (saw: " + (proofV312 is null ? "null" : $"{proofV312.Width}x{proofV312.Height}x{proofV312.VideoFrames}/a={proofV312.AudioFound}") + ")");
+            var proofA312 = gst312.ProbeContainer(File.ReadAllBytes(fxA312));
+            Check(proofA312 is not null && proofA312.AudioFound && proofA312.AudioRate == 48000 && proofA312.AudioSamples > 0 && proofA312.DurationSeconds > 0 && !proofA312.VideoFound,
+                "312: fixture Opus-only decodes with no video branch (saw: " + (proofA312 is null ? "null" : $"{proofA312.AudioRate}Hzx{proofA312.AudioSamples}/{proofA312.DurationSeconds:F2}s") + ")");
+            var proofD312 = gst312.ProbeContainer(File.ReadAllBytes(fxD312));
+            Check(proofD312 is not null && proofD312.VideoFound && proofD312.VideoFrames > 0 && proofD312.AudioFound && proofD312.AudioSamples > 0 && proofD312.DurationSeconds > 0,
+                "312: fixture VP9+Opus decodes both branches with a positive duration (saw: " + (proofD312 is null ? "null" : $"{proofD312.VideoFrames}v/{proofD312.AudioSamples}a/{proofD312.DurationSeconds:F2}s") + ")");
+        }
+        else Check(true, "312: WebM decode proof needs the runtime (absent here)");
+        Environment.SetEnvironmentVariable("NCT_MEDIA_BACKEND", "gstreamer");
+        using var engGst312 = new JavaScriptCoreEngine();
+        var docGst312 = new BrowserDocumentSlot().Load(new FakeParser(), Encoding.UTF8.GetBytes("text:gst"), null).Document;
+        engGst312.BindDocument(docGst312, mediaBackend: gst312);
+        Check((string?)engGst312.Evaluate("document.createElement('video').canPlayType('video/mp4')") == expMaybe312
+            && (bool?)engGst312.Evaluate("MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"')") == GStreamerMediaBackend.IsAvailable
+            && (bool?)engGst312.Evaluate("MediaSource.isTypeSupported('video/webm; codecs=\"vp9, opus\"')") == GStreamerMediaBackend.IsAvailable,
+            "312: the DOM derivation carries the backend flip");
+        // Slice 3b: element-level time answers from real parse data.
+        // The view binds through the factory, so NCT_MEDIA_BACKEND
+        // (gstreamer here) selects the proving backend; the null
+        // backend keeps every time answer empty as §287 pins.
+        if (GStreamerMediaBackend.IsAvailable && fx312 is not null && fxD312 is not null)
+        {
+            var fetch312 = new MediaFetcher();
+            using var domView312 = new BrowserPageView(new BrowserSession(new FakeParser(), fetch312), fetch312, pageCapabilities: networkGrant);
+            await domView312.LoadBytesAsync(Encoding.UTF8.GetBytes("text:dom312b"));
+            string E312(string script) => domView312.Evaluate(script) as string ?? "";
+            bool B312(string script) => E312(script) == "yes";
+            async Task PumpAll312()
+            {
+                for (var i = 0; i < 100; i++) { domView312.PumpScriptTasks(); await Task.Delay(10); }
+            }
+            var webmBytes312 = Convert.ToBase64String(File.ReadAllBytes(fxD312));
+            Check(B312("(function(){ var v = document.createElement('video'); var ms = new MediaSource(); var url = URL.createObjectURL(ms); v.src = url; globalThis.__v312b = v; globalThis.__ms312b = ms; globalThis.__seen312b = []; v.addEventListener('loadedmetadata', function(){ __seen312b.push('loadedmetadata'); }); v.addEventListener('durationchange', function(){ __seen312b.push('durationchange'); }); v.addEventListener('seeking', function(){ __seen312b.push('seeking'); }); v.addEventListener('seeked', function(){ __seen312b.push('seeked'); }); return (typeof url === 'string' && url.indexOf('blob:') === 0) ? 'yes' : 'no'; })()"),
+                "312: MSE attach probe installed on the proving backend");
+            await PumpAll312();
+            Check(B312("(__ms312b.readyState === 'open' && __v312b.readyState === 0 && __v312b.buffered.length === 0 && __v312b.seekable.length === 0) ? 'yes' : 'no'"),
+                "312: before any append the element still reports empty time answers");
+            Check(B312("(function(){ globalThis.__sb312b = __ms312b.addSourceBuffer('video/webm; codecs=\"vp9, opus\"'); globalThis.__data312b = Uint8Array.from(atob(\"" + webmBytes312 + "\"), function(c){ return c.charCodeAt(0); }); __sb312b.appendBuffer(__data312b); return (__sb312b.updating === true) ? 'yes' : 'no'; })()"),
+                "312: the WebM append queues under the proving backend");
+            await PumpAll312();
+            Check(B312("(function(){ var b = __v312b.buffered; return (__sb312b.updating === false && __sb312b.buffered.length === 1 && __sb312b.buffered.end(0) === __data312b.length && b.length === 1 && b.start(0) === 0 && Math.abs(b.end(0) - __v312b.duration) < 1e-9 && __v312b.duration > 2.5 && __v312b.duration < 3.0 && __v312b.readyState === 1 && __v312b.videoWidth === 320 && __v312b.videoHeight === 240) ? 'yes' : 'no'; })()")
+                && E312("__seen312b.join(',')") == "durationchange,loadedmetadata",
+                "312: the proven append yields element time ranges, duration, metadata and dims (saw: " + E312("String([__v312b.buffered.length, __v312b.buffered.end(0), __v312b.duration, __v312b.readyState, __v312b.videoWidth])") + ")");
+            Check(B312("(function(){ var s = __v312b.seekable; return (s.length === 1 && s.start(0) === 0 && s.end(0) === __v312b.duration) ? 'yes' : 'no'; })()"),
+                "312: the proven duration is seekable end to end");
+            Check(B312("(function(){ __v312b.currentTime = 1.5; return (__v312b.currentTime === 1.5 && __v312b.seeking === true) ? 'yes' : 'no'; })()"),
+                "312: seeking inside the duration sets position and the seeking flag");
+            await PumpAll312();
+            Check(B312("(__v312b.seeking === false) ? 'yes' : 'no'")
+                && E312("__seen312b.join(',')") == "durationchange,loadedmetadata,seeking,seeked",
+                "312: the seek completes with seeking/seeked around the task");
+            Check(B312("(function(){ __v312b.currentTime = 99; return (__v312b.currentTime === __v312b.duration) ? 'yes' : 'no'; })()"),
+                "312: seeking past the end clamps to the proven duration");
+            var mp4Bytes312 = Convert.ToBase64String(File.ReadAllBytes(fx312));
+            Check(B312("(function(){ var sb2 = __ms312b.addSourceBuffer('video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"'); globalThis.__sb312m = sb2; var d2 = Uint8Array.from(atob(\"" + mp4Bytes312 + "\"), function(c){ return c.charCodeAt(0); }); sb2.appendBuffer(d2); return 'yes'; })()"),
+                "312: the MP4 append queues on a second SourceBuffer");
+            await PumpAll312();
+            Check(B312("(function(){ return (__sb312m.buffered.end(0) === 41358 && Math.abs(__v312b.duration - 2.736366666) < 0.05 && __v312b.buffered.end(0) === __v312b.duration) ? 'yes' : 'no'; })()"),
+                "312: the second proof keeps byte extents per buffer and the first duration wins");
+        }
+        else Check(true, "312: element time answers need the runtime (absent here)");
+    }
+    finally { Environment.SetEnvironmentVariable("NCT_MEDIA_BACKEND", saved312); }
+    await Task.CompletedTask;
+    Console.WriteLine("Browser media-adapter checks passed");
+}
+else Console.WriteLine("312: skipped (no Lexbor/JSC)");
+    }
+
+    static string? FindFixture312(string name)
+    {
+        for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "src", "Nct.Browser.Checks", "Fixtures", name);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
 }

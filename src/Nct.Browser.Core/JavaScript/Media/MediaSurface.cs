@@ -122,6 +122,10 @@ internal sealed partial class DomBindings
         public bool Removed;
         public bool AppendQueued; // an async buffer-append is outstanding
         public byte[] QueuedBytes = [];
+        public byte[] AppendedBytes = []; // accumulated since last remove, for parse proofs
+        public double ProvenDuration = double.NaN; // from a decode probe, else NaN
+        public int ProvenWidth; // video dims from the probe, else 0
+        public int ProvenHeight;
         public int AppendGeneration;
         public readonly List<(double Start, double End)> Ranges = []; // appended byte extents (checklist D3)
         public double TimestampOffset;
@@ -537,9 +541,20 @@ internal sealed partial class DomBindings
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsMediaElement(target.Node)) return JSValueMakeUndefined(ctx);
-        // HTML buffered: fresh static object each access. With the null
-        // backend there is no media data; an attached MediaSource keeps
-        // element buffered empty per MSE 10.2 (activeSourceBuffers empty).
+        // HTML buffered: fresh static object each access. Time ranges
+        // come from decode proofs (slice 3b); with nothing proven the
+        // element reports empty per MSE 10.2.
+        var bst = target.Bindings.GetOrCreateMediaState(target.Node);
+        if (bst.AttachedSource is { } bms)
+        {
+            var bend = double.NaN;
+            foreach (var sb in bms.SourceBuffers)
+            {
+                if (sb.Removed || double.IsNaN(sb.ProvenDuration)) continue;
+                if (double.IsNaN(bend) || sb.ProvenDuration > bend) bend = sb.ProvenDuration;
+            }
+            if (!double.IsNaN(bend) && bend > 0) return target.Bindings.MakeTimeRanges([(0, bend)]);
+        }
         return target.Bindings.MakeTimeRanges([]);
     }
 
@@ -570,7 +585,27 @@ internal sealed partial class DomBindings
         if (time < 0) time = 0;
         // WHATWG 4.8.11.6: at HAVE_NOTHING the setter stores the
         // default playback start position and returns (seek step 2).
-        // ReadyState is always HAVE_NOTHING behind the null backend.
+        // With proven metadata (slice 3b) it seeks: clamp to the
+        // duration, set Seeking around a task, fire seeking/seeked.
+        if (st.AttachedSource is { } sms && !double.IsNaN(sms.Duration) && st.ReadyState >= 1)
+        {
+            var clamped = Math.Min(Math.Max(time, 0), sms.Duration);
+            if (st.Position != clamped)
+            {
+                st.Position = clamped;
+                st.Seeking = true;
+                var bindings = TargetOf(obj)!.Bindings;
+                bindings.DispatchEvent(st.Node, "seeking");
+                var gen = st.Generation;
+                bindings.scheduler.Post(() =>
+                {
+                    if (bindings.MediaStale(st, gen)) return;
+                    st.Seeking = false;
+                    bindings.DispatchEvent(st.Node, "seeked");
+                });
+            }
+            return true;
+        }
         st.Position = time;
         return true;
     }
@@ -654,7 +689,12 @@ internal sealed partial class DomBindings
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
         if (target is null || !IsMediaElement(target.Node)) return JSValueMakeUndefined(ctx);
-        // MSE 10.1: NaN duration -> empty (live range stored but unused).
+        // MSE 10.1: NaN duration -> empty; a finite proven duration is
+        // seekable end to end (slice 3b).
+        var sst = target.Bindings.GetOrCreateMediaState(target.Node);
+        var sd = sst.AttachedSource?.Duration ?? double.NaN;
+        if (!double.IsNaN(sd) && !double.IsInfinity(sd) && sd > 0)
+            return target.Bindings.MakeTimeRanges([(0, sd)]);
         return target.Bindings.MakeTimeRanges([]);
     }
 
@@ -771,15 +811,30 @@ internal sealed partial class DomBindings
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        // WHATWG 4.8.8: no decoded frames behind the null backend -> 0.
-        return target is not null && IsVideoElement(target.Node) ? JSValueMakeNumber(ctx, 0) : JSValueMakeUndefined(ctx);
+        // WHATWG 4.8.8: no decoded frames behind the null backend -> 0;
+        // proven dims (slice 3b) report the first video track's size.
+        if (target is null || !IsVideoElement(target.Node)) return JSValueMakeUndefined(ctx);
+        return JSValueMakeNumber(ctx, ProvenDims(target.Bindings, target.Node).Width);
     }
 
     private static IntPtr GetMediaVideoHeight(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
         var target = TargetOf(obj);
-        return target is not null && IsVideoElement(target.Node) ? JSValueMakeNumber(ctx, 0) : JSValueMakeUndefined(ctx);
+        if (target is null || !IsVideoElement(target.Node)) return JSValueMakeUndefined(ctx);
+        return JSValueMakeNumber(ctx, ProvenDims(target.Bindings, target.Node).Height);
+    }
+
+    private static (int Width, int Height) ProvenDims(DomBindings bindings, BrowserDocument.Node node)
+    {
+        // MediaElementState is keyed by node id on the same bindings.
+        foreach (var st in bindings.mediaStates.Values)
+        {
+            if (st.Node.Id != node.Id || st.AttachedSource is null) continue;
+            foreach (var sb in st.AttachedSource.SourceBuffers)
+                if (!sb.Removed && sb.ProvenWidth > 0) return (sb.ProvenWidth, sb.ProvenHeight);
+        }
+        return (0, 0);
     }
 
     private static IntPtr GetMediaPoster(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
@@ -1761,14 +1816,46 @@ internal sealed partial class DomBindings
 
     private static double HighestBufferedEnd(MediaSourceState ms)
     {
+        // Proven time ranges live on a seconds scale, byte extents on a
+        // bytes scale: never max across the two. Any proof wins.
         var highest = 0.0;
+        var proven = false;
         foreach (var sb in ms.SourceBuffers)
         {
             if (sb.Removed) continue;
-            foreach (var range in sb.Ranges)
-            if (range.End > highest) highest = range.End;
+            if (!double.IsNaN(sb.ProvenDuration))
+            {
+                proven = true;
+                if (sb.ProvenDuration > highest) highest = sb.ProvenDuration;
+            }
+            else if (!proven)
+            {
+                foreach (var range in sb.Ranges)
+                if (range.End > highest) highest = range.End;
+            }
         }
         return highest;
+    }
+
+    private void MaybeProveAppend(SourceBufferState sb)
+    {
+        // Slice 3b: element-level time answers from real parse data.
+        // Only the element's own GStreamer backend probes; the null
+        // backend (and unparseable bytes) keep the surface byte-extent
+        // fiction, so §287 is unchanged.
+        if (mediaBackend is not GStreamerMediaBackend gst || !GStreamerMediaBackend.IsAvailable) return;
+        if (sb.AppendedBytes.Length == 0) return;
+        var proof = gst.ProbeContainer(sb.AppendedBytes);
+        if (proof is null || proof.DurationSeconds <= 0) return;
+        sb.ProvenDuration = proof.DurationSeconds;
+        if (proof.VideoFound && proof.Width > 0) { sb.ProvenWidth = proof.Width; sb.ProvenHeight = proof.Height; }
+        if (double.IsNaN(sb.Parent.Duration)) SetMediaSourceDuration(sb.Parent, proof.DurationSeconds);
+        if (AttachedElementOf(sb.Parent) is { } el && el.ReadyState == 0)
+        {
+            el.ReadyState = 1; // HAVE_METADATA: duration (+dims) known
+            var gen = el.Generation;
+            scheduler.Post(() => { if (!MediaStale(el, gen)) DispatchEvent(el.Node, "loadedmetadata"); });
+        }
     }
 
     private MediaElementState? AttachedElementOf(MediaSourceState ms)
@@ -2265,9 +2352,12 @@ internal sealed partial class DomBindings
             sb.AppendQueued = false;
             var start = sb.Ranges.Count > 0 ? sb.Ranges[^1].End : 0;
             var end = start + sb.QueuedBytes.Length;
+            var fresh = sb.QueuedBytes;
             sb.QueuedBytes = [];
+            sb.AppendedBytes = [.. sb.AppendedBytes, .. fresh];
             sb.Ranges.Clear();
             sb.Ranges.Add((0, end)); // normalized single extent (checklist D3)
+            sb.Bindings.MaybeProveAppend(sb);
             sb.Updating = false;
             sb.Bindings.FireMediaEvent(sb, "update");
             sb.Bindings.FireMediaEvent(sb, "updateend");
@@ -2386,6 +2476,12 @@ internal sealed partial class DomBindings
             }
             sb.Ranges.Clear();
             sb.Ranges.AddRange(NormalizeRanges(kept));
+            // The trimmed head may hold the container headers, so the
+            // accumulated bytes no longer parse as a stream: restart
+            // the time map (byte extents above keep checklist D3).
+            sb.AppendedBytes = [];
+            sb.ProvenDuration = double.NaN;
+            sb.ProvenWidth = 0; sb.ProvenHeight = 0;
             sb.Updating = false;
             sb.Bindings.FireMediaEvent(sb, "update");
             sb.Bindings.FireMediaEvent(sb, "updateend");

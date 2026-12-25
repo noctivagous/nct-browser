@@ -1457,7 +1457,7 @@ internal sealed partial class DomBindings : IDisposable
         TraceMt("registered");
         if (navigation?.Timing is { NavigationStart: > 0 } timing0) timeOriginMs = timing0.NavigationStart;
         this.blobUrls = blobUrls;
-        this.mediaBackend = mediaBackend ?? new NullMediaBackend();
+        this.mediaBackend = mediaBackend ?? MediaBackendFactory.Create();
         document.Mutated += OnDocumentMutatedForScripts;
         document.Mutated += OnDocumentMutatedForStylesheets;
         InstallRealmInfrastructure();
