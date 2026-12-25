@@ -107,4 +107,81 @@ if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCor
 }
 else Console.WriteLine("383: skipped (no Lexbor/JSC - live frame-pump checks not run)");
     }
+
+    // ---- 384. Live pump transition lifecycle (frame-pump tranche 2).
+    // The shell's own composition drives a frame-delivered style
+    // change to transitionend with no explicit pulses, no explicit
+    // relayouts, and no style reads: the cadence gate
+    // (HasPendingFrameWork) plus the live turn (PumpAnimationFrame)
+    // plus the script-task pump only. Mirrors transtest.html: an
+    // rAF callback sets inline opacity on a transitioned element,
+    // and the 200 ms transition must complete under that cadence
+    // alone. Before the reconcile composition (§384 pins against
+    // the pre-fix pump) the record is never born and the end event
+    // never arrives.
+    internal static async Task Section384()
+    {
+if (OperatingSystem.IsWindows() && LexborHtmlParser.IsAvailable && JavaScriptCoreEngine.IsAvailable)
+{
+    using var fp2View = new BrowserPageView(new BrowserSession(new LexborHtmlParser()));
+    var fp2Clock = new ManualClock();
+    fp2View.SetAnimationClock(fp2Clock);
+    await fp2View.LoadBytesAsync(Encoding.UTF8.GetBytes(
+        "<html><head><style>#b { opacity: 0; transition: opacity 200ms linear; }</style></head><body><div id=\"b\">t</div></body></html>"));
+    await fp2View.RunScriptsAsync();
+    // One setup layout seeds the pre-change baseline (a live page's
+    // first paint); everything after the arming below is shell
+    // composition only.
+    fp2View.Relayout(400, 300);
+    fp2View.LiveFramePumpEnabled = true;
+    string F2B(string s) => fp2View.Evaluate("String(" + s + ")") as string ?? "";
+    async Task<bool> F2Until(string expr)
+    {
+        for (var i = 0; i < 200; i++)
+        {
+            try { if ((bool?)fp2View.Evaluate(expr) == true) return true; } catch { }
+            fp2View.PumpScriptTasks();
+            await Task.Delay(10);
+        }
+        return false;
+    }
+
+    fp2View.Evaluate("window.__fp2Fired = false; window.__fp2Ends = []; document.getElementById('b').addEventListener('transitionend', function (e) { __fp2Ends.push(e.propertyName + '@' + e.elapsedTime); }); requestAnimationFrame(function () { __fp2Fired = true; document.getElementById('b').style.opacity = '1'; }); 'ok'");
+    Check(fp2View.HasPendingFrameWork, "384: a queued rAF is pending frame work");
+    // The first turn fires the frame (posts its delivery); the
+    // callback has not run yet, so nothing is reconciled.
+    fp2Clock.Advance(TimeSpan.FromMilliseconds(16));
+    Check(fp2View.PumpAnimationFrame() > 0, "384: a pump turn fires the pending frame");
+    Check(!fp2View.HasPendingFrameWork, "384: nothing pending after the turn that only posted delivery");
+    // The script-task pump runs the posted delivery; its style
+    // change lands with no layout step after it.
+    Check(await F2Until("__fp2Fired === true"), "384: the rAF callback runs under the shell composition");
+    // The gap pin: no queued rAF, no records, no owed events — yet
+    // pending, on the unreconciled style change alone. Without this
+    // the shell stops the cadence between delivery and record
+    // creation and the transition is never born.
+    Check(fp2View.HasPendingFrameWork, "384: a delivered-but-unreconciled style change is pending frame work");
+    // The live turn alone births the record: frozen clock, no task
+    // pump, no explicit relayout, no style read.
+    Check(fp2View.PumpAnimationFrame() > 0, "384: the live turn reconciles the delivered style change");
+    Check(F2B("document.getAnimations().length") == "1", "384: the transition record exists after the live turn alone");
+    // Shell composition to the end: advance the clock, pump the
+    // turn, pump the tasks. No pulses, no relayouts, no reads.
+    for (var i = 0; i < 40 && F2B("__fp2Ends.length") != "1"; i++)
+    {
+        fp2Clock.Advance(TimeSpan.FromMilliseconds(16));
+        fp2View.PumpAnimationFrame();
+        fp2View.PumpScriptTasks();
+        await Task.Delay(10);
+    }
+    Check(F2B("__fp2Ends.length") == "1", "384: transitionend fires for the frame-delivered style change");
+    var fp2Elapsed = F2B("__fp2Ends[0]").Split('@');
+    Check(fp2Elapsed[0] == "opacity" && Math.Abs(double.Parse(fp2Elapsed[1], CultureInfo.InvariantCulture) - 0.2) < 0.05,
+        "384: transitionend carries the property and elapsed duration");
+    Check(!fp2View.HasPendingFrameWork, "384: nothing pending after the transition drains");
+    Check(fp2View.PumpAnimationFrame() == 0, "384: the turn after drain is quiet");
+    Console.WriteLine("Live frame-pump lifecycle checks passed");
+}
+else Console.WriteLine("384: skipped (no Lexbor/JSC - live frame-pump lifecycle checks not run)");
+    }
 }

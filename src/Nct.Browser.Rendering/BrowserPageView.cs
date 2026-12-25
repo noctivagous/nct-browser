@@ -8116,15 +8116,20 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     }
 
     /// <summary>The live frame pump switch. Default off: serve,
-    /// headless capture, and Checks keep explicit/harness driving
-    /// (pulses, settle, manual clock) so captures stay
-    /// deterministic. The interactive shell turns it on; only then
-    /// does PumpAnimationFrame do work. Never enable in Checks.</summary>
+    /// headless capture, and production Checks runs keep
+    /// explicit/harness driving (pulses, settle, manual clock) so
+    /// captures stay deterministic. The interactive shell turns it
+    /// on; only then does PumpAnimationFrame do work. The §383/§384
+    /// harness pages enable it on their own views to pin the live
+    /// composition; no other section may.</summary>
     public bool LiveFramePumpEnabled { get; set; }
 
     /// <summary>Cheap pending-work query for the live driver: a
-    /// queued rAF callback, live animation records, or completion
-    /// events owed from the last sample pass. Over-approximates
+    /// queued rAF callback, live animation records, completion
+    /// events owed from the last sample pass, or cascade inputs
+    /// newer than the last laid-out pass (an unreconciled style
+    /// change that may birth a transition — see
+    /// FrameReconcileNeeded). Over-approximates
     /// (finished-but-filling records keep HasRunning true); the
     /// turn itself reports exact idleness by returning 0 with a
     /// stable overlay, and the shell stops the cadence then.</summary>
@@ -8134,23 +8139,89 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         {
             var context = current;
             if (context is null || context.IsDisposed) return false;
-            return context.FrameCallback is not null
+            if (context.FrameCallback is not null
                 || context.Animations.HasRunning
-                || context.Animations.HasOwedCompletionEvents;
+                || context.Animations.HasOwedCompletionEvents) return true;
+            return FrameReconcileNeeded(context);
         }
+    }
+
+    /// <summary>Whether the cascade inputs moved since the last
+    /// laid-out pass (style/image/frame revisions, or any connected
+    /// document mutation): a pump turn must re-run the reconcile so
+    /// a frame-delivered style change births its transition
+    /// records. Paint-only writes count — an opacity-only change
+    /// births an opacity transition. Layout-cleanliness is NOT
+    /// required here (contrast LayoutEpochClean, which lets paint
+    /// skip boxes): the question is whether Update must run, not
+    /// whether boxes moved. A page that never laid out answers
+    /// false: the pipeline owns first layout, and a queued rAF or
+    /// record already reports pending through the other
+    /// disjuncts.</summary>
+    private bool FrameReconcileNeeded(PageContext context)
+    {
+        if (context.Layout is null || context.Document is not { } document) return false;
+        if (context.StyleRevision != context.LaidOutStyleRevision) return true;
+        if (context.ImageRevision != context.LaidOutImageRevision) return true;
+        if (context.FrameRevision != context.LaidOutFrameRevision) return true;
+        return document.LayoutEpoch != context.LaidOutLayoutEpoch;
+    }
+
+    /// <summary>Reconciles the cascade inside a live frame turn (the
+    /// paint path's own operation, at the last requested viewport),
+    /// so frame-delivered style changes birth their transition
+    /// records under the shell cadence alone. Never blocks: when a
+    /// gate is held elsewhere the dirt persists and the next turn
+    /// retries (HasPendingFrameWork stays true meanwhile). Returns
+    /// whether animation records changed (born, retargeted, or
+    /// retired) — a pure re-cascade with no record change is not
+    /// work.</summary>
+    private bool TryFrameReconcile(PageContext context)
+    {
+        if (!FrameReconcileNeeded(context)) return false;
+        var mutationBefore = context.Animations.MutationVersion;
+        if (context.JsEngine?.SyncRoot is { } sync)
+        {
+            if (!Monitor.TryEnter(sync, 0)) return false;
+            try
+            {
+                if (!Monitor.TryEnter(context.LayoutGate, 0)) return false;
+                try
+                {
+                    var (vw, vh) = RequestedViewport();
+                    RelayoutCore(context, vw, vh, ungated: false, refreshCommittedAnimation: true);
+                }
+                finally { Monitor.Exit(context.LayoutGate); }
+            }
+            finally { Monitor.Exit(sync); }
+        }
+        else
+        {
+            if (!Monitor.TryEnter(context.LayoutGate, 0)) return false;
+            try
+            {
+                var (vw, vh) = RequestedViewport();
+                RelayoutCore(context, vw, vh, ungated: true, refreshCommittedAnimation: true);
+            }
+            finally { Monitor.Exit(context.LayoutGate); }
+        }
+        return context.Animations.MutationVersion != mutationBefore;
     }
 
     /// <summary>One live animation-frame turn (interactive shell
     /// only; gated by LiveFramePumpEnabled). Fires a pending rAF,
-    /// resamples the animation state at the animation clock (clock
-    /// advance only, no reconcile — style changes arrive through
-    /// layout), drains newly finished transitions/animations into
-    /// posted DOM completion events, and reports work: rAF
-    /// delivered, completions posted, or the overlay moved at all
-    /// (paint-only included — opacity-only advances must repaint).
-    /// Returns 0 when nothing changed; the shell stops the
-    /// cadence on a quiet turn. Completion dispatches are posted,
-    /// never run inline, so a turn cannot reenter script.</summary>
+    /// reconciles the cascade when its inputs moved (so a
+    /// frame-delivered style change births its transition records
+    /// here instead of waiting on a paint relayout), resamples the
+    /// animation state at the animation clock, drains newly
+    /// finished transitions/animations into posted DOM completion
+    /// events, and reports work: rAF delivered, records changed by
+    /// the reconcile, completions posted, or the overlay moved at
+    /// all (paint-only included — opacity-only advances must
+    /// repaint). Returns 0 when nothing changed; the shell stops
+    /// the cadence on a quiet turn. Completion dispatches are
+    /// posted, never run inline, so a turn cannot reenter
+    /// script.</summary>
     public int PumpAnimationFrame()
     {
         if (!LiveFramePumpEnabled) return 0;
@@ -8160,6 +8231,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         bool hadFrame = context.FrameCallback is not null;
         PulseFrameIfRequested(context);
         if (hadFrame && context.FrameCallback is null) work++;
+        if (TryFrameReconcile(context)) work++;
         var before = context.Animations.SampledOverlay;
         var fresh = context.Animations.Resample(AnimationNow);
         if (OverlayGeometryDiffers(before, fresh, includePaintOnly: true)) work++;
