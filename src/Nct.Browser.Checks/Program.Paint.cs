@@ -448,11 +448,13 @@ else Console.WriteLine("skip: lexbor unavailable - gradient checks not run");
     internal static async Task Section382()
     {
 // ---- 382. Positioned z-auto paint order across nesting depths.
-// nasa.gov's hero pause/progress controls were buried under the
-// slide's absolute photo: both plain z-auto, the photo nested
-// deeper, the controls later in DOM. The old stack-key rule
-// sorted the longer chain later, so depth beat document order.
-// Verified by sampling painted pixels: at equal phase the
+// A positioned z-auto box was buried under a deeper nested
+// in-flow tail (the pattern behind nasa.gov's hero controls
+// going missing under the slide's static nav row): every
+// compared stack-key step tied, and the old rule let the
+// longer chain win, so depth beat phase. The rule now extends
+// a box's own phase to its descendants instead of letting
+// depth decide. Verified by sampling painted pixels: the
 // later-in-DOM positioned box wins even when the earlier one
 // is nested deeper, and a negative-z tail still sorts under
 // the in-flow it prefixes.
