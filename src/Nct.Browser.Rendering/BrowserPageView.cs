@@ -1880,7 +1880,21 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             bool isInputImage = string.Equals(element.Name, "input", StringComparison.OrdinalIgnoreCase)
                     && string.Equals(element.GetAttribute("type"), "image", StringComparison.OrdinalIgnoreCase);
             bool isImage = isInputImage || string.Equals(element.Name, "img", StringComparison.OrdinalIgnoreCase);
-            if (!isImage) continue;
+            if (!isImage)
+            {
+                // A video poster rides the same collection into the
+                // element's image slot: it paints in the box until the
+                // first decoded frame supersedes it (slice C). No CORS
+                // settings attribute exists for posters: always the
+                // no-CORS-mode fetch.
+                if (string.Equals(element.Name, "video", StringComparison.OrdinalIgnoreCase)
+                    && element.GetAttribute("poster") is { Length: > 0 } poster)
+                {
+                    displays.TryGetValue(element.Id, out var posterBox);
+                    targets.Add((element.Id, poster, PageScriptCorsMode.None, posterBox.W, posterBox.H));
+                }
+                continue;
+            }
             // An <img>'s loadable source is the picture/srcset
             // selection, not necessarily its src; an image input
             // keeps the plain src rule.
@@ -2480,9 +2494,94 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     /// same replaced-element path as an img).</summary>
     private static Func<string, SKImage?> ImageLookupFor(PageContext context) => nodeId =>
     {
-        lock (context.ResourceGate) { if (context.Images.TryGetValue(nodeId, out var image)) return image; }
+        lock (context.ResourceGate)
+        {
+            // A replaced box is painting: arm one frame pull for it.
+            // Only media-element ids are ever consumed (the playback
+            // tick), so image lookups cannot arm a spurious pull.
+            context.VideoFrameDemand.Add(nodeId);
+            if (context.VideoFrames.TryGetValue(nodeId, out var frame)) return frame;
+            if (context.Images.TryGetValue(nodeId, out var image)) return image;
+        }
         return context.CanvasStore.Snapshot(nodeId) ?? WebGLPresentFor(context, nodeId);
     };
+
+    /// <summary>Video frame presentation (Tranche 2, slice C): the
+    /// media element's newest decoded RGBA frame, published per tick
+    /// while playing. Frames live outside the shared image cache
+    /// (every frame is unique pixels); the replaced frame is
+    /// disposed outright — safe for in-flight paints, whose held
+    /// references keep pixels alive (Skia ref-counting). Bumps the
+    /// image revision so each frame commits a new generation, and
+    /// nudges the current page to repaint.</summary>
+    private sealed class MediaFrameBridge(BrowserPageView view, PageContext context) : Nct.Browser.Core.JavaScript.IMediaFrameBridge
+    {
+        public void PublishVideoFrame(string nodeId, byte[] rgba, int width, int height)
+        {
+            if (string.IsNullOrEmpty(nodeId) || width <= 0 || height <= 0 || width > 4096 || height > 4096
+                || rgba.Length != 4 * width * height)
+                return;
+            SKImage? image;
+            try
+            {
+                // Self-owned pixels: encode once so the stored image
+                // never aliases a collected bitmap (every frame is
+                // unique pixels; 320x240 encodes in ~1 ms).
+                using var bmp = new SKBitmap(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Unpremul));
+                System.Runtime.InteropServices.Marshal.Copy(rgba, 0, bmp.GetPixels(), rgba.Length);
+                using var data = bmp.Encode(SKEncodedImageFormat.Png, 100);
+                image = SKImage.FromEncodedData(data);
+                if (image is null) return;
+            }
+            catch { return; }
+            lock (context.ResourceGate)
+            {
+                if (context.IsDisposed) { image.Dispose(); return; }
+                if (context.VideoFrames.TryGetValue(nodeId, out var old) && !ReferenceEquals(old, image))
+                    old.Dispose();
+                context.VideoFrames[nodeId] = image;
+                context.ImageSizes[nodeId] = (width, height);
+                context.ImageRevision++;
+            }
+            if (ReferenceEquals(view.current, context)) view.ContentChanged?.Invoke();
+        }
+
+        public void ClearVideoFrame(string nodeId)
+        {
+            if (string.IsNullOrEmpty(nodeId)) return;
+            lock (context.ResourceGate)
+            {
+                context.VideoFrameDemand.Remove(nodeId);
+                if (context.VideoFrames.TryGetValue(nodeId, out var old))
+                {
+                    context.VideoFrames.Remove(nodeId);
+                    old.Dispose();
+                    context.ImageRevision++;
+                }
+            }
+            if (ReferenceEquals(view.current, context)) view.ContentChanged?.Invoke();
+        }
+
+        public bool PeekVideoFrameDemand(string nodeId)
+        {
+            if (string.IsNullOrEmpty(nodeId)) return false;
+            lock (context.ResourceGate)
+            {
+                if (context.IsDisposed) return false;
+                return context.VideoFrameDemand.Contains(nodeId);
+            }
+        }
+
+        public bool TakeVideoFrameDemand(string nodeId)
+        {
+            if (string.IsNullOrEmpty(nodeId)) return false;
+            lock (context.ResourceGate)
+            {
+                if (context.IsDisposed) return false;
+                return context.VideoFrameDemand.Remove(nodeId);
+            }
+        }
+    }
 
     /// <summary>WebGL presentation hook (G4): a canvas that holds a
     /// GL context has no CanvasStore entry of its own, so the paint
@@ -2523,6 +2622,10 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
     {
         lock (context.ResourceGate)
         {
+            // Same demand contract as the CPU rung above.
+            context.VideoFrameDemand.Add(nodeId);
+            if (context.VideoFrames.TryGetValue(nodeId, out var frame) && frame is not null)
+                return gpu.TextureFor(frame) ?? frame;
             if (context.Images.TryGetValue(nodeId, out var cpu) && cpu is not null)
                 return gpu.TextureFor(cpu) ?? cpu;
         }
@@ -6192,7 +6295,7 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
             }
             catch { context.AbandonOwnerCreation(); context.ExecutionOwner = null; throw; }
         }
-        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context), idb: (fetcher as PageFetcher)?.IdbDatabases, gl: context.GlBridge, parserInsertion: new ParserInsertionBridge(this, context), images: new ImageBridge(this, context));
+        context.JsEngine.BindDocument(document, new ControlBridge(this, context), new LayoutBridge(this, context), new PageNetworkBridge(this, context), new PageNavigationBridge(this, context), (fetcher as PageFetcher)?.Cookies, (fetcher as PageFetcher)?.Storage, sessionStorageStore, context.CanvasStore, context, new AnimationBridge(this, context), new PageFontBridge(context), workers: new WorkerHostBridge(this, context), browsingContexts: context.BrowsingContexts, serviceWorkers: serviceWorkerBridge, cacheStore: serviceWorkerRegistry.CacheStore, cacheOrigin: PageOrigin.Serialize(context.Uri), cacheNetwork: WorkerNetworkBridge(context), idb: (fetcher as PageFetcher)?.IdbDatabases, gl: context.GlBridge, parserInsertion: new ParserInsertionBridge(this, context), images: new ImageBridge(this, context), mediaFrames: new MediaFrameBridge(this, context));
         return context.JsEngine;
     }
 

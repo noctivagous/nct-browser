@@ -38,6 +38,32 @@ public interface IMediaPipeline : IDisposable
     IMediaClock Clock { get; }
 }
 
+/// <summary>A live playback session: a paced decode pipeline the
+/// element drives. Position is the adapter's real clock (pipeline
+/// position query), never a wall-clock estimate.</summary>
+public interface IMediaPlaybackSession : IDisposable
+{
+    /// <summary>Proven presentation duration, seconds.</summary>
+    double DurationSeconds { get; }
+    /// <summary>Current pipeline position, seconds (-1 if unknown).</summary>
+    double PositionSeconds { get; }
+    /// <summary>Video branch clock, seconds (-1 when no video).</summary>
+    double VideoPositionSeconds { get; }
+    /// <summary>Audio branch clock, seconds (-1 when no audio).</summary>
+    double AudioPositionSeconds { get; }
+    /// <summary>Which audio sink is live ("wasapisink" or "fakesink").</summary>
+    string AudioSink { get; }
+    void SetPaused(bool paused);
+    /// <summary>Flush-seek to seconds at rate; false when rejected.</summary>
+    bool Seek(double seconds, double rate);
+    /// <summary>Route the element volume/mute into the audio branch.</summary>
+    void SetVolume(double volume, bool muted);
+    /// <summary>Take the newest decoded video frame (RGBA), if any.
+    /// Destructive: each pull hands out a new frame (newest-only
+    /// queue), so every success is presentable.</summary>
+    bool TryTakeVideoFrame(out byte[] rgba, out int width, out int height);
+}
+
 /// <summary>Codec-pipeline backend. Capability answers come from
 /// here, so a real backend flips canPlayType/isTypeSupported by
 /// reporting support instead of the DOM layer being edited.</summary>
@@ -49,6 +75,11 @@ public interface IMediaPipelineBackend
     /// <summary>MSE isTypeSupported answer.</summary>
     bool IsTypeSupported(string mimeType);
     IMediaPipeline OpenPipeline(string mimeType);
+    /// <summary>Open a paced playback session over container bytes,
+    /// or null when this backend cannot play them. Slice-1 contract
+    /// of OpenPipeline is unchanged. frameWidth/Height carry the
+    /// proven video dims for frame validation (0 when no video).</summary>
+    IMediaPlaybackSession? OpenPlayback(byte[] data, double durationSeconds, bool hasVideo, bool hasAudio, int frameWidth, int frameHeight);
 }
 
 internal sealed class NullMediaClock : IMediaClock
@@ -74,6 +105,7 @@ public sealed class NullMediaBackend : IMediaPipelineBackend
     public string CanPlayType(string mimeType) => "";
     public bool IsTypeSupported(string mimeType) => false;
     public IMediaPipeline OpenPipeline(string mimeType) => new NullMediaPipeline();
+    public IMediaPlaybackSession? OpenPlayback(byte[] data, double durationSeconds, bool hasVideo, bool hasAudio, int frameWidth, int frameHeight) => null;
 }
 
 /// <summary>Scripted backend for the Checks gate only: reports the
@@ -91,4 +123,5 @@ public sealed class ScriptedMediaBackend : IMediaPipelineBackend
     public bool IsTypeSupported(string mimeType) =>
         mimeType is not null && supported.Contains(mimeType.Trim().ToLowerInvariant());
     public IMediaPipeline OpenPipeline(string mimeType) => new NullMediaPipeline();
+    public IMediaPlaybackSession? OpenPlayback(byte[] data, double durationSeconds, bool hasVideo, bool hasAudio, int frameWidth, int frameHeight) => null;
 }

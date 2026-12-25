@@ -45,6 +45,13 @@ internal sealed partial class DomBindings
         public bool Paused = true; // 4.8.11.8: initially true
         public bool Seeking; // 4.8.11.9: stays false (seek early-returns at NOTHING)
         public double Position; // 4.8.11.6: default start position while NOTHING
+        public IMediaPlaybackSession? Playback; // live adapter session (slice A), else null
+        public int PlaybackBytes = -1; // AppendedBytes length the session was opened on
+        public bool PlaybackIsSrc; // session opened on src-path bytes (vs MSE bytes)
+        public double LastFramePts = -1; // published video frame count (identity only)
+        public int TickGen; // aborts superseded playback ticks
+        public double LastTimeupdateWall; // wall seconds of the last timeupdate event
+        public bool EverPlayed; // at least one session opened
         public double Volume = 1;
         public bool Muted;
         public double PlaybackRate = 1;
@@ -60,6 +67,11 @@ internal sealed partial class DomBindings
         public bool SelectionRun; // resource selection ran at least once
         public string CurrentSrc = "";
         public MediaSourceState? AttachedSource;
+        public double ProvenDuration = double.NaN; // element duration from the src probe (slice B), else NaN
+        public byte[]? SrcBytes; // src-path presentation bytes (slice B), else null
+        public MediaDecodeProof? SrcProof; // the single probe behind the src duration
+        public int SrcWidth; // video dims from the src probe, else 0
+        public int SrcHeight;
         public readonly List<(IntPtr Resolve, IntPtr Reject)> PendingPlay = [];
         public readonly List<TextTrackState> TextTracks = [];
         public IntPtr AudioTracksWrapper;
@@ -124,6 +136,7 @@ internal sealed partial class DomBindings
         public byte[] QueuedBytes = [];
         public byte[] AppendedBytes = []; // accumulated since last remove, for parse proofs
         public double ProvenDuration = double.NaN; // from a decode probe, else NaN
+        public MediaDecodeProof? AppendProof; // the single probe behind the duration
         public int ProvenWidth; // video dims from the probe, else 0
         public int ProvenHeight;
         public int AppendGeneration;
@@ -536,6 +549,12 @@ internal sealed partial class DomBindings
         return ok;
     }
 
+    // Element duration from either presentation: the attached MSE
+    // source's duration, else the src-path probe's (slice B). NaN
+    // when nothing is proven.
+    private static double ElementDuration(MediaElementState st) =>
+        st.AttachedSource?.Duration ?? st.ProvenDuration;
+
     private static IntPtr GetMediaBuffered(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
@@ -555,6 +574,11 @@ internal sealed partial class DomBindings
             }
             if (!double.IsNaN(bend) && bend > 0) return target.Bindings.MakeTimeRanges([(0, bend)]);
         }
+        else if (!double.IsNaN(bst.ProvenDuration) && bst.ProvenDuration > 0)
+        {
+            // Slice B: the fetched src presentation buffers end to end.
+            return target.Bindings.MakeTimeRanges([(0, bst.ProvenDuration)]);
+        }
         return target.Bindings.MakeTimeRanges([]);
     }
 
@@ -573,7 +597,22 @@ internal sealed partial class DomBindings
     private static IntPtr GetMediaCurrentTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception)
     {
         exception = IntPtr.Zero;
-        return MediaTargetOf(obj) is { } st ? JSValueMakeNumber(ctx, st.Position) : JSValueMakeUndefined(ctx);
+        if (MediaTargetOf(obj) is not { } st) return JSValueMakeUndefined(ctx);
+        // Slice A: while playing, the getter reads the adapter's real
+        // clock; while paused (or sessionless) it returns the frozen
+        // stored position. The pipeline is never state-paused: pausing
+        // it wedges position queries and resume (slice A notes), so
+        // the element freezes the snapshot and re-seeks on resume.
+        if (!st.Paused && st.Playback is { } pb)
+        {
+            var live = pb.PositionSeconds;
+            if (live >= 0)
+            {
+                st.Position = Math.Min(live, pb.DurationSeconds);
+                return JSValueMakeNumber(ctx, st.Position);
+            }
+        }
+        return JSValueMakeNumber(ctx, st.Position);
     }
 
     private static bool SetMediaCurrentTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, IntPtr value, out IntPtr exception)
@@ -587,11 +626,15 @@ internal sealed partial class DomBindings
         // default playback start position and returns (seek step 2).
         // With proven metadata (slice 3b) it seeks: clamp to the
         // duration, set Seeking around a task, fire seeking/seeked.
-        if (st.AttachedSource is { } sms && !double.IsNaN(sms.Duration) && st.ReadyState >= 1)
+        var edur = ElementDuration(st);
+        if (!double.IsNaN(edur) && !double.IsInfinity(edur) && st.ReadyState >= 1)
         {
-            var clamped = Math.Min(Math.Max(time, 0), sms.Duration);
+            var clamped = Math.Min(Math.Max(time, 0), edur);
             if (st.Position != clamped)
             {
+                // Slice A: a live session seeks the adapter (flush),
+                // otherwise the position only stores.
+                st.Playback?.Seek(clamped, st.PlaybackRate);
                 st.Position = clamped;
                 st.Seeking = true;
                 var bindings = TargetOf(obj)!.Bindings;
@@ -614,7 +657,7 @@ internal sealed partial class DomBindings
     {
         exception = IntPtr.Zero;
         return MediaTargetOf(obj) is { } st
-            ? JSValueMakeNumber(ctx, st.AttachedSource?.Duration ?? double.NaN)
+            ? JSValueMakeNumber(ctx, ElementDuration(st))
             : JSValueMakeUndefined(ctx);
     }
 
@@ -657,6 +700,8 @@ internal sealed partial class DomBindings
         if (st.PlaybackRate != rate)
         {
             st.PlaybackRate = rate;
+            // A live session re-rates via flush seek at the position.
+            if (st.Playback is not null) st.Playback.Seek(st.Position, rate);
             TargetOf(obj)!.Bindings.DispatchEvent(st.Node, "ratechange");
         }
         return true;
@@ -692,7 +737,7 @@ internal sealed partial class DomBindings
         // MSE 10.1: NaN duration -> empty; a finite proven duration is
         // seekable end to end (slice 3b).
         var sst = target.Bindings.GetOrCreateMediaState(target.Node);
-        var sd = sst.AttachedSource?.Duration ?? double.NaN;
+        var sd = ElementDuration(sst);
         if (!double.IsNaN(sd) && !double.IsInfinity(sd) && sd > 0)
             return target.Bindings.MakeTimeRanges([(0, sd)]);
         return target.Bindings.MakeTimeRanges([]);
@@ -759,6 +804,7 @@ internal sealed partial class DomBindings
         if (st.Volume != volume)
         {
             st.Volume = volume;
+            st.Playback?.SetVolume(st.Volume, st.Muted);
             TargetOf(obj)!.Bindings.DispatchEvent(st.Node, "volumechange");
         }
         return true;
@@ -778,6 +824,7 @@ internal sealed partial class DomBindings
         if (st.Muted != muted)
         {
             st.Muted = muted;
+            st.Playback?.SetVolume(st.Volume, st.Muted);
             TargetOf(obj)!.Bindings.DispatchEvent(st.Node, "volumechange");
         }
         return true;
@@ -830,9 +877,13 @@ internal sealed partial class DomBindings
         // MediaElementState is keyed by node id on the same bindings.
         foreach (var st in bindings.mediaStates.Values)
         {
-            if (st.Node.Id != node.Id || st.AttachedSource is null) continue;
-            foreach (var sb in st.AttachedSource.SourceBuffers)
-                if (!sb.Removed && sb.ProvenWidth > 0) return (sb.ProvenWidth, sb.ProvenHeight);
+            if (st.Node.Id != node.Id) continue;
+            if (st.AttachedSource is { } ms)
+            {
+                foreach (var sb in ms.SourceBuffers)
+                    if (!sb.Removed && sb.ProvenWidth > 0) return (sb.ProvenWidth, sb.ProvenHeight);
+            }
+            else if (st.SrcWidth > 0) return (st.SrcWidth, st.SrcHeight);
         }
         return (0, 0);
     }
@@ -1024,6 +1075,14 @@ internal sealed partial class DomBindings
         var wasPaused = st.Paused;
         var positionChanged = st.Position != 0;
         DetachMediaSource(st);
+        DisposePlayback(st); // any live session dies with the presentation
+        st.SrcBytes = null; // src-path presentation dies with the load
+        st.SrcProof = null;
+        st.SrcWidth = 0;
+        st.SrcHeight = 0;
+        st.ProvenDuration = double.NaN;
+        st.LastFramePts = -1;
+        frames?.ClearVideoFrame(st.Node.Id);
         if (st.ErrorWrapper != IntPtr.Zero) { JSValueUnprotect(context, st.ErrorWrapper); st.ErrorWrapper = IntPtr.Zero; }
         st.ErrorCode = null;
         st.NetworkState = 0;
@@ -1084,9 +1143,21 @@ internal sealed partial class DomBindings
                 else
                 {
                     st.CurrentSrc = ResolveMediaUrl(srcAttr, node) ?? srcAttr;
-                    // sel attribute mode step 5: the fetch always fails
-                    // (no transport, no codecs) -> failure steps.
-                    scheduler.Post(() => { if (!MediaStale(st, gen)) DedicatedMediaFailure(st); });
+                    var resolved = ResolveMediaUrl(srcAttr, node);
+                    if (resolved is null || !ProvingBackend(out _) || network is null)
+                    {
+                        // sel attribute mode step 5: without a resolving
+                        // URL, a transport, or a proving backend the fetch
+                        // fails -> failure steps (the §287 path, unchanged).
+                        scheduler.Post(() => { if (!MediaStale(st, gen)) DedicatedMediaFailure(st); });
+                    }
+                    else
+                    {
+                        // Slice B: fetch the candidate through the checked
+                        // transport; success installs a src presentation.
+                        var list = new List<(string Url, BrowserDocument.Node? Candidate)> { (resolved, null) };
+                        scheduler.Post(() => { if (!MediaStale(st, gen)) FetchSrcCandidates(st, gen, list, attributeMode: true); });
+                    }
                 }
             }
             else
@@ -1109,6 +1180,7 @@ internal sealed partial class DomBindings
     {
         if (MediaStale(st, gen)) return;
         // sel children mode: process candidates in tree order.
+        var viable = new List<(string Url, BrowserDocument.Node? Candidate)>();
         foreach (var child in st.Node.Children)
         {
             if (child.Kind != BrowserNodeKind.Element || child.Name is null ||
@@ -1119,23 +1191,109 @@ internal sealed partial class DomBindings
             if (child.GetAttribute("media") is { } media && !string.IsNullOrWhiteSpace(media) &&
                 !media.Trim().Equals("all", StringComparison.OrdinalIgnoreCase))
                 continue; // media query mismatch (subset: only all/empty match)
-            if (ResolveMediaUrl(src, st.Node) is null) continue; // unparseable URL
+            if (ResolveMediaUrl(src, st.Node) is not { } resolved) continue; // unparseable URL
             if (child.GetAttribute("type") is { } type && !string.IsNullOrEmpty(type) &&
                 mediaBackend.CanPlayType(type) == "")
                 continue; // known-unrenderable type skip (sel step 6)
+            viable.Add((resolved, child));
+        }
+        if (viable.Count > 0 && ProvingBackend(out _) && network is not null)
+        {
+            // Slice B: fetch the viable candidates in order through the
+            // checked transport; the first that proves wins.
+            FetchSrcCandidates(st, gen, viable, attributeMode: false);
+            return;
+        }
+        foreach (var (_, candidate) in viable)
+        {
             // Candidate selected: the fetch fails (no backend), so fire
             // error at the candidate and move on (sel step 10).
-            DispatchMediaCandidateError(child);
+            DispatchMediaCandidateError(candidate!);
         }
         // sel waiting step: NO_SOURCE, poster, no element error event.
         if (!MediaStale(st, gen)) st.NetworkState = 3;
     }
 
+    // Slice B: src-path resource selection over the checked transport.
+    // Candidates run in selection order; the first whose bytes fetch
+    // and prove installs the src presentation, the rest are skipped
+    // with an error at their source element. Exhaustion parks at
+    // NO_SOURCE with no element error (children mode) or takes the
+    // failure steps (attribute mode).
+
+    private bool ProvingBackend(out GStreamerMediaBackend gst)
+    {
+        if (mediaBackend is GStreamerMediaBackend g && GStreamerMediaBackend.IsAvailable)
+        {
+            gst = g;
+            return true;
+        }
+        gst = null!;
+        return false;
+    }
+
+    private void FetchSrcCandidates(MediaElementState st, int gen, List<(string Url, BrowserDocument.Node? Candidate)> remaining, bool attributeMode)
+    {
+        if (MediaStale(st, gen) || remaining.Count == 0) return;
+        var (url, candidate) = remaining[0];
+        var rest = remaining.GetRange(1, remaining.Count - 1);
+        // Media fetch mode from the crossorigin content attribute:
+        // absent is no-cors; otherwise cors with the attribute's
+        // credentials rule. Same-origin URLs never evaluate CORS at
+        // the bridge; opaque results fail below like any unusable body.
+        var cross = st.Node.GetAttribute("crossorigin");
+        var mode = cross is null ? "no-cors" : "cors";
+        var creds = string.Equals(cross, "use-credentials", StringComparison.OrdinalIgnoreCase) ? "include" : "same-origin";
+        network!.Fetch(new PageFetchRequest(url, "GET", [], null, null, creds, mode),
+            (result, failure) => OnSrcFetch(st, gen, candidate, rest, attributeMode, result, failure));
+    }
+
+    private void OnSrcFetch(MediaElementState st, int gen, BrowserDocument.Node? candidate, List<(string Url, BrowserDocument.Node? Candidate)> rest, bool attributeMode, PageFetchResult? result, PageFetchFailure? failure)
+    {
+        // The bridge invokes the completion on the engine task queue.
+        if (MediaStale(st, gen)) return;
+        if (failure is null && result is not null && result.Status >= 200 && result.Status < 300)
+        {
+            MediaDecodeProof? proof = null;
+            if (ProvingBackend(out var gst) && result.Bytes.Length > 0)
+                proof = gst.ProbeContainer(result.Bytes);
+            if (proof is not null && proof.DurationSeconds > 0 && !double.IsNaN(proof.DurationSeconds))
+            {
+                st.SrcBytes = result.Bytes;
+                st.SrcProof = proof;
+                st.ProvenDuration = proof.DurationSeconds;
+                if (proof.VideoFound && proof.Width > 0) { st.SrcWidth = proof.Width; st.SrcHeight = proof.Height; }
+                st.CurrentSrc = result.FinalUrl;
+                st.NetworkState = 1; // NETWORK_IDLE: fetch done
+                if (st.ReadyState == 0)
+                {
+                    st.ReadyState = 1; // HAVE_METADATA: duration (+dims) known
+                    DispatchEvent(st.Node, "durationchange");
+                    DispatchEvent(st.Node, "loadedmetadata");
+                }
+                return;
+            }
+        }
+        // Fetch or proof failure: error at the candidate, then the
+        // next candidate, else the mode's terminal step.
+        var networkError = failure is not null || result is null || result.Status < 200 || result.Status >= 300;
+        if (candidate is not null) DispatchMediaCandidateError(candidate);
+        if (rest.Count > 0)
+        {
+            FetchSrcCandidates(st, gen, rest, attributeMode);
+            return;
+        }
+        if (attributeMode) DedicatedMediaFailure(st, networkError ? 2 : 4);
+        else if (!MediaStale(st, gen)) st.NetworkState = 3; // waiting step: NO_SOURCE, no element error
+    }
+
     // The dedicated media source failure steps (4.8.11.5): the exact
     // error path every real page's <video> takes with the null backend.
-    private void DedicatedMediaFailure(MediaElementState st)
+    // MEDIA_ERR_NETWORK (2) when the fetch itself failed; the default
+    // MEDIA_ERR_SRC_NOT_SUPPORTED (4) when bytes fetched but prove nothing.
+    private void DedicatedMediaFailure(MediaElementState st, int code = 4)
     {
-        st.ErrorCode = 4; // MEDIA_ERR_SRC_NOT_SUPPORTED
+        st.ErrorCode = code;
         if (st.ErrorWrapper != IntPtr.Zero) { JSValueUnprotect(context, st.ErrorWrapper); st.ErrorWrapper = IntPtr.Zero; }
         st.NetworkState = 3; // NETWORK_NO_SOURCE
         DispatchEvent(st.Node, "error");
@@ -1149,11 +1307,32 @@ internal sealed partial class DomBindings
         var gen = st.Generation;
         if (st.Paused)
         {
+            // Slice A: proven MSE data opens (or refreshes) the adapter
+            // session. Ended-forward restarts at the earliest (4.8.11.8).
+            // Resume re-seeks the snapshot: the pipeline was never
+            // state-paused, so it ran on or idled at EOS meanwhile.
+            var hadSession = st.Playback is not null;
+            if (st.ReadyState >= 1 && EnsurePlaybackSession(st))
+            {
+                if (st.Position >= ElementDuration(st) && !st.Loop)
+                {
+                    st.Playback!.Seek(0, st.PlaybackRate);
+                    st.Position = 0;
+                }
+                else if (hadSession && st.Position > 0.01)
+                {
+                    st.Playback!.Seek(st.Position, st.PlaybackRate);
+                }
+            }
             st.Paused = false;
             scheduler.Post(() => { if (!MediaStale(st, gen)) DispatchEvent(st.Node, "play"); });
             if (st.ReadyState <= 2)
                 scheduler.Post(() => { if (!MediaStale(st, gen)) DispatchEvent(st.Node, "waiting"); });
-            else NotifyMediaPlaying(st, gen);
+            else
+            {
+                NotifyMediaPlaying(st, gen);
+                StartPlaybackTick(st, gen);
+            }
         }
         else if (st.ReadyState >= 3)
         {
@@ -1165,6 +1344,13 @@ internal sealed partial class DomBindings
     private void InternalPauseSteps(MediaElementState st)
     {
         if (st.Paused) return;
+        // Freeze the snapshot from the live clock first: the getter
+        // serves the stored value while paused.
+        if (st.Playback is { } pb)
+        {
+            var live = pb.PositionSeconds;
+            if (live >= 0) st.Position = Math.Min(live, pb.DurationSeconds);
+        }
         st.Paused = true;
         var taken = TakeMediaPromises(st);
         scheduler.Post(() =>
@@ -1189,6 +1375,136 @@ internal sealed partial class DomBindings
             DispatchEvent(st.Node, "playing");
             ResolveTakenMediaPromises(taken);
         });
+    }
+
+    private bool EnsurePlaybackSession(MediaElementState st)
+    {
+        // Proven bytes (MSE first, else the src-path fetch) + finite
+        // duration only. The null backend (and unproven data) never
+        // opens a session, so §287 stands.
+        var dur = ElementDuration(st);
+        if (double.IsNaN(dur) || double.IsInfinity(dur) || dur <= 0) return false;
+        byte[]? bytes = null;
+        MediaDecodeProof? proof = null;
+        var isSrc = false;
+        if (st.AttachedSource is { } ms)
+        {
+            foreach (var sb in ms.SourceBuffers)
+            {
+                if (sb.Removed || sb.AppendProof is null || sb.AppendedBytes.Length == 0) continue;
+                bytes = sb.AppendedBytes;
+                proof = sb.AppendProof;
+                break;
+            }
+        }
+        else if (st.SrcBytes is { } sbytes && st.SrcProof is { } sproof && sbytes.Length > 0)
+        {
+            // Slice B: the fetched src presentation plays through the
+            // same session machinery as MSE appends.
+            bytes = sbytes;
+            proof = sproof;
+            isSrc = true;
+        }
+        if (bytes is null || proof is null) return false;
+        if (st.Playback is not null && bytes.Length == st.PlaybackBytes && st.PlaybackIsSrc == isSrc) return true;
+        st.Playback?.Dispose();
+        st.Playback = null;
+        st.PlaybackBytes = -1;
+        st.PlaybackIsSrc = false;
+        var session = mediaBackend.OpenPlayback(bytes, proof.DurationSeconds, proof.VideoFound, proof.AudioFound,
+            proof.VideoFound ? proof.Width : 0, proof.VideoFound ? proof.Height : 0);
+        if (session is null) return false;
+        session.SetVolume(st.Volume, st.Muted);
+        st.Playback = session;
+        st.PlaybackBytes = bytes.Length;
+        st.PlaybackIsSrc = isSrc;
+        st.EverPlayed = true;
+        if (st.ReadyState < 3)
+        {
+            st.ReadyState = 3; // HAVE_FUTURE_DATA: paced flow started
+            var gen = st.Generation;
+            scheduler.Post(() => { if (!MediaStale(st, gen)) DispatchEvent(st.Node, "canplay"); });
+        }
+        return true;
+    }
+
+    private void StartPlaybackTick(MediaElementState st, int gen)
+    {
+        st.TickGen++;
+        var tick = st.TickGen;
+        scheduler.Post(() => PlaybackTick(st, gen, tick));
+    }
+
+    private void PlaybackTick(MediaElementState st, int gen, int tick)
+    {
+        if (disposed || MediaStale(st, gen) || tick != st.TickGen) return;
+        if (st.Paused || st.Playback is not { } pb) return; // pause ends the chain; resume starts a new one
+        var pos = pb.PositionSeconds;
+        if (pos < 0) { scheduler.Post(() => PlaybackTick(st, gen, tick)); return; }
+        var dur = ElementDuration(st);
+        if (!double.IsNaN(dur) && pos >= dur - 0.005)
+        {
+            if (st.Loop)
+            {
+                pb.Seek(0, st.PlaybackRate);
+                st.Position = 0;
+                DispatchEvent(st.Node, "seeking");
+                DispatchEvent(st.Node, "seeked");
+                scheduler.Post(() => PlaybackTick(st, gen, tick));
+                return;
+            }
+            // Checklist end-of-resource: position at end, paused,
+            // pause event, AbortError reject, ended event.
+            st.Position = dur;
+            st.Paused = true;
+            pb.SetPaused(true);
+            DispatchEvent(st.Node, "timeupdate");
+            DispatchEvent(st.Node, "pause");
+            RejectMediaPromises(st, "AbortError", "Playback reached the end of the media.");
+            DispatchEvent(st.Node, "ended");
+            return; // replay starts a fresh chain
+        }
+        // Slice C: present the newest decoded frame while playing,
+        // but only on paint demand: a playing element nobody paints
+        // costs no pull, copy, or encode. Peek first and consume only
+        // on a successful pull, so a momentarily empty appsink
+        // (post-seek flush) never eats a paint's demand — the demand
+        // survives until a frame actually lands. Destructive pull
+        // (each frame handed out once); only a new PTS publishes, so
+        // repeats and re-pulls never repaint. The bridge bumps the
+        // image revision, committing a new generation per frame, and
+        // pause keeps the last frame painted.
+        if (frames is not null && frames.PeekVideoFrameDemand(st.Node.Id)
+            && pb.TryTakeVideoFrame(out var frgba, out var fw, out var fh)
+            && frames.TakeVideoFrameDemand(st.Node.Id))
+        {
+            st.LastFramePts += 1;
+            frames.PublishVideoFrame(st.Node.Id, frgba, fw, fh);
+        }
+        if (pos != st.Position)
+        {
+            st.Position = pos;
+            if (st.ReadyState == 3)
+            {
+                st.ReadyState = 4; // HAVE_ENOUGH_DATA on first advance
+                DispatchEvent(st.Node, "canplaythrough");
+            }
+            var wall = (DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
+            if (wall - st.LastTimeupdateWall >= 0.25)
+            {
+                st.LastTimeupdateWall = wall;
+                DispatchEvent(st.Node, "timeupdate");
+            }
+        }
+        scheduler.Post(() => PlaybackTick(st, gen, tick));
+    }
+
+    private void DisposePlayback(MediaElementState st)
+    {
+        st.Playback?.Dispose();
+        st.Playback = null;
+        st.PlaybackBytes = -1;
+        st.PlaybackIsSrc = false;
     }
 
     // ---- pending play promises (4.8.11.8) ----------------------------------
@@ -1847,6 +2163,7 @@ internal sealed partial class DomBindings
         if (sb.AppendedBytes.Length == 0) return;
         var proof = gst.ProbeContainer(sb.AppendedBytes);
         if (proof is null || proof.DurationSeconds <= 0) return;
+        sb.AppendProof = proof;
         sb.ProvenDuration = proof.DurationSeconds;
         if (proof.VideoFound && proof.Width > 0) { sb.ProvenWidth = proof.Width; sb.ProvenHeight = proof.Height; }
         if (double.IsNaN(sb.Parent.Duration)) SetMediaSourceDuration(sb.Parent, proof.DurationSeconds);
@@ -2060,6 +2377,7 @@ internal sealed partial class DomBindings
     private void DetachMediaSource(MediaElementState st)
     {
         if (st.AttachedSource is not { } ms) return;
+        DisposePlayback(st); // the session's bytes die with the source
         st.AttachedSource = null;
         ms.ReadyState = "closed"; // MSE 3.15.2 detach
         ms.Duration = double.NaN;
@@ -2480,6 +2798,7 @@ internal sealed partial class DomBindings
             // accumulated bytes no longer parse as a stream: restart
             // the time map (byte extents above keep checklist D3).
             sb.AppendedBytes = [];
+            sb.AppendProof = null;
             sb.ProvenDuration = double.NaN;
             sb.ProvenWidth = 0; sb.ProvenHeight = 0;
             sb.Updating = false;

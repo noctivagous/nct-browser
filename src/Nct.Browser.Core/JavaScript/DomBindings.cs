@@ -1102,6 +1102,7 @@ internal sealed partial class DomBindings : IDisposable
     private readonly WebStorage? storage;
     private readonly WebStorage? sessionStorage;
     private readonly ICanvasBridge? canvas;
+    internal readonly IMediaFrameBridge? frames;
     // The child-context bridge (iframes block-out): the pilot
     // backend in the view answers from the page's ChildFrames
     // records; without it contentDocument reads null (the null
@@ -1423,7 +1424,7 @@ internal sealed partial class DomBindings : IDisposable
     private readonly IParserInsertionBridge? parserInsertion;
     private bool disposed;
 
-    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null, CacheStore? cacheStore = null, string? cacheOrigin = null, IPageNetworkBridge? cacheNetwork = null, IGlBridge? gl = null, IParserInsertionBridge? parserInsertion = null, IImageBridge? images = null)
+    public DomBindings(IntPtr context, IntPtr realmGlobalThis, IntPtr realmWindowPrototype, IntPtr realmEventTargetPrototype, BrowserDocument document, JsTaskScheduler scheduler, IControlBridge? controls = null, IElementLayoutBridge? layout = null, IPageNetworkBridge? network = null, INavigationBridge? navigation = null, CookieJar? cookies = null, WebStorage? storage = null, WebStorage? sessionStorage = null, ICanvasBridge? canvas = null, IBlobUrlRegistry? blobUrls = null, IAnimationBridge? animations = null, IFontLoadingBridge? fonts = null, IModuleScriptHost? modules = null, IMediaPipelineBackend? mediaBackend = null, IWorkerBridge? workers = null, IBrowsingContextBridge? browsingContexts = null, IServiceWorkerBridge? serviceWorkers = null, CacheStore? cacheStore = null, string? cacheOrigin = null, IPageNetworkBridge? cacheNetwork = null, IGlBridge? gl = null, IParserInsertionBridge? parserInsertion = null, IImageBridge? images = null, IMediaFrameBridge? mediaFrames = null)
     {
         InstanceId = System.Threading.Interlocked.Increment(ref bindingsInstanceSeq);
         this.context = context;
@@ -1443,6 +1444,7 @@ internal sealed partial class DomBindings : IDisposable
         this.storage = storage;
         this.sessionStorage = sessionStorage;
         this.canvas = canvas;
+        this.frames = mediaFrames;
         this.browsingContexts = browsingContexts ?? new NullBrowsingContextBackend();
         this.workerBridge = workers;
         this.serviceWorkerBridge = serviceWorkers;

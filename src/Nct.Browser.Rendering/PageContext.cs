@@ -279,6 +279,20 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
     /// context.</summary>
     internal AngleGlBridge GlBridge { get; } = new();
     internal Dictionary<string, SKImage> Images { get; } = new(StringComparer.Ordinal);
+    /// <summary>Live video frames by element node id (Tranche 2,
+    /// slice C): the newest decoded RGBA frame, presented through
+    /// the same lookup the painter uses. Supersedes the poster in
+    /// Images while present; disposed on replace and with the
+    /// context. Guarded by ResourceGate like Images.</summary>
+    internal Dictionary<string, SKImage> VideoFrames { get; } = new(StringComparer.Ordinal);
+    /// <summary>One-shot frame demand per element node id: set by the
+    /// painter's image lookup while a replaced box paints, consumed
+    /// by the playback tick before each pull. Entries for nodes no
+    /// tick ever asks about sit idle until the context is disposed;
+    /// only media-element ids are ever consumed, so image lookups
+    /// can never arm a spurious pull. Guarded by ResourceGate like
+    /// VideoFrames.</summary>
+    internal HashSet<string> VideoFrameDemand { get; } = new(StringComparer.Ordinal);
 
     // ---- Blob URLs (FileAPI, page-scoped) ----
 
@@ -864,6 +878,9 @@ public sealed class PageContext : IDisposable, IBlobUrlRegistry
             var disposed = new HashSet<SKImage>(ReferenceEqualityComparer.Instance);
             foreach (var image in Images.Values) if (disposed.Add(image)) image.Dispose();
             Images.Clear();
+            foreach (var image in VideoFrames.Values) if (disposed.Add(image)) image.Dispose();
+            VideoFrames.Clear();
+            VideoFrameDemand.Clear();
             foreach (var image in RetiredImages) if (disposed.Add(image)) image.Dispose();
             RetiredImages.Clear();
             ImageSources.Clear();
