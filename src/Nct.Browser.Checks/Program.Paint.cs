@@ -445,6 +445,66 @@ if (LexborHtmlParser.IsAvailable)
 else Console.WriteLine("skip: lexbor unavailable - gradient checks not run");
     }
 
+    internal static async Task Section382()
+    {
+// ---- 382. Positioned z-auto paint order across nesting depths.
+// nasa.gov's hero pause/progress controls were buried under the
+// slide's absolute photo: both plain z-auto, the photo nested
+// deeper, the controls later in DOM. The old stack-key rule
+// sorted the longer chain later, so depth beat document order.
+// Verified by sampling painted pixels: at equal phase the
+// later-in-DOM positioned box wins even when the earlier one
+// is nested deeper, and a negative-z tail still sorts under
+// the in-flow it prefixes.
+if (LexborHtmlParser.IsAvailable)
+{
+    var orderPage = """
+        <html><head><style>
+        body { margin: 0; }
+        #stage { position: relative; width: 300px; height: 250px; background: #000000; }
+        #slider { position: relative; }
+        #red { position: absolute; left: 0; top: 0; width: 120px; height: 120px; background: #ff0000; }
+        #blue { position: absolute; left: 80px; top: 80px; width: 120px; height: 120px; background: #0000ff; }
+        #flat { position: relative; width: 300px; height: 250px; }
+        #fred { position: absolute; left: 0; top: 0; width: 120px; height: 120px; background: #ff0000; }
+        #fblue { position: absolute; left: 80px; top: 80px; width: 120px; height: 120px; background: #0000ff; }
+        #negstage { position: relative; width: 300px; padding: 80px 0 0 80px; }
+        #mid { }
+        #neg { position: absolute; left: 0; top: 0; width: 120px; height: 120px; background: #ff0000; z-index: -1; }
+        #plain { width: 120px; height: 120px; background: #0000ff; }
+        </style></head><body>
+        <div id="stage"><div id="slider"><div id="red"></div></div><div id="blue"></div></div>
+        <div id="flat"><div id="fred"></div><div id="fblue"></div></div>
+        <div id="negstage"><div id="mid"><div id="neg"></div></div><div id="plain"></div></div>
+        </body></html>
+        """;
+    var orderFetch = new StorageFetcher();
+    using var oView = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), orderFetch), orderFetch, networkGrant);
+    await oView.LoadBytesAsync(Encoding.UTF8.GetBytes(orderPage));
+    oView.Relayout(800, 800);
+    using var oSurface = SkiaSharp.SKSurface.Create(new SkiaSharp.SKImageInfo(800, 800));
+    oView.Paint(oSurface.Canvas, 800);
+    oSurface.Canvas.Flush();
+    using var oSnapshot = oSurface.Snapshot();
+    using var oBitmap = SkiaSharp.SKBitmap.FromImage(oSnapshot);
+    SkiaSharp.SKColor OPx(string id, double dx, double dy)
+    {
+        var node = oView.Document!.Descendants(oView.Document.DocumentNode).First(n => n.GetAttribute("id") == id);
+        var box = oView.Layout!.Fragments.First(f => f.SourceNodeId == node.Id && f.Text is null).BorderBox;
+        return oBitmap.GetPixel((int)(box.X + dx), (int)(box.Y + dy));
+    }
+    bool ONear(SkiaSharp.SKColor px, int r, int g, int b) => Math.Abs(px.Red - r) <= 10 && Math.Abs(px.Green - g) <= 10 && Math.Abs(px.Blue - b) <= 10;
+    Check(ONear(OPx("red", 10, 10), 255, 0, 0), "382: the earlier nested box paints its exclusive region (red)");
+    Check(ONear(OPx("blue", 110, 110), 0, 0, 255), "382: the later sibling paints its exclusive region (blue)");
+    Check(ONear(OPx("red", 100, 100), 0, 0, 255), "382: the later positioned sibling wins the overlap across nesting depths (blue, not red)");
+    Check(ONear(OPx("fred", 100, 100), 0, 0, 255), "382: flat positioned siblings paint in document order (blue)");
+    Check(ONear(OPx("neg", 10, 10), 255, 0, 0), "382: the negative-z box paints its exclusive region (red)");
+    Check(ONear(OPx("neg", 100, 100), 0, 0, 255), "382: in-flow wins over the negative-z tail it prefixes (blue)");
+    Console.WriteLine("Browser paint-order checks passed");
+}
+else Console.WriteLine("skip: lexbor unavailable - paint-order checks not run");
+    }
+
     // ---- 314. radial/conic gradients (G5): painted as backend-neutral
     // Skia shaders on both rungs. Verified by sampling painted pixels
     // (center/edge orientation, from-rotation) and a CPU/GPU band.
