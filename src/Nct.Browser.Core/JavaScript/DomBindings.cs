@@ -354,6 +354,7 @@ internal sealed partial class DomBindings : IDisposable
     private IntPtr inputEventClass;
     private IntPtr compositionEventClass;
     private IntPtr animationEventClass;
+    private IntPtr transitionEventClass;
     private IntPtr mediaQueryListEventClass;
     private IntPtr storageEventClass;
     private IntPtr messageEventClass;
@@ -1532,6 +1533,7 @@ internal sealed partial class DomBindings : IDisposable
         inputEventClass = CreateClass("NctInputEvent", InputEventValues(), EventFunctions());
         compositionEventClass = CreateClass("NctCompositionEvent", CompositionEventValues(), EventFunctions());
         animationEventClass = CreateClass("NctAnimationEvent", AnimationEventValues(), EventFunctions());
+        transitionEventClass = CreateClass("NctTransitionEvent", TransitionEventValues(), EventFunctions());
         mediaQueryListEventClass = CreateClass("NctMediaQueryListEvent", MediaQueryListEventValues(), EventFunctions());
         storageEventClass = CreateClass("NctStorageEvent", StorageEventValues(), EventFunctions());
         messageEventClass = CreateClass("NctMessageEvent", MessageEventValues(), EventFunctions());
@@ -4243,6 +4245,7 @@ internal sealed partial class DomBindings : IDisposable
         // AnimationEvent (tranche 4 census amendment): the kevlar
         // build names the bare global in decorator metadata.
         public string AnimationName = "";
+        public string PropertyName = "";
         public double ElapsedTime;
         public string PseudoElement = "";
         // ErrorEvent (G3): the error-reporting payload.
@@ -5764,7 +5767,7 @@ internal sealed partial class DomBindings : IDisposable
     /// <summary>Creates an interface constructor whose prototype is a
     /// fresh object chained to the parent interface's prototype, and
     /// registers the global. Returns the prototype object.</summary>
-    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, CssStyleSheet, StorageEvent, MediaVideo, MediaAudio, MediaSourceCtor, TrackEventCtor, MessageEvent, ErrorEvent }
+    private enum InterfaceKind { Illegal, Event, CustomEvent, Text, Comment, PromiseRejectionEvent, HtmlElement, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, FocusEvent, WheelEvent, InputEvent, CompositionEvent, MediaQueryListEvent, DOMException, AnimationEvent, TransitionEvent, CssStyleSheet, StorageEvent, MediaVideo, MediaAudio, MediaSourceCtor, TrackEventCtor, MessageEvent, ErrorEvent }
 
 
 

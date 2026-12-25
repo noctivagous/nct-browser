@@ -45,7 +45,32 @@ internal sealed class PageAnimationState
     private readonly Dictionary<string, ActiveScriptAnimation> scripts = new(StringComparer.Ordinal);
     private long sequence;
 
-    public bool HasRunning => animations.Count > 0 || transitions.Count > 0 || scripts.Count > 0;
+    public bool HasRunning => transitions.Count > 0 || scripts.Count > 0 || animations.Values.Any(a => !a.FinishedNaturally);
+
+    /// <summary>The overlay as of the last sample pass (Update or
+    /// resample): the frame pump diffs its resample against this so
+    /// consecutive quiet turns converge without touching the
+    /// layout-committed overlay the paint paths own.</summary>
+    internal Dictionary<string, Dictionary<string, string>> SampledOverlay => overlay;
+
+    /// <summary>Completion events owed from the last sample pass:
+    /// transitions and CSS animations that finished naturally
+    /// (not cancelled, retargeted, or reconciled away). The view
+    /// drains this after resampling and posts one DOM event per
+    /// entry; the queue itself never dispatches.</summary>
+    internal sealed record FinishedAnimationEvent(string NodeId, string Type, string NameOrProperty, double ElapsedSeconds);
+
+    private readonly List<FinishedAnimationEvent> finished = [];
+
+    internal List<FinishedAnimationEvent> TakeFinishedAnimationEvents()
+    {
+        if (finished.Count == 0) return [];
+        var owed = finished.ToList();
+        finished.Clear();
+        return owed;
+    }
+
+    internal bool HasOwedCompletionEvents => finished.Count > 0;
 
     /// <summary>Structural clock for the record tables: advanced
     /// whenever a record is added, removed, retargeted, or has its
@@ -111,17 +136,25 @@ internal sealed class PageAnimationState
                 record.Resync(spec, rule, now);
                 if (record.NodeId is null) continue;
                 if (record.KeyframesRule is not { } effectiveRule) continue;
+                if (!record.FinishedNaturally && record.HasEndedNaturally(now))
+                {
+                    // Natural finish: the end event fires regardless
+                    // of fill, once. A finished non-filling animation
+                    // has no effect and, per the getAnimations
+                    // contract, is no longer listed. It samples as
+                    // phase None past the end, never After, so the
+                    // retire pass tests the clock explicitly. The
+                    // record stays in its slot (restart suppression,
+                    // effect identity); the skip below releases only
+                    // the non-filling ones — fills keep sampling.
+                    record.MarkFinishedNaturally();
+                    finished.Add(new FinishedAnimationEvent(record.NodeId!, "animationend", record.Name, record.ElapsedActive(now)));
+                    Touch();
+                }
+                if (record.FinishedNaturally && record.FillSnapshot() == AnimationFillMode.None) continue;
                 var local = record.Current(now);
                 var sample = AnimationClock.Sample(record.TimingSnapshot(), local);
                 if (sample.Phase == AnimationPhase.None) continue;
-                if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None)
-                {
-                    // Finished and non-filling: no effect and, per the
-                    // getAnimations contract, no longer listed.
-                    animations.Remove(key);
-                    Touch();
-                    continue;
-                }
                 var effectComposite = record.OverrideComposite;
                 string? Underlying(string property) => BaseValue(baseStyles, record.NodeId!, property);
                 foreach (var (property, value) in SampleKeyframes(
@@ -175,15 +208,21 @@ internal sealed class PageAnimationState
             .OrderBy(a => a.NodeId, StringComparer.Ordinal).ThenBy(a => a.Index).ToArray())
         {
             if (!keyframes.TryGetValue(record.Name, out var rule)) continue;
+            if (!record.FinishedNaturally && record.HasEndedNaturally(now))
+            {
+                // Natural finish on the resample path: the end event
+                // fires regardless of fill, once; the slot stays
+                // held (see Update) and only non-filling records
+                // stop sampling here.
+                record.MarkFinishedNaturally();
+                if (record.NodeId is not null)
+                    finished.Add(new FinishedAnimationEvent(record.NodeId, "animationend", record.Name, record.ElapsedActive(now)));
+                Touch();
+            }
+            if (record.FinishedNaturally && record.FillSnapshot() == AnimationFillMode.None) continue;
             var local = record.Current(now);
             var sample = AnimationClock.Sample(record.TimingSnapshot(), local);
             if (sample.Phase == AnimationPhase.None) continue;
-            if (sample.Phase == AnimationPhase.After && record.FillSnapshot() == AnimationFillMode.None)
-            {
-                animations.Remove((record.NodeId, record.Index));
-                Touch();
-                continue;
-            }
             // G5 fast path: no base-style snapshot is available here,
             // so add/accumulate compositing falls back to the raw
             // keyframe value (null underlying), exactly the old
@@ -1037,7 +1076,15 @@ internal sealed class PageAnimationState
         foreach (var key in transitions.Keys.ToArray())
         {
             var record = transitions[key];
-            if (record.Finished(now)) { transitions.Remove(key); Touch(); continue; }
+            if (record.Finished(now))
+            {
+                // Natural finish owes one transitionend carrying the
+                // completed duration as its elapsed time.
+                finished.Add(new FinishedAnimationEvent(record.NodeId, "transitionend", record.Property, Math.Max(0, record.Duration.TotalSeconds)));
+                transitions.Remove(key);
+                Touch();
+                continue;
+            }
             if (!next.TryGetValue(record.NodeId, out var props)) next[record.NodeId] = props = new(StringComparer.OrdinalIgnoreCase);
             // CSS animations sampled above win for the same property:
             // only fill when no animation claimed it.
@@ -1506,6 +1553,15 @@ internal sealed class PageAnimationState
         /// synchronous-apply, frame-resolve contract as the script
         /// records).</summary>
         public bool PendingTask { get; set; }
+        /// <summary>Latched on the first pass that observes the
+        /// natural end (Update or resample): the record stays in
+        /// its stylesheet slot — keeping listing identity, the
+        /// synthesised effect, and restart suppression — but
+        /// samples nothing further. Cleared by an explicit seek
+        /// back before the end.</summary>
+        public bool FinishedNaturally { get; private set; }
+
+        internal void MarkFinishedNaturally() => FinishedNaturally = true;
 
         /// <summary>Effect-assignment overrides (the CSS-side write
         /// path): when set, the stylesheet no longer resyncs that
@@ -1519,6 +1575,11 @@ internal sealed class PageAnimationState
         public string OverrideComposite { get; set; } = "replace";
 
         public CssKeyframesRule? KeyframesRule => RuleOverride ?? keyframes;
+
+        /// <summary>Active time for the animationend elapsedTime:
+        /// animation-clock time since effect start, never negative.</summary>
+        public double ElapsedActive(TimeSpan now) =>
+            Math.Max(0, (now - Start - delay).TotalSeconds);
 
         /// <summary>Copies the effective timing onto the sampling
         /// fields (called from Resync and from the effect write
@@ -1554,6 +1615,27 @@ internal sealed class PageAnimationState
         public AnimationFillMode FillSnapshot() => fill;
 
         public TimeSpan Current(TimeSpan now) => frozen ? hold : now - Start;
+
+        /// <summary>Whether the animation has run past its end on the
+        /// animation clock: finite iterations with the local time
+        /// at/past delay plus the active duration. A finished
+        /// non-filling animation samples as phase None (no effect
+        /// to apply), never After, so the retire pass tests this
+        /// explicitly — phase testing alone never retires it, its
+        /// completion never owes, and the record never leaves.</summary>
+        public bool HasEndedNaturally(TimeSpan now)
+        {
+            double dur = duration.TotalSeconds;
+            if (!(dur >= 0)) dur = 0;
+            double it = iterations;
+            if (!(it >= 0)) it = 0;
+            double active = dur * it;
+            if (double.IsNaN(active)) active = 0;
+            if (double.IsPositiveInfinity(active)) return false;
+            double dly = delay.TotalSeconds;
+            if (!(dly >= 0)) dly = 0;
+            return Current(now).TotalSeconds >= dly + active;
+        }
 
         /// <summary>Live computed timing (the effect.getComputedTiming
         /// read): end/active from the effective timing, the local
@@ -1636,6 +1718,7 @@ internal sealed class PageAnimationState
             if (position < TimeSpan.Zero) position = TimeSpan.Zero;
             hold = position;
             if (!frozen) Start = now - position;
+            if (!HasEndedNaturally(now)) FinishedNaturally = false;
             return true;
         }
     }

@@ -8115,6 +8115,73 @@ public sealed class BrowserPageView : IDisposable, IImageInfoProvider, IControlI
         if (current is { } context) PulseFrameCallback(context);
     }
 
+    /// <summary>The live frame pump switch. Default off: serve,
+    /// headless capture, and Checks keep explicit/harness driving
+    /// (pulses, settle, manual clock) so captures stay
+    /// deterministic. The interactive shell turns it on; only then
+    /// does PumpAnimationFrame do work. Never enable in Checks.</summary>
+    public bool LiveFramePumpEnabled { get; set; }
+
+    /// <summary>Cheap pending-work query for the live driver: a
+    /// queued rAF callback, live animation records, or completion
+    /// events owed from the last sample pass. Over-approximates
+    /// (finished-but-filling records keep HasRunning true); the
+    /// turn itself reports exact idleness by returning 0 with a
+    /// stable overlay, and the shell stops the cadence then.</summary>
+    internal bool HasPendingFrameWork
+    {
+        get
+        {
+            var context = current;
+            if (context is null || context.IsDisposed) return false;
+            return context.FrameCallback is not null
+                || context.Animations.HasRunning
+                || context.Animations.HasOwedCompletionEvents;
+        }
+    }
+
+    /// <summary>One live animation-frame turn (interactive shell
+    /// only; gated by LiveFramePumpEnabled). Fires a pending rAF,
+    /// resamples the animation state at the animation clock (clock
+    /// advance only, no reconcile — style changes arrive through
+    /// layout), drains newly finished transitions/animations into
+    /// posted DOM completion events, and reports work: rAF
+    /// delivered, completions posted, or the overlay moved at all
+    /// (paint-only included — opacity-only advances must repaint).
+    /// Returns 0 when nothing changed; the shell stops the
+    /// cadence on a quiet turn. Completion dispatches are posted,
+    /// never run inline, so a turn cannot reenter script.</summary>
+    internal int PumpAnimationFrame()
+    {
+        if (!LiveFramePumpEnabled) return 0;
+        var context = current;
+        if (context is null || context.IsDisposed) return 0;
+        int work = 0;
+        bool hadFrame = context.FrameCallback is not null;
+        PulseFrameIfRequested(context);
+        if (hadFrame && context.FrameCallback is null) work++;
+        var before = context.Animations.SampledOverlay;
+        var fresh = context.Animations.Resample(AnimationNow);
+        if (OverlayGeometryDiffers(before, fresh, includePaintOnly: true)) work++;
+        var owed = context.Animations.TakeFinishedAnimationEvents();
+        if (owed.Count > 0)
+        {
+            var bindings = context.JsEngine?.BoundBindings;
+            if (bindings is not null)
+            {
+                foreach (var e in owed)
+                {
+                    var node = NodeOf(context, e.NodeId);
+                    if (node is null) continue;
+                    if (e.Type == "transitionend") bindings.PostTransitionEnd(node, e.NameOrProperty, e.ElapsedSeconds);
+                    else bindings.PostAnimationEnd(node, e.NameOrProperty, e.ElapsedSeconds);
+                    work++;
+                }
+            }
+        }
+        return work;
+    }
+
     /// <summary>The presentation pulse, turned by the task pump:
     /// when the page has requested an animation frame (the bindings
     /// hold a one-shot frame callback on the context), a pump turn

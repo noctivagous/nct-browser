@@ -116,6 +116,13 @@ public partial class MainPage : ContentPage
     }
     private bool autoLoaded;
     private bool paintFailed;
+    /// <summary>Live animation-frame cadence: a ~60 Hz turn runs
+    /// only while the view reports pending frame work, and stops
+    /// on the first quiet turn (or while the window is inactive),
+    /// so an idle page gains no wake beyond the 100 ms task timer
+    /// that restarts the cadence when work appears.</summary>
+    private bool frameTimerRunning;
+    private bool windowActive = true;
 
     /// <summary>G1 GPU rung switch (the single switch in §12.3): when
     /// true the page paints into the SKGLView surface; any GPU failure
@@ -171,6 +178,10 @@ public partial class MainPage : ContentPage
                 "NctBrowser", "IndexedDB"))
         };
         view = new BrowserPageView(new BrowserSession(new LexborHtmlParser(), appFetcher), pageCapabilities: pageCapabilities);
+        // Live animation frames: the interactive shell drives the
+        // view's frame pump (serve/headless/capture keep explicit
+        // driving; see BrowserPageView.LiveFramePumpEnabled).
+        view.LiveFramePumpEnabled = true;
         // Progressive presentation: the surface repaints when a page
         // publishes and again as its images arrive, rather than only
         // when the whole navigation task settles. The events fire on
@@ -308,14 +319,46 @@ public partial class MainPage : ContentPage
     protected override void OnAppearing()
     {
         base.OnAppearing();
+        // A hidden window gets no frames: minimize/deactivate stops
+        // the frame cadence, activation lets the task timer restart
+        // it when work is pending again.
+        if (Window is not null)
+        {
+            Window.Deactivated += (_, _) => { windowActive = false; };
+            Window.Activated += (_, _) => { windowActive = true; };
+        }
         // Pump the page's script tasks (timers) while the shell is up; a
         // task that changed the document makes the next paint relayout.
         Dispatcher.StartTimer(TimeSpan.FromMilliseconds(100), () =>
         {
-            try { if ((BrowserPageView.SnapshotPaintEnabled ? view.PumpScriptTasksNonBlocking() : view.PumpScriptTasks()) > 0) InvalidatePage(); }
+            try
+            {
+                if ((BrowserPageView.SnapshotPaintEnabled ? view.PumpScriptTasksNonBlocking() : view.PumpScriptTasks()) > 0) InvalidatePage();
+                EnsureFrameTimer();
+            }
             catch (Exception ex) { BrowserDebugLog.LogException("shell", ex); }
             return true;
         });
+        // Starts the frame cadence when the view has pending frame
+        // work and it is not already running; the cadence stops
+        // itself on the first quiet or hidden turn.
+        void EnsureFrameTimer()
+        {
+            if (frameTimerRunning || !windowActive || !view.HasPendingFrameWork) return;
+            frameTimerRunning = true;
+            Dispatcher.StartTimer(TimeSpan.FromMilliseconds(1000.0 / 60.0), () =>
+            {
+                try
+                {
+                    if (!windowActive || !view.HasPendingFrameWork) return false;
+                    if (view.PumpAnimationFrame() > 0) InvalidatePage();
+                    if (!view.HasPendingFrameWork) return false;
+                    return true;
+                }
+                catch (Exception ex) { BrowserDebugLog.LogException("shell", ex); return false; }
+                finally { if (!view.HasPendingFrameWork) frameTimerRunning = false; }
+            });
+        }
         if (autoLoaded) return;
         Dispatcher.StartTimer(TimeSpan.FromMilliseconds(500), () =>
         {

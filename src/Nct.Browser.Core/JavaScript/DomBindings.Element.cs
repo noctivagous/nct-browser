@@ -2787,6 +2787,17 @@ internal sealed partial class DomBindings
             else target.Bindings.ClearCssEffectAssignment(css.recordId, css.generation);
             target.Bindings.SettleAllScriptAnimations();
         }
+        else if (!JSValueIsNull(ctx, value) && !JSValueIsUndefined(ctx, value))
+        {
+            // Retired record (a finished non-filling animation leaves
+            // the listing): the assignment lands nowhere, but the
+            // value still validates — a group on a CSS animation
+            // stays a TypeError after the finish.
+            if (!JSValueIsObject(ctx, value) || JsEffectHolderOf(value) is not { } retiredHolder)
+                exception = target.Bindings.MakeNamedError("TypeError", "Animation effect must be an AnimationEffect or null.");
+            else if (retiredHolder.State.Kind != "keyframe")
+                exception = target.Bindings.MakeNamedError("TypeError", "CSS animations require a KeyframeEffect.");
+        }
         return true;
     }
 

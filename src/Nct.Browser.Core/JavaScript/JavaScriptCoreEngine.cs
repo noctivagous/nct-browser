@@ -304,6 +304,10 @@ public sealed class JavaScriptCoreEngine : IJsEngine, IModuleScriptHost
     /// realm, the same object the window chain reaches.</summary>
     internal IntPtr RealmEventTargetPrototype => realmEventTargetPrototype;
     private DomBindings? dom;
+    /// <summary>The document-bound bindings, when BindDocument has
+    /// run: the view's live frame pump reaches the completion-event
+    /// post helpers through this (Rendering sees Core internals).</summary>
+    internal DomBindings? BoundBindings => disposed ? null : dom;
     private BrowserDocument? boundDocument;
     private bool disposed;
     private readonly Dictionary<string, string> moduleSources = new(StringComparer.Ordinal);

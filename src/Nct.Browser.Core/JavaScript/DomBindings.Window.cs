@@ -1724,6 +1724,7 @@ internal sealed partial class DomBindings
         MakeInterface("InputEvent", uiEventPrototype, InterfaceKind.InputEvent);
         MakeInterface("CompositionEvent", uiEventPrototype, InterfaceKind.CompositionEvent);
         MakeInterface("AnimationEvent", eventPrototype, InterfaceKind.AnimationEvent);
+        MakeInterface("TransitionEvent", eventPrototype, InterfaceKind.TransitionEvent);
         MakeInterface("MediaQueryList", eventTargetPrototype, InterfaceKind.Illegal);
         MakeInterface("MediaQueryListEvent", eventPrototype, InterfaceKind.MediaQueryListEvent);
         MakeInterface("StorageEvent", eventPrototype, InterfaceKind.StorageEvent);

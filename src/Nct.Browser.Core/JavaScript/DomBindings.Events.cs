@@ -755,6 +755,35 @@ internal sealed partial class DomBindings
         return result;
     }
 
+    /// <summary>Queues an engine-side transition/animation completion
+    /// event: posted to the page scheduler (never dispatched inline,
+    /// so frame-turn sampling cannot reenter script), built on the
+    /// dedicated interface class with constructor-shaped state so
+    /// the interface reads back genuinely. transitionend and
+    /// animationend bubble per spec and are not cancelable.</summary>
+    internal void PostTransitionEnd(BrowserDocument.Node target, string propertyName, double elapsedSeconds)
+    {
+        PostCompletionEvent(target, "transitionend", "TransitionEvent", propertyName, "", elapsedSeconds);
+    }
+
+    internal void PostAnimationEnd(BrowserDocument.Node target, string animationName, double elapsedSeconds)
+    {
+        PostCompletionEvent(target, "animationend", "AnimationEvent", "", animationName, elapsedSeconds);
+    }
+
+    private void PostCompletionEvent(BrowserDocument.Node target, string type, string kind, string propertyName, string animationName, double elapsedSeconds)
+    {
+        var state = new EventState { Type = type, TargetNode = target, Bindings = this, Bubbles = true, Cancelable = false, Kind = kind, PropertyName = propertyName, AnimationName = animationName, ElapsedTime = elapsedSeconds, PseudoElement = "" };
+        scheduler.Post(() =>
+        {
+            if (disposed) return;
+            var obj = NewEventObject(context, kind, state);
+            JSValueProtect(context, obj);
+            try { DispatchEventObject(state, obj, honorBubbles: true); }
+            finally { JSValueUnprotect(context, obj); }
+        });
+    }
+
     /// <summary>Delivers an event object to listeners along the
     /// target's ancestor chain. Internal dispatches always bubble
     /// (the historical behavior the page pipeline relies on);
@@ -1408,6 +1437,16 @@ internal sealed partial class DomBindings
     private static IntPtr GetMessageEventPorts(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return EventStateOf(obj)?.MessagePortsValue ?? JSValueMakeNull(ctx); }
 
     private static IntPtr GetAnimationEventName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.AnimationName ?? ""); }
+
+    private (string, GetPropertyCallback?, SetPropertyCallback?, uint)[] TransitionEventValues() =>
+    [
+        .. EventValues(),
+        ("propertyName", GetTransitionEventPropertyName, null, 2),
+        ("elapsedTime", GetElapsedTime, null, 2),
+        ("pseudoElement", GetPseudoElement, null, 2)
+    ];
+
+    private static IntPtr GetTransitionEventPropertyName(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return MakeString(ctx, EventStateOf(obj)?.PropertyName ?? ""); }
 
     private static IntPtr GetElapsedTime(IntPtr ctx, IntPtr obj, IntPtr propertyName, out IntPtr exception) { exception = IntPtr.Zero; return JSValueMakeNumber(ctx, EventStateOf(obj)?.ElapsedTime ?? 0); }
 
